@@ -1,0 +1,152 @@
+import { defineExtension, defineTool, section } from "@earendil-works/pi-durable";
+import { lit, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { BotModule } from "./types.ts";
+
+const MAX_CURATED_MEMORY_BYTES = 4_096;
+
+const MemorySearchParams = obj({
+  query: str({ description: "Case-insensitive keyword or phrase to search across MEMORY.md and daily logs" }),
+});
+
+const MemoryLogParams = obj({
+  note: str({ description: "Short factual note to append to today's daily log (never store secrets)" }),
+  source: opt(union([lit("chat"), lit("routine"), lit("tool")])),
+});
+
+const MemoryProposeUpdateParams = obj({
+  bullet: str({ description: "Single concise bullet line to add to curated MEMORY.md" }),
+  reason: str({ description: "Why this fact should be kept in long-term curated memory" }),
+});
+
+function readCuratedMemory(memoryFile: string): string {
+  if (!existsSync(memoryFile)) return "";
+  const raw = readFileSync(memoryFile, "utf8").trim();
+  if (!raw) return "";
+  if (Buffer.byteLength(raw, "utf8") <= MAX_CURATED_MEMORY_BYTES) return raw;
+  return `${raw.slice(0, 3_800).trimEnd()}\n... [MEMORY.md capped at 4 KB]`;
+}
+
+/**
+ * Curated `MEMORY.md` (<= 4 KB injected in system prompt) + daily logs under
+ * `memory/YYYY-MM-DD.md`.
+ *
+ * Security:
+ * - `memory_search` and `memory_log` (append-only daily log with provenance) are `risk: "read"`.
+ * - `memory_propose_update` (editing curated `MEMORY.md`) is `risk: "confirm"`,
+ *   so every long-term memory edit requires an explicit `.ask.xdc` approval card.
+ */
+export function createMemoryModule(workspaceDir: string, opts?: { now?: () => number }): BotModule {
+  const memoryFile = join(workspaceDir, "MEMORY.md");
+  const dailyDir = join(workspaceDir, "memory");
+  const nowFn = opts?.now ?? (() => Date.now());
+  mkdirSync(dailyDir, { recursive: true });
+
+  const memorySearch = defineTool({
+    name: "memory_search",
+    description: "Search curated MEMORY.md and daily memory logs for a keyword or phrase.",
+    parameters: MemorySearchParams,
+    replay: "safe",
+    execute: async (args: Static<typeof MemorySearchParams>) => {
+      const needle = args.query.trim().toLowerCase();
+      if (!needle) return { output: [{ type: "text", text: "Empty query." }] };
+
+      const hits: string[] = [];
+      const files: Array<{ label: string; path: string }> = [];
+      if (existsSync(memoryFile)) files.push({ label: "MEMORY.md", path: memoryFile });
+      if (existsSync(dailyDir)) {
+        const dailyFiles = readdirSync(dailyDir)
+          .filter((f) => f.endsWith(".md"))
+          .sort()
+          .reverse()
+          .slice(0, 30);
+        for (const f of dailyFiles) {
+          files.push({ label: `memory/${f}`, path: join(dailyDir, f) });
+        }
+      }
+
+      for (const file of files) {
+        const lines = readFileSync(file.path, "utf8").split("\n");
+        for (const line of lines) {
+          if (line.toLowerCase().includes(needle)) {
+            hits.push(`[${file.label}] ${line.trim()}`);
+            if (hits.length >= 20) break;
+          }
+        }
+        if (hits.length >= 20) break;
+      }
+
+      return {
+        output: [{ type: "text", text: hits.length > 0 ? hits.join("\n") : "No memory matches found." }],
+      };
+    },
+  });
+
+  const memoryLog = defineTool({
+    name: "memory_log",
+    description: "Append a short timestamped note with provenance to today's daily memory log.",
+    parameters: MemoryLogParams,
+    execute: async (args: Static<typeof MemoryLogParams>) => {
+      const iso = new Date(nowFn()).toISOString();
+      const day = iso.slice(0, 10);
+      const time = iso.slice(11, 16);
+      const src = args.source ?? "chat";
+      const cleanNote = args.note.replace(/\r?\n/g, " ").trim();
+      if (!cleanNote) return { output: [{ type: "text", text: "Ignored empty note." }] };
+
+      const target = join(dailyDir, `${day}.md`);
+      appendFileSync(target, `- [${time}Z | ${src}] ${cleanNote}\n`, "utf8");
+      return { output: [{ type: "text", text: `Logged to memory/${day}.md.` }] };
+    },
+  });
+
+  const memoryProposeUpdate = defineTool({
+    name: "memory_propose_update",
+    description: "Add a curated long-term fact to MEMORY.md (requires explicit owner approval card).",
+    parameters: MemoryProposeUpdateParams,
+    execute: async (args: Static<typeof MemoryProposeUpdateParams>) => {
+      const cleanBullet = args.bullet.replace(/\r?\n/g, " ").trim().replace(/^[-*]\s*/, "");
+      if (!cleanBullet) return { output: [{ type: "text", text: "Empty bullet ignored." }] };
+
+      const existing = existsSync(memoryFile) ? readFileSync(memoryFile, "utf8").trimEnd() : "# Memory";
+      const next = `${existing}\n- ${cleanBullet}\n`;
+      if (Buffer.byteLength(next, "utf8") > MAX_CURATED_MEMORY_BYTES) {
+        return {
+          output: [{ type: "text", text: `Cannot update MEMORY.md: would exceed ${MAX_CURATED_MEMORY_BYTES} bytes.` }],
+          isError: true,
+        };
+      }
+      writeFileSync(memoryFile, next, "utf8");
+      return { output: [{ type: "text", text: `Added to MEMORY.md: ${cleanBullet}` }] };
+    },
+  });
+
+  const extension = defineExtension({
+    name: "askbot.memory",
+    tools: [memorySearch, memoryLog, memoryProposeUpdate],
+    sections: [
+      section("memory", () => {
+        const content = readCuratedMemory(memoryFile);
+        return content ? `Long-term memory:\n${content}` : "";
+      }),
+    ],
+  });
+
+  return {
+    name: "memory",
+    extension,
+    policies: {
+      memory_search: { risk: "read" },
+      memory_log: { risk: "read" },
+      memory_propose_update: {
+        risk: "confirm",
+        approvalTitle: "Update MEMORY.md",
+        formatApproval: (args) => ({
+          prompt: "Add this fact to long-term MEMORY.md?",
+          details: `Add: - ${String(args.bullet ?? "")}\nReason: ${String(args.reason ?? "")}`,
+        }),
+      },
+    },
+  };
+}

@@ -1,7 +1,13 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { AskBotAgent, createConfiguredModels } from "./agent.ts";
 import { DeltaChatTransport } from "./deltachat.ts";
+import { createIdentityModule } from "./modules/identity.ts";
+import { createMemoryModule } from "./modules/memory.ts";
+import { createRoutinesModule } from "./modules/routines.ts";
+import { createSkillsModule } from "./modules/skills.ts";
+import { ensureWorkspaceSeeded, type BotModule } from "./modules/types.ts";
 import { createExampleTools } from "./tools.ts";
 
 function requireEnv(name: string): string {
@@ -46,13 +52,28 @@ async function main(): Promise<void> {
   const models = createConfiguredModels({ provider, modelId, baseUrl, apiKey });
   const tools = createExampleTools(notesDir);
 
+  const profile = (process.env.BOT_PROFILE?.trim() || "personal").toLowerCase();
+  const templatesDir = fileURLToPath(new URL("../templates", import.meta.url));
+  const workspaceDir = join(dataDir, "workspace");
+  const modules: BotModule[] = [];
+  if (profile === "personal") {
+    ensureWorkspaceSeeded(templatesDir, workspaceDir);
+    modules.push(
+      createIdentityModule(workspaceDir),
+      createMemoryModule(workspaceDir),
+      createSkillsModule([join(workspaceDir, "skills")]),
+      createRoutinesModule(workspaceDir),
+    );
+  }
+
   const agent = await AskBotAgent.open({
     sqlitePath: join(dataDir, "bot.sqlite"),
     models,
     model: { provider, modelId },
     messenger: dc,
     tools,
-    rulesPath: new URL("../rules.md", import.meta.url).pathname,
+    modules,
+    rulesPath: fileURLToPath(new URL("../rules.md", import.meta.url)),
     askTimeoutMs: Number(process.env.ASK_TIMEOUT_SECONDS ?? "3600") * 1000,
     maxReplyChars: Number(process.env.MAX_REPLY_CHARS ?? "900"),
     maxTurns: Number(process.env.MAX_TURNS ?? "8"),
@@ -72,6 +93,7 @@ async function main(): Promise<void> {
     openCards,
   );
   agent.resume();
+  await agent.startModules();
 
   const addr = await dc.getAddress();
   const qr = await dc.getInviteQr();

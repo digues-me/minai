@@ -46,6 +46,7 @@ import {
   type TerminalOutcome,
 } from "./ask.ts";
 import type { BotMessenger } from "./deltachat.ts";
+import type { BotModule, BotModuleRuntime } from "./modules/types.ts";
 import type { RegisteredBotTool, ToolPolicyMeta } from "./tools.ts";
 
 // --- Durable session document (stored in the same SQLite DB as pi-durable) ---
@@ -255,6 +256,8 @@ export interface AskBotOptions {
   readonly model: ModelRef;
   readonly messenger: BotMessenger;
   readonly tools: readonly RegisteredBotTool[];
+  readonly modules?: readonly BotModule[];
+  readonly primaryChatId?: number;
   readonly rulesPath?: string;
   readonly rulesText?: string;
   readonly askTimeoutMs?: number;
@@ -272,6 +275,9 @@ export class AskBotAgent {
   readonly #maxTurns: number;
   readonly #maxDailyCostUsd: number;
   readonly #now: () => number;
+  readonly #modules: readonly BotModule[];
+  readonly #primaryChatId?: number;
+  readonly #stopCallbacks: Array<() => Promise<void>> = [];
 
   private constructor(
     harness: Harness,
@@ -280,6 +286,8 @@ export class AskBotAgent {
     maxTurns: number,
     maxDailyCostUsd: number,
     now: () => number,
+    modules: readonly BotModule[],
+    primaryChatId?: number,
   ) {
     this.#harness = harness;
     this.#messenger = messenger;
@@ -287,6 +295,8 @@ export class AskBotAgent {
     this.#maxTurns = maxTurns;
     this.#maxDailyCostUsd = maxDailyCostUsd;
     this.#now = now;
+    this.#modules = modules;
+    this.#primaryChatId = primaryChatId;
   }
 
   static async open(options: AskBotOptions, context: Context = BACKGROUND_CONTEXT): Promise<AskBotAgent> {
@@ -302,6 +312,19 @@ export class AskBotAgent {
     const policyByTool = new Map<string, ToolPolicyMeta>();
     for (const item of options.tools) {
       policyByTool.set(item.tool.name, item.policy);
+    }
+
+    const modules = options.modules ?? [];
+    for (const mod of modules) {
+      for (const tool of mod.extension.tools ?? []) {
+        const policy = mod.policies[tool.name];
+        if (!policy) {
+          throw new Error(
+            `Module "${mod.name}" registers tool "${tool.name}" without an explicit risk policy`,
+          );
+        }
+        policyByTool.set(tool.name, policy);
+      }
     }
 
     let harnessRef: Harness | null = null;
@@ -370,7 +393,7 @@ export class AskBotAgent {
           const modelMsg = entry?.model?.[0];
           const rawText = modelMsg?.role === "assistant" ? extractAssistantText(modelMsg) : "";
 
-          if (chatId !== undefined && rawText.length > 0) {
+          if (chatId !== undefined && rawText.length > 0 && rawText.trim() !== "NO_REPLY") {
             const finalText = trimVisibly(rawText, maxReplyChars);
             await options.messenger.sendText(chatId, finalText);
           }
@@ -505,11 +528,12 @@ export class AskBotAgent {
       },
     });
 
+    const hasIdentityModule = modules.some((m) => m.name === "identity");
     const coreExtension = defineExtension({
       name: "askbot.core",
       tools: [askUserTool, ...options.tools.map((t) => t.tool)],
       tasks: [DeliverReplyTask],
-      sections: [section("rules", () => rulesText, { tag: false })],
+      sections: hasIdentityModule ? [] : [section("rules", () => rulesText, { tag: false })],
       hooks: [
         hook(GenerationTask, {
           onYield: async (answer, api, ctx) => {
@@ -668,6 +692,10 @@ export class AskBotAgent {
 
     const registry = createRegistry();
     registry.install(coreExtension);
+    for (const mod of modules) {
+      registry.install(mod.extension);
+    }
+    // Policy gate MUST be installed last so no module hook can mutate approved arguments.
     registry.install(policyGateExtension);
 
     const storage =
@@ -692,7 +720,16 @@ export class AskBotAgent {
     );
     harnessRef = harness;
 
-    return new AskBotAgent(harness, options.messenger, options.model, maxTurns, maxDailyCostUsd, nowFn);
+    return new AskBotAgent(
+      harness,
+      options.messenger,
+      options.model,
+      maxTurns,
+      maxDailyCostUsd,
+      nowFn,
+      modules,
+      options.primaryChatId,
+    );
   }
 
   get harness(): Harness {
@@ -703,8 +740,76 @@ export class AskBotAgent {
     this.#harness.resume();
   }
 
+  async startModules(): Promise<void> {
+    const runtime: BotModuleRuntime = {
+      runRoutine: (params) => this.runRoutine(params),
+    };
+    for (const mod of this.#modules) {
+      if (mod.start) {
+        const stop = await mod.start(runtime);
+        this.#stopCallbacks.push(stop);
+      }
+    }
+  }
+
   async close(context: Context = BACKGROUND_CONTEXT): Promise<void> {
+    for (const stop of this.#stopCallbacks.splice(0)) {
+      try {
+        await stop();
+      } catch {
+        // Ignore module shutdown errors.
+      }
+    }
     await this.#harness.close(context);
+  }
+
+  async runRoutine(
+    params: { routineId: string; slotKey: string; prompt: string; maxTurns: number },
+    context: Context = BACKGROUND_CONTEXT,
+  ): Promise<{ delivered: boolean; text: string }> {
+    const state = await this.#harness.snapshot(BotStateDoc, context);
+    const chatId =
+      this.#primaryChatId ??
+      (state ? Number(Object.keys(state.chats)[0] ?? NaN) : NaN);
+    if (!Number.isFinite(chatId)) {
+      return { delivered: false, text: "" };
+    }
+
+    // Each routine occurrence runs in its own isolated conversation bound to the owner's chatId.
+    const conv = await this.#harness.createConversation(
+      {
+        ownership: { kind: "ownerless" },
+        agent: {
+          model: this.#model,
+          maxTurns: params.maxTurns,
+        },
+      },
+      context,
+    );
+    await this.#harness.commit(async (tx) => {
+      const doc = await tx.doc(BotStateDoc);
+      doc.chatByConversation[conv.id] = chatId;
+    }, context);
+
+    const sub = await conv.submit(
+      {
+        type: "input",
+        content: `[Routine: ${params.routineId}]\n${params.prompt}`,
+        requestId: params.slotKey,
+      },
+      context,
+    );
+    const settled = await sub.wait(context);
+    if (settled.status !== "done" || settled.type !== "input") {
+      return { delivered: false, text: "" };
+    }
+    const entry = await conv.commit((tx) => tx.entry(AssistantEntry, settled.answer), context);
+    const modelMsg = entry?.model?.[0];
+    const text = modelMsg?.role === "assistant" ? extractAssistantText(modelMsg) : "";
+    return {
+      delivered: text.length > 0 && text.trim() !== "NO_REPLY",
+      text,
+    };
   }
 
   async getOpenCards(
