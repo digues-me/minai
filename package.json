@@ -1,9 +1,9 @@
 {
-  "name": "ask-bot-starter",
+  "name": "minai",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Modular Delta Chat AI bot starter using webxdc-native ask v1 and pi-durable",
+  "description": "Encrypted personal AI agent over Delta Chat / Digues using pi-durable and webxdc-native",
   "license": "MIT",
   "engines": {
     "node": ">=22.18.0"

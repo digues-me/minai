@@ -45,7 +45,7 @@ async function main(): Promise<void> {
     accountsDir,
     tempDir: join(dataDir, "tmp"),
     accountUri: process.env.DC_ACCOUNT_URI?.trim() || undefined,
-    botName: process.env.DC_BOT_NAME?.trim() || "Ask Bot",
+    botName: process.env.DC_BOT_NAME?.trim() || "Minai",
     allowedContacts,
   });
 
