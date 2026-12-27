@@ -1,8 +1,8 @@
 # minai
 
-an encrypted personal AI agent you talk to over 1:1 Delta Chat / Digues, built on [pi-durable](https://github.com/earendil-works/pi) and [webxdc-native](https://github.com/digues-me/webxdc-native)
+personal ai agent you talk to over encrypted 1:1 Delta Chat (or Digues), built on [pi-durable](https://github.com/earendil-works/pi) and [webxdc-native](https://github.com/digues-me/webxdc-native)
 
-bring your own model provider (Claude, OpenAI, Gemini, OpenRouter, or local OpenAI-compatible servers), keep your soul, memory, skills, and routines in plain Markdown, and approve risky tool calls from your phone with native `ask` cards
+use any model provider (Claude, OpenAI, Gemini, OpenRouter, or a local OpenAI-compatible server). your persona, memory, skills, and routines live in plain Markdown files, and risky tool calls open an approval card on your phone
 
 ## architecture
 
@@ -41,30 +41,30 @@ flowchart TD
   class skills,rout green
 ```
 
-the policy gate is always installed last, so no module can bypass or rewrite an approved tool call. open `.ask.xdc` cards live in SQLite and survive process restarts
+the policy gate runs last, so no module can skip or alter an approved tool call. open `.ask.xdc` cards are stored in SQLite and survive restarts
 
 ## quick start
 
-needs Node.js 22.18+ (built-in `node:sqlite` and native TypeScript)
+needs Node.js 22.18+
 
 ```bash
 npm install
 cp .env.example .env
-# set ALLOWED_CONTACTS and your provider API key (e.g. ANTHROPIC_API_KEY or OPENAI_API_KEY)
+# set ALLOWED_CONTACTS and your provider API key (ANTHROPIC_API_KEY, OPENAI_API_KEY, etc)
 npm run typecheck
 npm test
 npm run dev
 ```
 
-on first run, `templates/` (`SOUL.md`, `RULES.md`, `MEMORY.md`, `routines/`) are copied into `data/workspace/` so `git pull` never overwrites your personal files
+on first run, `templates/` (`SOUL.md`, `RULES.md`, `MEMORY.md`, `routines/`) are copied into `data/workspace/` so `git pull` never overwrites your own files
 
-## profiles and modules
+## profiles
 
-- `BOT_PROFILE=personal` (default): loads `identity`, `memory` (`memory_search`, `memory_log`, and approval-gated `memory_propose_update`), `skills` (auto-discovers `data/workspace/skills/*/SKILL.md` on demand), and `routines` (isolated conversations, silent on `NO_REPLY`)
-- `BOT_PROFILE=minimal`: runs only the core chat loop, `ask_user` (single or `1/4` batches), and scoped example tools
+- `BOT_PROFILE=personal` (default): loads `identity`, `memory`, `skills` (`data/workspace/skills/*/SKILL.md`), and `routines` (isolated runs, silent on `NO_REPLY`)
+- `BOT_PROFILE=minimal`: runs only the chat loop, `ask_user` (single or `1/4` batches), and two small example tools
 
 ## deploy
 
-- Docker: `deploy/docker/docker-compose.yml`
+- docker: `deploy/docker/docker-compose.yml`
 - isolated worker VMs (`t3os` on x86_64 or Gondolin on Apple Silicon): see `deploy/t3os/README.md`
-- if you already have your own agent and only want the Delta Chat / `webxdc-native` bridge, use [webxdc-native-bridge](https://github.com/digues-me/webxdc-native-bridge) instead
+- if you already have your own agent and just want the Delta Chat / `webxdc-native` bridge, use [webxdc-native-bridge](https://github.com/digues-me/webxdc-native-bridge) instead

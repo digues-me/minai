@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Encrypted personal AI agent over Delta Chat / Digues using pi-durable and webxdc-native",
+  "description": "personal ai agent over encrypted delta chat with native ask cards",
   "license": "MIT",
   "engines": {
     "node": ">=22.18.0"

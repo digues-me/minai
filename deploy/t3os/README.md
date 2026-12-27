@@ -1,14 +1,14 @@
-# Optional isolated worker targets (`t3os` and Gondolin)
+# isolated worker VMs (`t3os` and Gondolin)
 
-Keep the bot brain (Delta Chat account, SQLite state, API keys, and the `beforeTool` approval gate) **outside** any unrestricted worker VM.
+keep `minai` (the Delta Chat account, SQLite state, API keys, and approval gate) outside any unrestricted worker VM
 
-## Using a `t3os` VM (x86_64)
+## `t3os` VM (x86_64)
 
-- `t3os` (https://github.com/pingdotgg/t3os) turns an x86_64 Ubuntu 26.04 machine or VM into an agent worker box with passwordless `sudo` and dynamic virtual displays/Chrome.
-- Do **not** run `ask-bot-starter` or store your API keys inside `t3os`.
-- Instead, run `ask-bot-starter` locally or in `deploy/docker/`, and execute heavy shell/browser tasks on the `t3os` VM over SSH (e.g. via `@earendil-works/pi-env` or a scoped SSH tool with `risk: "confirm"`).
+- `t3os` (https://github.com/pingdotgg/t3os) turns an x86_64 Ubuntu 26.04 machine or VM into a worker box with passwordless `sudo` and virtual displays/Chrome
+- do not run `minai` or store your API keys inside `t3os`
+- run `minai` locally or in `deploy/docker/`, and send shell or browser work to the `t3os` VM over SSH (for example with `@earendil-works/pi-env` or a scoped SSH tool with `risk: "confirm"`)
 
-## Apple Silicon Macs (`arm64`)
+## Apple Silicon (`arm64`)
 
-- `t3os` does not support ARM64.
-- For local micro-VM isolation on Apple Silicon, evaluate **Gondolin** (https://github.com/earendil-works/gondolin), which runs Linux micro-VMs natively on Apple Silicon with outbound domain filtering and secret isolation.
+- `t3os` does not run on ARM64
+- for local micro-VMs on Apple Silicon, look at Gondolin (https://github.com/earendil-works/gondolin), which runs Linux micro-VMs on Apple Silicon with outbound domain filtering and secret isolation

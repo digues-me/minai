@@ -1,5 +1,5 @@
-# Memory
+# memory
 
-Curated, stable facts about the owner and ongoing projects (kept under 4 KB).
+stable facts about the owner and ongoing projects (keep under 4 KB)
 
-- Owner timezone: Europe/Madrid
+- owner timezone: Europe/Madrid

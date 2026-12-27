@@ -59,7 +59,7 @@ describe("Personal agent modules (identity, memory, skills, routines)", () => {
 
       ensureWorkspaceSeeded(templatesDir, workspaceDir);
       assert.ok(readFileSync(join(workspaceDir, "SOUL.md"), "utf8").includes("Delta Chat"));
-      assert.ok(readFileSync(join(workspaceDir, "MEMORY.md"), "utf8").includes("Memory"));
+      assert.ok(readFileSync(join(workspaceDir, "MEMORY.md"), "utf8").toLowerCase().includes("memory"));
       assert.equal(loadRoutines(join(workspaceDir, "routines")).length, 1);
 
       // Customize SOUL.md and re-seed -> user edits must be preserved
