@@ -46,6 +46,7 @@ async function main(): Promise<void> {
     tempDir: join(dataDir, "tmp"),
     accountUri: process.env.DC_ACCOUNT_URI?.trim() || undefined,
     botName: process.env.DC_BOT_NAME?.trim() || "Minai",
+    avatarPath: fileURLToPath(new URL("../assets/minai.png", import.meta.url)),
     allowedContacts,
   });
 
