@@ -1,70 +1,187 @@
-# minai
+<p align="center">
+  <img src="assets/minai.png" width="120" height="120" alt="Minai, a tiny sprite in a purple hooded tunic"><br>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/minai-wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/minai-wordmark-light.svg">
+    <img src="assets/minai-wordmark-light.svg" width="160" height="56" alt="minai">
+  </picture>
+</p>
 
-personal ai agent you talk to over encrypted 1:1 Delta Chat (Digues or Parla), built on [pi-durable](https://github.com/earendil-works/pi) and [webxdc-native](https://github.com/digues-me/webxdc-native)
+<p align="center">
+  <strong>A personal AI agent you talk to over encrypted Delta Chat</strong><br>
+  Chat with it from <a href="https://github.com/digues-me/digues-ios">Digues</a> or <a href="https://github.com/trufae/parla">Parla</a>, and approve risky actions with a tap
+</p>
 
-use any model provider (Claude, OpenAI, Gemini, OpenRouter, or a local OpenAI-compatible server). your persona, memory, skills, and routines live in plain Markdown files, and risky tool calls open an approval card on your phone
+<p align="center">
+  <sub>Node.js 22.18+ &nbsp;·&nbsp; TypeScript &nbsp;·&nbsp; pi-durable &nbsp;·&nbsp; MIT</sub>
+</p>
 
-## architecture
+<p align="center">
+  <a href="#about">About</a> &nbsp;·&nbsp;
+  <a href="#how-a-turn-works">How it works</a> &nbsp;·&nbsp;
+  <a href="#features">Features</a> &nbsp;·&nbsp;
+  <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
+  <a href="#deploy">Deploy</a> &nbsp;·&nbsp;
+  <a href="#credits">Credits</a>
+</p>
+
+## About
+
+minai is an AI agent that lives in a Delta Chat account. You message it in a 1:1 chat like any other contact, and it answers in short replies sized for a phone screen
+
+It works with Claude, OpenAI, Gemini, OpenRouter or any local OpenAI-compatible server. Its persona, memory, skills and routines are plain Markdown files you can open and edit. Any tool call that is not marked read-only stops and sends you an approval card, and nothing runs until you tap it
+
+It is built on [pi-durable](https://github.com/earendil-works/pi), so conversations, open cards and pending approvals are stored in SQLite and survive restarts
+
+### Meet Minai
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/minai-sprites-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/minai-sprites-light.png">
+    <img src="assets/minai-sprites-light.png" width="560" alt="Four tiny minairons in purple hooded tunics">
+  </picture>
+</p>
+
+> [!NOTE]
+> *"Què farem, què direm?"* ("What shall we do, what shall we say?")
+>
+> In Pyrenean folklore, [*minairons*](https://en.wikipedia.org/wiki/Minair%C3%B3) are tiny, tireless sprites kept inside a small tube (*canut*). Open it and they burst out asking for work, and they never stop until you give them some. Minai is one of them, and the mascot of [Digues](https://github.com/digues-me/digues-ios), which means "say" in [Catalan](https://en.wikipedia.org/wiki/Catalan_language). The story is retold in [Pep Coll](https://en.wikipedia.org/wiki/Pep_Coll)'s novel [*Què farem, què direm?*](https://ca.wikipedia.org/wiki/Qu%C3%A8_farem,_qu%C3%A8_direm%3F)
+
+## How a turn works
 
 ```mermaid
 %%{init: {"flowchart": {"htmlLabels": false}}}%%
-flowchart TD
-  phone["📱 your device\nDigues / Parla\nDelta Chat"]
-  dc["🔒 Delta Chat\n1:1 allowlist"]
-  agent["⚙️ minai\npi-durable\nnode:sqlite"]
-  gate["🛡️ policy gate\nbeforeTool"]
-  soul["🧠 identity\nSOUL + RULES"]
-  mem["📝 memory\nMEMORY + logs"]
-  skills["🧩 skills\nSKILL.md"]
-  rout["⏰ routines\nNO_REPLY"]
+flowchart LR
+  you["📱 you\nDigues/Parla"]
+  bot["⚙️ minai\npi-durable"]
+  gate{"🛡️ policy\ngate"}
+  card["🗳️ approval\ncard"]
+  tool["🧩 tool\nruns"]
 
-  phone <--> dc
-  dc <--> agent
-  agent --> gate
-  agent --> soul
-  agent --> mem
-  agent --> skills
-  rout --> agent
+  you -- "1:1 chat" --> bot
+  bot -- "tool call" --> gate
+  gate -- "read" --> tool
+  gate -- "confirm" --> card
+  card -- "approve" --> tool
+  card -. "tap" .- you
+  tool --> bot
+  bot -- "reply" --> you
 
   classDef cyan fill:#06b6d433,stroke:#06b6d4,stroke-width:1.5px
-  classDef slate fill:#64748b2e,stroke:#94a3b8,stroke-width:1.2px
   classDef blue fill:#3b82f633,stroke:#3b82f6,stroke-width:1.5px
   classDef amber fill:#f59e0b2e,stroke:#f59e0b,stroke-width:1.5px
   classDef violet fill:#8b5cf62e,stroke:#8b5cf6,stroke-width:1.5px
   classDef green fill:#10b9812e,stroke:#10b981,stroke-width:1.5px
 
-  class phone cyan
-  class dc slate
-  class agent blue
+  class you cyan
+  class bot blue
   class gate amber
-  class soul,mem violet
-  class skills,rout green
+  class card violet
+  class tool green
 ```
 
-the policy gate runs last, so no module can skip or alter an approved tool call. open `.ask.xdc` cards are stored in SQLite and survive restarts
+Every tool declares a risk: `read` or `confirm`. A `read` tool runs right away. Anything else, including a tool with no declared risk, parks the turn and sends a `.ask.xdc` card to your chat showing exactly what it wants to do. If you approve, it runs. If you deny, or the card expires (one hour by default), it is blocked and the agent is told so
 
-## quick start
+The gate is installed last, after every module, so no other hook can change the arguments you approved. Cards you tap while minai is offline are delivered on startup, before any conversation resumes, so they don't expire by mistake
 
-needs Node.js 22.18+
+## Features
 
-```bash
+### 💬 Chat
+
+- Talks only in 1:1 chats with the addresses in `ALLOWED_CONTACTS`. Groups and everyone else are ignored
+- Replies longer than `MAX_REPLY_CHARS` (900 by default) are sent back to the model to be rewritten shorter
+- `ask_user` sends a native question card: one question, or a batch of 2 to 4, each with up to 8 options and optional free text
+- `MAX_TURNS` limits how many steps one reply can take, and `MAX_DAILY_COST_USD` caps model spend per chat each UTC day
+
+### 🧠 Identity and memory
+
+The `personal` profile reads your workspace in `data/workspace/`:
+
+| File | What it does |
+| --- | --- |
+| `SOUL.md`, `RULES.md` | Persona and rules, loaded into the system prompt (up to 4 KB each) |
+| `MEMORY.md` | Long-term facts, always in the prompt, capped at 4 KB |
+| `memory/YYYY-MM-DD.md` | Daily logs that minai appends to, each line timestamped and tagged with its source |
+
+`memory_search` searches `MEMORY.md` and the 30 most recent daily logs. Adding a fact to `MEMORY.md` goes through `memory_propose_update`, which always asks for your approval first
+
+### 🧩 Skills
+
+Put a skill folder at `data/workspace/skills/<name>/SKILL.md` with a `name` and `description` in its frontmatter. Only the list of names and descriptions goes into the prompt. minai loads the full instructions with `skill_read` when it needs them
+
+### ⏰ Routines
+
+Each Markdown file in `data/workspace/routines/` is a scheduled prompt:
+
+```markdown
+---
+id: daily-checkin
+enabled: true
+intervalMinutes: 1440
+maxTurns: 4
+---
+check today's notes and memory. if there is a real blocker or reminder
+worth surfacing right now, send one short message or an `ask_user` card.
+otherwise reply with exact `NO_REPLY`
+```
+
+Each run gets its own conversation, and a routine never overlaps with its previous run. A reply of exactly `NO_REPLY` sends nothing, so routines stay quiet unless they have something to say. The bundled `daily-checkin` routine starts disabled
+
+### 🔧 Starter tools
+
+minai ships two small example tools that store notes in `data/notes/`: `read_note` (read-only) and `save_note` (needs approval). There is no shell or general filesystem tool. Add your own tools with a risk policy; any tool registered without a policy makes startup fail
+
+## Quick start
+
+Needs Node.js 22.18 or newer, and an email address you use with Delta Chat
+
+```sh
+git clone https://github.com/digues-me/minai.git
+cd minai
 npm install
 cp .env.example .env
-# set ALLOWED_CONTACTS and your provider API key (ANTHROPIC_API_KEY, OPENAI_API_KEY, etc)
-npm run typecheck
-npm test
+```
+
+In `.env`, set `ALLOWED_CONTACTS` to your own address, pick `AI_PROVIDER` and `AI_MODEL`, and add the matching API key. For a local server (Ollama, LM Studio, vLLM), set `AI_BASE_URL` and `AI_API_KEY` instead
+
+```sh
 npm run dev
 ```
 
-on first run, `templates/` (`SOUL.md`, `RULES.md`, `MEMORY.md`, `routines/`) are copied into `data/workspace/` so `git pull` never overwrites your own files
+On first start, minai creates its chatmail account from `DC_ACCOUNT_URI` and prints its address and an invite link. Open the invite in Digues or Parla and say hello
 
-## profiles
+The files in `templates/` (`SOUL.md`, `RULES.md`, `MEMORY.md`, `routines/`) are copied into `data/workspace/` once, so a `git pull` never overwrites your edits
 
-- `BOT_PROFILE=personal` (default): loads `identity`, `memory`, `skills` (`data/workspace/skills/*/SKILL.md`), and `routines` (isolated runs, silent on `NO_REPLY`)
-- `BOT_PROFILE=minimal`: runs only the chat loop, `ask_user` (single or `1/4` batches), and two small example tools
+### Profiles
 
-## deploy
+| `BOT_PROFILE` | Loads |
+| --- | --- |
+| `personal` (default) | Chat, approval cards, identity, memory, skills and routines |
+| `minimal` | Chat, `ask_user` and the two starter tools |
 
-- docker: `deploy/docker/docker-compose.yml`
-- isolated worker VMs (`t3os` on x86_64 or Gondolin on Apple Silicon): see `deploy/t3os/README.md`
-- if you already have your own agent and just want the Delta Chat / `webxdc-native` bridge, use [webxdc-native-bridge](https://github.com/digues-me/webxdc-native-bridge) instead
+### Tests
+
+```sh
+npm run typecheck
+npm test
+npm run test:smoke   # real Delta Chat round trip
+```
+
+## Deploy
+
+- Docker: `deploy/docker/docker-compose.yml`
+- Isolated worker VMs: keep minai, its keys and its approval gate outside any unrestricted VM, and send shell or browser work there over SSH. See [`deploy/t3os/README.md`](deploy/t3os/README.md) for `t3os` on x86_64 and Gondolin on Apple Silicon
+- Already have an agent? If you only need the Delta Chat and approval card bridge, use [webxdc-native-bridge](https://github.com/digues-me/webxdc-native-bridge)
+
+## Credits
+
+Made by Marc Güell Segarra in Valls with ❤️ and the help of AI ([ondori.dev](https://ondori.dev/))
+
+Built on [pi-durable](https://github.com/earendil-works/pi) by Earendil Works and [webxdc-native](https://github.com/digues-me/webxdc-native). The messaging layer is [chatmail core](https://github.com/chatmail/core) via `@deltachat/stdio-rpc-server`, by the chatmail and [Delta Chat](https://delta.chat) contributors
+
+minai is independent and not affiliated with Delta Chat
+
+## License
+
+Licensed under the [MIT License](LICENSE)
