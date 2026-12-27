@@ -1,6 +1,6 @@
 # minai
 
-personal ai agent you talk to over encrypted 1:1 Delta Chat (or Digues), built on [pi-durable](https://github.com/earendil-works/pi) and [webxdc-native](https://github.com/digues-me/webxdc-native)
+personal ai agent you talk to over encrypted 1:1 Delta Chat (Digues or Parla), built on [pi-durable](https://github.com/earendil-works/pi) and [webxdc-native](https://github.com/digues-me/webxdc-native)
 
 use any model provider (Claude, OpenAI, Gemini, OpenRouter, or a local OpenAI-compatible server). your persona, memory, skills, and routines live in plain Markdown files, and risky tool calls open an approval card on your phone
 
@@ -9,7 +9,7 @@ use any model provider (Claude, OpenAI, Gemini, OpenRouter, or a local OpenAI-co
 ```mermaid
 %%{init: {"flowchart": {"htmlLabels": false}}}%%
 flowchart TD
-  phone["📱 your phone\nDigues\nDelta Chat"]
+  phone["📱 your device\nDigues / Parla\nDelta Chat"]
   dc["🔒 Delta Chat\n1:1 allowlist"]
   agent["⚙️ minai\npi-durable\nnode:sqlite"]
   gate["🛡️ policy gate\nbeforeTool"]
