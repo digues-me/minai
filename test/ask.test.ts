@@ -9,6 +9,7 @@ import {
   buildOpenQuestionSnapshot,
   buildStatusUpdateEnvelope,
   buildTerminalSnapshot,
+  escapeControlAndBidi,
   getAskXdcBuffer,
   parseIncomingAction,
   reduceAskUpdates,
@@ -29,6 +30,22 @@ describe("ask v1 conformance fixtures", () => {
 
   it("loads all 11 official fixtures", () => {
     assert.equal(files.length, 11);
+  });
+
+  it("ships a valid webxdc-native v1 manifest using the `type` field", () => {
+    const manifestPath = join(dirname(FIXTURES_DIR), "native.json");
+    const raw = readFileSync(manifestPath, "utf8");
+    assert.ok(Buffer.byteLength(raw, "utf8") <= 1024);
+    const manifest = JSON.parse(raw) as Record<string, unknown>;
+    assert.equal(manifest.schema, 1);
+    assert.equal(manifest.type, "ask");
+    assert.equal(manifest.version, 1);
+    assert.equal("profile" in manifest, false);
+  });
+
+  it("escapes control, bidi, and zero-width characters visibly for approvals", () => {
+    const escaped = escapeControlAndBidi("echo \u202Ehello\u200B\u0007\nline2");
+    assert.equal(escaped, "echo \\u202Ehello\\u200B\\u0007\nline2");
   });
 
   for (const file of files) {

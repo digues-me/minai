@@ -226,6 +226,22 @@ export function buildOpenBatchQuestionSnapshot(
   return { ok: true, snapshot };
 }
 
+/**
+ * Escapes control, bidi, zero-width, and tag characters visibly so an owner
+ * never approves text that differs silently from what executes.
+ */
+export function escapeControlAndBidi(text: string): string {
+  return text.replace(
+    /[\u0000-\u0009\u000B-\u001F\u007F-\u009F\u061C\u200B\u200E\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069]|\p{Default_Ignorable_Code_Point}/gu,
+    (ch: string) => {
+      const cp = ch.codePointAt(0)!;
+      return cp <= 0xffff
+        ? `\\u${cp.toString(16).toUpperCase().padStart(4, "0")}`
+        : `\\u{${cp.toString(16).toUpperCase()}}`;
+    },
+  );
+}
+
 export function buildOpenApprovalSnapshot(
   input: ApprovalCardInput,
 ): { ok: true; snapshot: AskSnapshot } | { ok: false; reason: "prompt_too_long" | "details_too_long" | "invalid"; error: string } {

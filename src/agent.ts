@@ -40,6 +40,7 @@ import {
   buildOpenQuestionSnapshot,
   buildTerminalSnapshot,
   codePointLength,
+  escapeControlAndBidi,
   parseIncomingAction,
   type AskBatchAnswer,
   type AskSnapshot,
@@ -610,11 +611,14 @@ export class AskBotAgent {
                       details: JSON.stringify(argsObj, null, 2),
                     };
 
-                if (codePointLength(formatted.prompt.trim()) > 500) {
+                const safePrompt = escapeControlAndBidi(formatted.prompt);
+                const safeDetails = escapeControlAndBidi(formatted.details);
+
+                if (codePointLength(safePrompt.trim()) > 500) {
                   return { block: "Approval prompt exceeds 500 code points" };
                 }
 
-                let detailsText = formatted.details;
+                let detailsText = safeDetails;
                 if (codePointLength(detailsText.trim()) > 500) {
                   // Never silently truncate approval arguments: send full details first.
                   await options.messenger.sendText(
@@ -626,7 +630,7 @@ export class AskBotAgent {
 
                 const built = buildOpenApprovalSnapshot({
                   title: policy?.approvalTitle ?? call.name,
-                  prompt: formatted.prompt,
+                  prompt: safePrompt,
                   details: detailsText,
                 });
                 if (!built.ok) {
@@ -956,14 +960,21 @@ export class AskBotAgent {
     const prevSerial = state.lastSerialByMsgId[String(msgId)] ?? 0;
     if (serial <= prevSerial) return "ignored";
 
-    await this.#harness.commit(async (tx) => {
-      const doc = await tx.doc(BotStateDoc);
-      doc.lastSerialByMsgId[String(msgId)] = serial;
-    }, context);
+    const commitSerial = async (): Promise<void> => {
+      await this.#harness.commit(async (tx) => {
+        const doc = await tx.doc(BotStateDoc);
+        if ((doc.lastSerialByMsgId[String(msgId)] ?? 0) < serial) {
+          doc.lastSerialByMsgId[String(msgId)] = serial;
+        }
+      }, context);
+    };
 
     // Strictly validate against the bot's own stored open snapshot (ignores peer-injected snapshots).
     const action = parseIncomingAction(payload, card.snapshot);
-    if (!action) return "ignored";
+    if (!action) {
+      await commitSerial();
+      return "ignored";
+    }
 
     let signalResult;
     if (card.kind === "approval") {
@@ -1013,8 +1024,14 @@ export class AskBotAgent {
       );
     }
 
-    if (signalResult === "delivered") return "delivered";
-    if (signalResult === "duplicate") return "duplicate";
+    if (signalResult === "delivered") {
+      await commitSerial();
+      return "delivered";
+    }
+    if (signalResult === "duplicate") {
+      await commitSerial();
+      return "duplicate";
+    }
 
     // Task already closed/expired: echo terminal expired snapshot so client UI closes cleanly.
     let cardToEcho: StoredCard | null = null;
@@ -1024,6 +1041,9 @@ export class AskBotAgent {
       if (current && !current.closed) {
         cardToEcho = JSON.parse(JSON.stringify(current)) as StoredCard;
         doc.cards[cardId] = { ...cardToEcho, closed: true };
+      }
+      if ((doc.lastSerialByMsgId[String(msgId)] ?? 0) < serial) {
+        doc.lastSerialByMsgId[String(msgId)] = serial;
       }
     }, context);
     if (cardToEcho) {

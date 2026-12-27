@@ -9,7 +9,7 @@
 
 <p align="center">
   <strong>A personal AI agent you talk to over encrypted Delta Chat</strong><br>
-  Chat with it from <a href="https://github.com/digues-me/digues-ios">Digues</a> or <a href="https://github.com/trufae/parla">Parla</a>, and approve risky actions with a tap
+  Chat with it from <a href="https://github.com/digues-me/digues-ios">Digues</a>, <a href="https://github.com/trufae/parla">Parla</a>, or any <a href="https://delta.chat">Delta Chat</a> client, and approve risky actions with a tap
 </p>
 
 <p align="center">
@@ -27,9 +27,11 @@
 
 ## About
 
-minai is an AI agent that lives in a Delta Chat account. You message it in a 1:1 chat like any other contact, and it answers in short replies sized for a phone screen
+minai is an AI agent that connects directly to Delta Chat through its own RPC transport and uses the [webxdc-native](https://github.com/digues-me/webxdc-native) protocol (`ask` v1, draft) for question and approval cards. Cards render natively in [Digues](https://github.com/digues-me/digues-ios) (builds with `ask` v1 support) and fall back to an interactive WebXDC app in [Parla](https://github.com/trufae/parla) and [Delta Chat](https://delta.chat)
 
-It works with Claude, OpenAI, Gemini, OpenRouter or any local OpenAI-compatible server. Its persona, memory, skills and routines are plain Markdown files you can open and edit. Any tool call that is not marked read-only stops and sends you an approval card, and nothing runs until you tap it
+Already have an AI agent (Claude Code, Codex, Hermes, OpenClaw) and only need the Delta Chat bridge? Use [webxdc-native-bridge](https://github.com/digues-me/webxdc-native-bridge) instead
+
+It works with Claude, OpenAI, Gemini, OpenRouter or any local OpenAI-compatible server. Its persona, memory, skills and routines are plain Markdown files you can open and edit. Any tool call that is not marked `read` stops and sends you an approval card, and nothing runs until you tap it
 
 It is built on [pi-durable](https://github.com/earendil-works/pi), so conversations, open cards and pending approvals are stored in SQLite and survive restarts
 
@@ -53,7 +55,7 @@ It is built on [pi-durable](https://github.com/earendil-works/pi), so conversati
 ```mermaid
 %%{init: {"flowchart": {"htmlLabels": false}}}%%
 flowchart LR
-  you["📱 you\nDigues/Parla"]
+  you["📱 you\nDigues / Parla / Delta Chat"]
   bot["⚙️ minai\npi-durable"]
   gate{"🛡️ policy\ngate"}
   card["🗳️ approval\ncard"]
@@ -81,7 +83,7 @@ flowchart LR
   class tool green
 ```
 
-Every tool declares a risk: `read` or `confirm`. A `read` tool runs right away. Anything else, including a tool with no declared risk, parks the turn and sends a `.ask.xdc` card to your chat showing exactly what it wants to do. If you approve, it runs. If you deny, or the card expires (one hour by default), it is blocked and the agent is told so
+Every registered tool must declare a risk policy (`read` or `confirm`) or startup fails. At runtime, the policy gate lets `read` tools run right away (`memory_log` appends to daily notes under `read`; `ask_user` sends a question card directly) and parks any `confirm` or undeclared tool behind a `.ask.xdc` approval card showing exactly what it wants to do. If you approve, it runs. If you deny, or the card expires (one hour by default), it is blocked and the agent is told so
 
 The gate is installed last, after every module, so no other hook can change the arguments you approved. Cards you tap while minai is offline are delivered on startup, before any conversation resumes, so they don't expire by mistake
 
@@ -149,7 +151,7 @@ In `.env`, set `ALLOWED_CONTACTS` to your own address, pick `AI_PROVIDER` and `A
 npm run dev
 ```
 
-On first start, minai creates its chatmail account from `DC_ACCOUNT_URI` and prints its address and an invite link. Open the invite in Digues or Parla and say hello
+On first start, minai creates its chatmail account from `DC_ACCOUNT_URI` and prints its address and an invite link. Open the invite in Digues, Parla, or any Delta Chat client and say hello
 
 The files in `templates/` (`SOUL.md`, `RULES.md`, `MEMORY.md`, `routines/`) are copied into `data/workspace/` once, so a `git pull` never overwrites your edits
 
@@ -172,7 +174,6 @@ npm run test:smoke   # real Delta Chat round trip
 
 - Docker: `deploy/docker/docker-compose.yml`
 - Isolated worker VMs: keep minai, its keys and its approval gate outside any unrestricted VM, and send shell or browser work there over SSH. See [`deploy/t3os/README.md`](deploy/t3os/README.md) for `t3os` on x86_64 and Gondolin on Apple Silicon
-- Already have an agent? If you only need the Delta Chat and approval card bridge, use [webxdc-native-bridge](https://github.com/digues-me/webxdc-native-bridge)
 
 ## Credits
 
