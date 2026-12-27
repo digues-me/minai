@@ -55,32 +55,10 @@ It is built on [pi-durable](https://github.com/earendil-works/pi), so conversati
 ```mermaid
 %%{init: {"flowchart": {"htmlLabels": false}}}%%
 flowchart LR
-  you["📱 you\nDigues / Parla / Delta Chat"]
-  bot["⚙️ minai\npi-durable"]
-  gate{"🛡️ policy\ngate"}
-  card["🗳️ approval\ncard"]
-  tool["🧩 tool\nruns"]
-
-  you -- "1:1 chat" --> bot
-  bot -- "tool call" --> gate
-  gate -- "read" --> tool
-  gate -- "confirm" --> card
-  card -- "approve" --> tool
-  card -. "tap" .- you
-  tool --> bot
-  bot -- "reply" --> you
-
-  classDef cyan fill:#06b6d433,stroke:#06b6d4,stroke-width:1.5px
-  classDef blue fill:#3b82f633,stroke:#3b82f6,stroke-width:1.5px
-  classDef amber fill:#f59e0b2e,stroke:#f59e0b,stroke-width:1.5px
-  classDef violet fill:#8b5cf62e,stroke:#8b5cf6,stroke-width:1.5px
-  classDef green fill:#10b9812e,stroke:#10b981,stroke-width:1.5px
-
-  class you cyan
-  class bot blue
-  class gate amber
-  class card violet
-  class tool green
+  you["Digues · Parla\nDelta Chat"] <-->|1:1 chat| bot["minai"]
+  bot -->|read| tool["Tool runs"]
+  bot -->|confirm| card["Approval card"]
+  card -->|approved| tool
 ```
 
 Every registered tool must declare a risk policy (`read` or `confirm`) or startup fails. At runtime, the policy gate lets `read` tools run right away (`memory_log` appends to daily notes under `read`; `ask_user` sends a question card directly) and parks any `confirm` or undeclared tool behind a `.ask.xdc` approval card showing exactly what it wants to do. If you approve, it runs. If you deny, or the card expires (one hour by default), it is blocked and the agent is told so

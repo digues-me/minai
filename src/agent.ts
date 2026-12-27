@@ -1,5 +1,6 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { createModels, createProvider, type MutableModels } from "@earendil-works/pi-ai/models";
+import { FileCredentialStore } from "./auth.ts";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
@@ -198,14 +199,16 @@ export interface ProviderConfig {
   readonly modelId: string;
   readonly baseUrl?: string;
   readonly apiKey?: string;
+  readonly credentialsPath?: string;
 }
 
 /**
- * Configures pi-ai with API-key providers only.
- * Does not expose third-party subscription OAuth flows.
+ * Configures pi-ai with API-key providers and optional file-backed OAuth
+ * credentials (e.g. OpenAI Sign in with ChatGPT stored in data/oauth.json).
  */
 export function createConfiguredModels(cfg: ProviderConfig): MutableModels {
-  const models = createModels();
+  const credentials = cfg.credentialsPath ? new FileCredentialStore(cfg.credentialsPath) : undefined;
+  const models = createModels(credentials ? { credentials } : undefined);
   if (cfg.baseUrl) {
     const custom = createProvider({
       id: cfg.provider,

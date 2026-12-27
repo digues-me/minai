@@ -1,0 +1,57 @@
+import { join } from "node:path";
+import { createInterface } from "node:readline/promises";
+import { stdin, stdout } from "node:process";
+import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
+import { FileCredentialStore } from "./auth.ts";
+
+async function main(): Promise<void> {
+  const dataDir = process.env.DATA_DIR?.trim() || "./data";
+  const credentialsPath = join(dataDir, "oauth.json");
+  const store = new FileCredentialStore(credentialsPath);
+  const provider = openaiProvider();
+  const oauth = provider.auth.oauth;
+  if (!oauth) {
+    throw new Error("OpenAI provider in pi-ai does not expose OAuth login");
+  }
+
+  const abort = new AbortController();
+  const onSigInt = () => abort.abort();
+  process.once("SIGINT", onSigInt);
+
+  const rl = createInterface({ input: stdin, output: stdout });
+  try {
+    const credential = await oauth.login(
+      {
+        signal: abort.signal,
+        notify(event) {
+          if (event.type === "auth_url") {
+            console.log("\nOpen this URL to sign in with ChatGPT:\n");
+            console.log(event.url);
+            console.log("");
+            if (event.instructions) console.log(event.instructions);
+          } else if (event.type === "progress") {
+            console.log(event.message);
+          }
+        },
+        async prompt(req) {
+          return rl.question(`${req.message}\n> `, { signal: req.signal });
+        },
+      },
+      {
+        agentName: "minai",
+        getDeviceId: () => store.getDeviceId(),
+      },
+    );
+
+    await store.modify(provider.id, async () => credential);
+    console.log(`\nSaved OpenAI (ChatGPT subscription) credential to ${credentialsPath}`);
+  } finally {
+    process.off("SIGINT", onSigInt);
+    rl.close();
+  }
+}
+
+main().catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});

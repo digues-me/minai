@@ -49,7 +49,13 @@ async function main(): Promise<void> {
     allowedContacts,
   });
 
-  const models = createConfiguredModels({ provider, modelId, baseUrl, apiKey });
+  const models = createConfiguredModels({
+    provider,
+    modelId,
+    baseUrl,
+    apiKey,
+    credentialsPath: join(dataDir, "oauth.json"),
+  });
   const tools = createExampleTools(notesDir);
 
   const profile = (process.env.BOT_PROFILE?.trim() || "personal").toLowerCase();
