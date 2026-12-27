@@ -109,6 +109,20 @@ export function utf8ByteLength(obj: unknown): number {
   return Buffer.byteLength(JSON.stringify(obj), "utf8");
 }
 
+function longestOptionId(options: ReadonlyArray<{ id: string }>): string {
+  let best = options[0]?.id ?? "";
+  let bestBytes = Buffer.byteLength(best, "utf8");
+  for (let i = 1; i < options.length; i++) {
+    const id = options[i]!.id;
+    const bytes = Buffer.byteLength(id, "utf8");
+    if (bytes > bestBytes) {
+      best = id;
+      bestBytes = bytes;
+    }
+  }
+  return best;
+}
+
 function checkWorstCaseEnvelopeBytes(openSnapshot: AskSnapshot): { ok: true } | { ok: false; bytes: number } {
   const openBytes = utf8ByteLength(buildStatusUpdateEnvelope(openSnapshot, { isOpening: true }));
   if (openBytes > MAX_UPDATE_BYTES) {
@@ -120,7 +134,7 @@ function checkWorstCaseEnvelopeBytes(openSnapshot: AskSnapshot): { ok: true } | 
     const worstEmoji = "😀".repeat(MAX_BATCH_TEXT_CODE_POINTS);
     const answers: AskBatchAnswer[] = openSnapshot.questions.map((q) => ({
       id: q.id,
-      options: q.selection === "multiple" ? q.options.map((o) => o.id) : [q.options[0]!.id],
+      options: q.selection === "multiple" ? q.options.map((o) => o.id) : [longestOptionId(q.options)],
       ...(q.allowFreeText ? { text: worstEmoji } : {}),
     }));
     worstTerminal = buildTerminalSnapshot(openSnapshot, { state: "answered", answers });
@@ -129,7 +143,7 @@ function checkWorstCaseEnvelopeBytes(openSnapshot: AskSnapshot): { ok: true } | 
     const opts = openSnapshot.options ?? [];
     worstTerminal = buildTerminalSnapshot(openSnapshot, {
       state: "answered",
-      options: openSnapshot.selection === "multiple" ? opts.map((o) => o.id) : [opts[0]!.id],
+      options: openSnapshot.selection === "multiple" ? opts.map((o) => o.id) : [longestOptionId(opts)],
       ...(openSnapshot.allowFreeText ? { text: worstEmoji } : {}),
     });
   }
