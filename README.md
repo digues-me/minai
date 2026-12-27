@@ -52,14 +52,13 @@ It is built on [pi-durable](https://github.com/earendil-works/pi), so conversati
 
 ## How a turn works
 
-```mermaid
-%%{init: {"flowchart": {"htmlLabels": false}}}%%
-flowchart LR
-  you["Digues · Parla\nDelta Chat"] <-->|1:1 chat| bot["minai"]
-  bot -->|read| tool["Tool runs"]
-  bot -->|confirm| card["Approval card"]
-  card -->|approved| tool
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/turn-flow-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/turn-flow-light.svg">
+    <img src="assets/turn-flow-light.svg" width="820" alt="Your device chats 1:1 with minai; read tools run directly, confirm tools send an approval card and run once approved">
+  </picture>
+</p>
 
 Every registered tool must declare a risk policy (`read` or `confirm`) or startup fails. At runtime, the policy gate lets `read` tools run right away (`memory_log` appends to daily notes under `read`; `ask_user` sends a question card directly) and parks any `confirm` or undeclared tool behind a `.ask.xdc` approval card showing exactly what it wants to do. If you approve, it runs. If you deny, or the card expires (one hour by default), it is blocked and the agent is told so
 
