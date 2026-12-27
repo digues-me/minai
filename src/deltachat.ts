@@ -14,6 +14,8 @@ export interface IncomingTextMessage {
   readonly msgId: number;
   readonly senderAddr: string;
   readonly text: string;
+  readonly attachmentPath?: string;
+  readonly attachmentMime?: string;
 }
 
 export interface IncomingWebxdcUpdate {
@@ -30,6 +32,9 @@ export interface BotMessenger {
   sendAskCard(chatId: number, cardId: string, openSnapshot: AskSnapshot): Promise<number>;
   sendAskUpdate(chatId: number, msgId: number, snapshot: AskSnapshot, isOpening: boolean): Promise<void>;
   fetchWebxdcUpdates(msgId: number, lastKnownSerial: number): Promise<Array<{ serial: number; payload: unknown }>>;
+  setBotName?(name: string): Promise<void>;
+  setBotAvatar?(imagePath: string): Promise<void>;
+  getLatestImagePath?(chatId: number): string | undefined;
 }
 
 export interface DeltaChatConfig {
@@ -51,6 +56,7 @@ export class DeltaChatTransport implements BotMessenger {
   readonly #config: DeltaChatConfig;
   readonly #xdcDir: string;
   readonly #selfUpdatePayloads = new Map<string, number>();
+  readonly #latestImageByChat = new Map<number, string>();
   #accountId = 0;
   #started = false;
 
@@ -119,6 +125,23 @@ export class DeltaChatTransport implements BotMessenger {
 
   async getAddress(): Promise<string | null> {
     return this.#dc.rpc.getConfig(this.#accountId, "addr");
+  }
+
+  async setBotName(name: string): Promise<void> {
+    const clean = name.trim().slice(0, 64);
+    if (!clean) throw new Error("Bot name cannot be empty");
+    await this.#dc.rpc.batchSetConfig(this.#accountId, { displayname: clean });
+  }
+
+  async setBotAvatar(imagePath: string): Promise<void> {
+    if (!existsSync(imagePath)) {
+      throw new Error(`Avatar file not found: ${imagePath}`);
+    }
+    await this.#dc.rpc.setConfig(this.#accountId, "selfavatar", imagePath);
+  }
+
+  getLatestImagePath(chatId: number): string | undefined {
+    return this.#latestImageByChat.get(chatId);
   }
 
   async startIoAndCatchUp(
@@ -277,7 +300,22 @@ export class DeltaChatTransport implements BotMessenger {
     if (!senderAddr) return;
 
     const text = msg.text.trim();
-    if (!text) return;
+    const isImage =
+      Boolean(msg.file) &&
+      (msg.viewType === "Image" ||
+        msg.viewType === "Gif" ||
+        (msg.fileMime?.toLowerCase().startsWith("image/") ?? false));
+    const attachmentPath = isImage && msg.file && existsSync(msg.file) ? msg.file : undefined;
+    if (attachmentPath) {
+      this.#latestImageByChat.set(msg.chatId, attachmentPath);
+    }
+    if (!text && !attachmentPath) return;
+
+    const effectiveText = attachmentPath
+      ? text
+        ? `${text}\n[Attached image available for set_bot_avatar]`
+        : "[User sent an image attachment available for set_bot_avatar]"
+      : text;
 
     await this.#dc.rpc.markseenMsgs(this.#accountId, [msg.id]);
     await handlers.onTextMessage({
@@ -285,7 +323,9 @@ export class DeltaChatTransport implements BotMessenger {
       chatId: msg.chatId,
       msgId: msg.id,
       senderAddr,
-      text,
+      text: effectiveText,
+      attachmentPath,
+      attachmentMime: attachmentPath ? msg.fileMime || undefined : undefined,
     });
   }
 

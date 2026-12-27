@@ -819,6 +819,14 @@ export class AskBotAgent {
     };
   }
 
+  async getChatIdForConversation(
+    conversationId: number,
+    context: Context = BACKGROUND_CONTEXT,
+  ): Promise<number | undefined> {
+    const state = await this.#harness.snapshot(BotStateDoc, context);
+    return state?.chatByConversation[String(conversationId)];
+  }
+
   async getOpenCards(
     context: Context = BACKGROUND_CONTEXT,
   ): Promise<Array<{ msgId: number; chatId: number; lastSerial: number }>> {

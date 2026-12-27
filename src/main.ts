@@ -5,6 +5,7 @@ import { AskBotAgent, createConfiguredModels } from "./agent.ts";
 import { DeltaChatTransport } from "./deltachat.ts";
 import { createIdentityModule } from "./modules/identity.ts";
 import { createMemoryModule } from "./modules/memory.ts";
+import { createProfileModule } from "./modules/profile.ts";
 import { createRoutinesModule } from "./modules/routines.ts";
 import { createSkillsModule } from "./modules/skills.ts";
 import { ensureWorkspaceSeeded, type BotModule } from "./modules/types.ts";
@@ -63,10 +64,12 @@ async function main(): Promise<void> {
   const templatesDir = fileURLToPath(new URL("../templates", import.meta.url));
   const workspaceDir = join(dataDir, "workspace");
   const modules: BotModule[] = [];
+  let resolveChatId: (conversationId: number) => Promise<number | undefined> = async () => undefined;
   if (profile === "personal") {
     ensureWorkspaceSeeded(templatesDir, workspaceDir);
     modules.push(
       createIdentityModule(workspaceDir),
+      createProfileModule(workspaceDir, dc, (convId) => resolveChatId(convId)),
       createMemoryModule(workspaceDir),
       createSkillsModule([join(workspaceDir, "skills")]),
       createRoutinesModule(workspaceDir),
@@ -86,6 +89,7 @@ async function main(): Promise<void> {
     maxTurns: Number(process.env.MAX_TURNS ?? "8"),
     maxDailyCostUsd: Number(process.env.MAX_DAILY_COST_USD ?? process.env.MAX_COST_USD ?? "0.50"),
   });
+  resolveChatId = (convId) => agent.getChatIdForConversation(convId);
 
   // Startup order: sync Delta Chat and deliver pending card signals BEFORE resuming pi-durable
   // so approvals clicked while the bot was offline do not falsely expire.
