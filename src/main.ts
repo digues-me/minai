@@ -1,0 +1,93 @@
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { AskBotAgent, createConfiguredModels } from "./agent.ts";
+import { DeltaChatTransport } from "./deltachat.ts";
+import { createExampleTools } from "./tools.ts";
+
+function requireEnv(name: string): string {
+  const value = process.env[name]?.trim();
+  if (!value) {
+    throw new Error(`Missing required environment variable: ${name}`);
+  }
+  return value;
+}
+
+function parseAllowlist(raw: string): Set<string> {
+  const entries = raw
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (entries.length === 0) {
+    throw new Error("ALLOWED_CONTACTS must contain at least one authorized 1:1 email address");
+  }
+  return new Set(entries);
+}
+
+async function main(): Promise<void> {
+  const dataDir = process.env.DATA_DIR?.trim() || "./data";
+  const accountsDir = process.env.DC_ACCOUNTS_DIR?.trim() || join(dataDir, "accounts");
+  const notesDir = join(dataDir, "notes");
+  mkdirSync(dataDir, { recursive: true });
+
+  const allowedContacts = parseAllowlist(requireEnv("ALLOWED_CONTACTS"));
+  const provider = process.env.AI_PROVIDER?.trim() || "anthropic";
+  const modelId = process.env.AI_MODEL?.trim() || "claude-sonnet-4-5";
+  const baseUrl = process.env.AI_BASE_URL?.trim() || undefined;
+  const apiKey = process.env.AI_API_KEY?.trim() || undefined;
+
+  const dc = await DeltaChatTransport.create({
+    accountsDir,
+    tempDir: join(dataDir, "tmp"),
+    accountUri: process.env.DC_ACCOUNT_URI?.trim() || undefined,
+    botName: process.env.DC_BOT_NAME?.trim() || "Ask Bot",
+    allowedContacts,
+  });
+
+  const models = createConfiguredModels({ provider, modelId, baseUrl, apiKey });
+  const tools = createExampleTools(notesDir);
+
+  const agent = await AskBotAgent.open({
+    sqlitePath: join(dataDir, "bot.sqlite"),
+    models,
+    model: { provider, modelId },
+    messenger: dc,
+    tools,
+    rulesPath: new URL("../rules.md", import.meta.url).pathname,
+    askTimeoutMs: Number(process.env.ASK_TIMEOUT_SECONDS ?? "3600") * 1000,
+    maxReplyChars: Number(process.env.MAX_REPLY_CHARS ?? "900"),
+    maxTurns: Number(process.env.MAX_TURNS ?? "8"),
+    maxCostUsd: Number(process.env.MAX_COST_USD ?? "0.25"),
+  });
+
+  // Startup order: sync Delta Chat and deliver pending card signals BEFORE resuming pi-durable
+  // so approvals clicked while the bot was offline do not falsely expire.
+  const openCards = await agent.getOpenCards();
+  await dc.startIoAndCatchUp(
+    {
+      onTextMessage: (msg) => agent.handleIncomingText(msg.chatId, msg.msgId, msg.text),
+      onWebxdcUpdate: async (u) => {
+        await agent.handleWebxdcUpdate(u.chatId, u.msgId, u.serial, u.payload);
+      },
+    },
+    openCards,
+  );
+  agent.resume();
+
+  const addr = await dc.getAddress();
+  const qr = await dc.getInviteQr();
+  console.log(`Ask Bot online as ${addr ?? "unknown"}`);
+  console.log(`Invite URI: ${qr}`);
+
+  const shutdown = async () => {
+    await agent.close();
+    await dc.close();
+    process.exit(0);
+  };
+  process.once("SIGINT", () => void shutdown());
+  process.once("SIGTERM", () => void shutdown());
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

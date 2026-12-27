@@ -1,0 +1,106 @@
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  buildOpenApprovalSnapshot,
+  buildOpenQuestionSnapshot,
+  buildStatusUpdateEnvelope,
+  buildTerminalSnapshot,
+  getAskXdcBuffer,
+  parseIncomingAction,
+  reduceAskUpdates,
+  validateSnapshot,
+} from "../src/ask.ts";
+
+const FIXTURES_DIR = join(
+  dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "vendor",
+  "ask",
+  "v1",
+  "fixtures",
+);
+
+describe("ask v1 conformance fixtures", () => {
+  const files = readdirSync(FIXTURES_DIR).filter((f) => f.endsWith(".json")).sort();
+
+  it("loads all 5 official fixtures", () => {
+    assert.equal(files.length, 5);
+  });
+
+  for (const file of files) {
+    it(`passes fixture ${file}`, () => {
+      const fixture = JSON.parse(readFileSync(join(FIXTURES_DIR, file), "utf8")) as {
+        updates: unknown[];
+        expected: { snapshot: unknown; pendingAction: unknown };
+      };
+      const result = reduceAskUpdates(fixture.updates);
+      assert.deepEqual(result, fixture.expected);
+    });
+  }
+});
+
+describe("ask v1 builder and validation hardening", () => {
+  it("omits empty options array on free-text terminal snapshot so reducer accepts it", () => {
+    const opened = buildOpenQuestionSnapshot({
+      title: "Custom note",
+      prompt: "Pick an option or type your own",
+      options: [{ id: "a", label: "Option A" }],
+      allowFreeText: true,
+    });
+    assert.equal(opened.ok, true);
+
+    const terminal = buildTerminalSnapshot(opened.snapshot, {
+      state: "answered",
+      options: [],
+      text: "Custom free text",
+    });
+    const env = buildStatusUpdateEnvelope(terminal, { isOpening: false });
+    assert.equal("options" in (env.payload.answer as Record<string, unknown>), false);
+    assert.notEqual(validateSnapshot(env.payload), null);
+  });
+
+  it("rejects approval details longer than 500 code points without silent truncation", () => {
+    const res = buildOpenApprovalSnapshot({
+      title: "Send mail",
+      prompt: "Send this email?",
+      details: "x".repeat(501),
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "details_too_long");
+  });
+
+  it("ignores peer-injected snapshots when parsing incoming actions", () => {
+    const opened = buildOpenApprovalSnapshot({
+      title: "Delete draft",
+      prompt: "Delete draft #42?",
+      details: "Draft #42: Quarterly notes",
+    });
+    assert.equal(opened.ok, true);
+
+    // Peer tries to inject a higher-seq snapshot
+    const injected = parseIncomingAction(
+      { v: 1, seq: 99, state: "answered", kind: "approval", prompt: "x", options: opened.snapshot.options, answer: { options: ["approve"] } },
+      opened.snapshot,
+    );
+    assert.equal(injected, null);
+
+    // Valid deny action is parsed
+    const deny = parseIncomingAction(
+      { v: 1, action: "answer", options: ["deny"] },
+      opened.snapshot,
+    );
+    assert.deepEqual(deny, { action: "answer", options: ["deny"] });
+  });
+
+  it("packages a valid .ask.xdc zip containing native.json and index.html", () => {
+    const buf = getAskXdcBuffer();
+    assert.equal(buf.readUInt32LE(0), 0x04034b50); // ZIP local file header
+    assert.equal(buf.includes(Buffer.from("native.json")), true);
+    assert.equal(buf.includes(Buffer.from("index.html")), true);
+    assert.equal(buf.includes(Buffer.from("reduce.js")), true);
+    assert.equal(buf.includes(Buffer.from("manifest.toml")), true);
+  });
+});

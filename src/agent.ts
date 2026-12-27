@@ -1,0 +1,827 @@
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import { createModels, createProvider, type MutableModels } from "@earendil-works/pi-ai/models";
+import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
+import { googleProvider } from "@earendil-works/pi-ai/providers/google";
+import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
+import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
+import {
+  stream as openaiCompletionsStream,
+  streamSimple as openaiCompletionsStreamSimple,
+} from "@earendil-works/pi-ai/api/openai-completions";
+import type { AssistantMessage, Models } from "@earendil-works/pi-ai";
+import {
+  AssistantEntry,
+  createRegistry,
+  defineDoc,
+  defineExtension,
+  defineSignal,
+  defineTask,
+  defineTool,
+  GenerationTask,
+  Harness,
+  hook,
+  hookTask,
+  section,
+  ToolTask,
+  UsageDoc,
+  type ConversationId,
+  type EntryId,
+  type ModelRef,
+  type Storage,
+  type TaskId,
+} from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { arr, bool, lit, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import {
+  buildOpenApprovalSnapshot,
+  buildOpenQuestionSnapshot,
+  buildTerminalSnapshot,
+  codePointLength,
+  parseIncomingAction,
+  type AskSnapshot,
+  type TerminalOutcome,
+} from "./ask.ts";
+import type { BotMessenger } from "./deltachat.ts";
+import type { RegisteredBotTool, ToolPolicyMeta } from "./tools.ts";
+
+// --- Durable session document (stored in the same SQLite DB as pi-durable) ---
+
+export type StoredCard = {
+  readonly cardId: string;
+  readonly kind: "approval" | "question";
+  readonly chatId: number;
+  readonly msgId: number;
+  readonly taskId: number;
+  readonly signalKey: string;
+  readonly snapshot: AskSnapshot;
+  readonly expiresAt: number;
+  readonly closed: boolean;
+};
+
+export type BotState = {
+  chats: Record<string, number>;
+  chatByConversation: Record<string, number>;
+  cards: Record<string, StoredCard>;
+  cardByMsgId: Record<string, string>;
+  lastSerialByMsgId: Record<string, number>;
+  deliveredAnswers: Record<string, boolean>;
+};
+
+export const BotStateDoc = defineDoc<BotState>({
+  kind: "askbot.state",
+  version: 1,
+  scope: "session",
+  initial: () => ({
+    chats: {},
+    chatByConversation: {},
+    cards: {},
+    cardByMsgId: {},
+    lastSerialByMsgId: {},
+    deliveredAnswers: {},
+  }),
+  checkpointWhen: () => true,
+});
+
+// --- Durable signals for ask v1 cards ---
+
+const ApprovalSignal = defineSignal({
+  name: "askbot.approval",
+  version: 1,
+  schema: obj({
+    decision: union([lit("approve"), lit("deny"), lit("cancelled")]),
+  }),
+});
+
+const QuestionSignal = defineSignal({
+  name: "askbot.question",
+  version: 1,
+  schema: obj({
+    outcome: union([lit("answered"), lit("cancelled")]),
+    options: opt(arr(str())),
+    text: opt(str()),
+  }),
+});
+
+// --- ask_user tool schema (strictly kind: "question") ---
+
+const AskUserOptionSchema = obj({
+  id: str({ description: "1-32 ASCII chars [A-Za-z0-9_-]" }),
+  label: str({ description: "Short button label (1-60 chars)" }),
+  description: opt(str({ description: "Optional helper text (1-120 chars)" })),
+  style: opt(union([lit("default"), lit("primary"), lit("destructive")])),
+});
+
+const AskUserParams = obj({
+  title: opt(str({ description: "Short card title (1-80 chars)" })),
+  prompt: str({ description: "Question shown to the user (1-500 chars)" }),
+  details: opt(str({ description: "Optional extra context (1-500 chars)" })),
+  selection: opt(union([lit("single"), lit("multiple")])),
+  options: arr(AskUserOptionSchema, { description: "1 to 8 options" }),
+  allowFreeText: opt(bool({ description: "Allow custom text reply" })),
+});
+
+// --- Helpers ---
+
+function digestArgs(args: Record<string, unknown>): string {
+  return createHash("sha256").update(JSON.stringify(args)).digest("hex").slice(0, 12);
+}
+
+function extractAssistantText(msg: AssistantMessage | undefined): string {
+  if (!msg) return "";
+  const parts: string[] = [];
+  for (const block of msg.content) {
+    if (block.type === "text" && block.text.trim()) {
+      parts.push(block.text.trim());
+    }
+  }
+  return parts.join("\n\n").trim();
+}
+
+function totalUsageCost(usage: Readonly<{ models: Record<string, { cost?: { total?: number } }>; tools: Record<string, { cost?: { total?: number } }> }> | undefined): number {
+  if (!usage) return 0;
+  let total = 0;
+  for (const bucket of Object.values(usage.models)) {
+    total += bucket.cost?.total ?? 0;
+  }
+  for (const bucket of Object.values(usage.tools)) {
+    total += bucket.cost?.total ?? 0;
+  }
+  return total;
+}
+
+function trimVisibly(text: string, maxChars: number): string {
+  const chars = Array.from(text);
+  if (chars.length <= maxChars) return text;
+  const suffix = " ... [trimmed]";
+  const keep = Math.max(1, maxChars - suffix.length);
+  return `${chars.slice(0, keep).join("").trimEnd()}${suffix}`;
+}
+
+export interface ProviderConfig {
+  readonly provider: string;
+  readonly modelId: string;
+  readonly baseUrl?: string;
+  readonly apiKey?: string;
+}
+
+/**
+ * Configures pi-ai with API-key providers only.
+ * Does not expose third-party subscription OAuth flows.
+ */
+export function createConfiguredModels(cfg: ProviderConfig): MutableModels {
+  const models = createModels();
+  if (cfg.baseUrl) {
+    const custom = createProvider({
+      id: cfg.provider,
+      name: cfg.provider,
+      baseUrl: cfg.baseUrl,
+      auth: {
+        apiKey: {
+          name: `${cfg.provider} API key`,
+          resolve: async () => ({
+            auth: { apiKey: cfg.apiKey || "local", baseUrl: cfg.baseUrl },
+            source: "AI_API_KEY",
+          }),
+        },
+      },
+      api: {
+        stream: openaiCompletionsStream,
+        streamSimple: openaiCompletionsStreamSimple,
+      },
+      models: [
+        {
+          id: cfg.modelId,
+          name: cfg.modelId,
+          api: "openai-completions",
+          provider: cfg.provider,
+          baseUrl: cfg.baseUrl,
+          reasoning: false,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 32768,
+          maxTokens: 4096,
+        },
+      ],
+    });
+    models.setProvider(custom);
+    return models;
+  }
+
+  models.setProvider(anthropicProvider());
+  models.setProvider(openaiProvider());
+  models.setProvider(googleProvider());
+  models.setProvider(openrouterProvider());
+  return models;
+}
+
+export interface AskBotOptions {
+  readonly storage?: Storage;
+  readonly sqlitePath?: string;
+  readonly models: Models;
+  readonly model: ModelRef;
+  readonly messenger: BotMessenger;
+  readonly tools: readonly RegisteredBotTool[];
+  readonly rulesPath?: string;
+  readonly rulesText?: string;
+  readonly askTimeoutMs?: number;
+  readonly maxReplyChars?: number;
+  readonly maxTurns?: number;
+  readonly maxCostUsd?: number;
+  readonly now?: () => number;
+  readonly onReport?: (report: unknown) => void;
+}
+
+export class AskBotAgent {
+  readonly #harness: Harness;
+  readonly #messenger: BotMessenger;
+  readonly #model: ModelRef;
+  readonly #maxTurns: number;
+  readonly #maxCostUsd: number;
+
+  private constructor(
+    harness: Harness,
+    messenger: BotMessenger,
+    model: ModelRef,
+    maxTurns: number,
+    maxCostUsd: number,
+  ) {
+    this.#harness = harness;
+    this.#messenger = messenger;
+    this.#model = model;
+    this.#maxTurns = maxTurns;
+    this.#maxCostUsd = maxCostUsd;
+  }
+
+  static async open(options: AskBotOptions, context: Context = BACKGROUND_CONTEXT): Promise<AskBotAgent> {
+    const askTimeoutMs = options.askTimeoutMs ?? 3_600_000;
+    const maxReplyChars = options.maxReplyChars ?? 900;
+    const maxTurns = options.maxTurns ?? 8;
+    const maxCostUsd = options.maxCostUsd ?? 0.25;
+    const rulesText =
+      options.rulesText ??
+      (options.rulesPath ? readFileSync(options.rulesPath, "utf8").trim() : "Be concise and direct.");
+
+    const policyByTool = new Map<string, ToolPolicyMeta>();
+    for (const item of options.tools) {
+      policyByTool.set(item.tool.name, item.policy);
+    }
+
+    let harnessRef: Harness | null = null;
+    const getHarness = (): Harness => {
+      if (!harnessRef) throw new Error("Harness not initialized yet");
+      return harnessRef;
+    };
+
+    const closeCardAndEcho = async (
+      cardId: string,
+      outcome: TerminalOutcome,
+      ctx: Context,
+    ): Promise<void> => {
+      const harness = getHarness();
+      let cardToEcho: StoredCard | null = null;
+      await harness.commit(async (tx) => {
+        const state = await tx.doc(BotStateDoc);
+        const card = state.cards[cardId];
+        if (!card || card.closed) return;
+        cardToEcho = JSON.parse(JSON.stringify(card)) as StoredCard;
+        state.cards[cardId] = { ...cardToEcho, closed: true };
+      }, ctx);
+
+      if (cardToEcho) {
+        const card = cardToEcho as StoredCard;
+        const terminal = buildTerminalSnapshot(card.snapshot, outcome);
+        await options.messenger.sendAskUpdate(card.chatId, card.msgId, terminal, false);
+      }
+    };
+
+    const resolveChatIdForConversation = async (
+      conversationId: ConversationId,
+      ctx: Context,
+    ): Promise<number | undefined> => {
+      const state = await getHarness().snapshot(BotStateDoc, ctx);
+      return state?.chatByConversation[conversationId];
+    };
+
+    // Durable delivery task run via afterRun (survives restarts, idempotent per answer entry)
+    const DeliverReplyTask = defineTask<
+      { answerEntryId: EntryId },
+      { phase: "deliver" },
+      null
+    >({
+      name: "askbot.deliver-reply",
+      version: 1,
+      initial: () => ({ phase: "deliver" }),
+      phases: {
+        deliver: async (task, runtime, ctx) => {
+          const harness = getHarness();
+          const state = await harness.snapshot(BotStateDoc, ctx);
+          if (state?.deliveredAnswers[task.input.answerEntryId]) {
+            await runtime.commit(
+              () => ({ status: "terminal", outcome: { status: "completed", result: null } }),
+              ctx,
+            );
+            return;
+          }
+
+          const chatId = state?.chatByConversation[runtime.conversationId];
+          const conv = await harness.conversation(runtime.conversationId, ctx);
+          const entry = conv
+            ? await conv.commit((tx) => tx.entry(AssistantEntry, task.input.answerEntryId), ctx)
+            : undefined;
+          const modelMsg = entry?.model?.[0];
+          const rawText = modelMsg?.role === "assistant" ? extractAssistantText(modelMsg) : "";
+
+          if (chatId !== undefined && rawText.length > 0) {
+            const finalText = trimVisibly(rawText, maxReplyChars);
+            await options.messenger.sendText(chatId, finalText);
+          }
+
+          await harness.commit(async (tx) => {
+            const doc = await tx.doc(BotStateDoc);
+            doc.deliveredAnswers[task.input.answerEntryId] = true;
+          }, ctx);
+
+          await runtime.commit(
+            () => ({ status: "terminal", outcome: { status: "completed", result: null } }),
+            ctx,
+          );
+        },
+      },
+      abort: (_task, runtime, ctx) =>
+        runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx),
+    });
+
+    // Built-in structured question tool (strictly kind: "question")
+    const askUserTool = defineTool({
+      name: "ask_user",
+      description:
+        "Send a native interactive question card with 1-8 options and wait for the user's choice. Use only for questions, never for approvals.",
+      parameters: AskUserParams,
+      replay: "safe",
+      execute: async (args: Static<typeof AskUserParams>, api, ctx) => {
+        const cardId = `question:${api.taskId}`;
+        const signalState = await api.readSignal(QuestionSignal, cardId, ctx);
+        const until = await api.memo(`askbot.q.until.${cardId}`, api.now() + askTimeoutMs, ctx);
+
+        if (signalState === undefined) {
+          const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
+          if (chatId === undefined) {
+            return { output: [{ type: "text", text: "Error: no Delta Chat room bound to this conversation." }], isError: true };
+          }
+
+          const built = buildOpenQuestionSnapshot({
+            title: args.title,
+            prompt: args.prompt,
+            details: args.details,
+            selection: args.selection,
+            options: args.options,
+            allowFreeText: args.allowFreeText,
+          });
+          if (!built.ok) {
+            return { output: [{ type: "text", text: `Invalid question card: ${built.error}` }], isError: true };
+          }
+
+          const state = await getHarness().snapshot(BotStateDoc, ctx);
+          if (!state?.cards[cardId]) {
+            const msgId = await options.messenger.sendAskCard(chatId, cardId, built.snapshot);
+            await getHarness().commit(async (tx) => {
+              const doc = await tx.doc(BotStateDoc);
+              doc.cards[cardId] = {
+                cardId,
+                kind: "question",
+                chatId,
+                msgId,
+                taskId: api.taskId,
+                signalKey: cardId,
+                snapshot: built.snapshot,
+                expiresAt: until,
+                closed: false,
+              };
+              doc.cardByMsgId[String(msgId)] = cardId;
+            }, ctx);
+          }
+
+          return {
+            kind: "sleep",
+            signals: [QuestionSignal.key(cardId)],
+            until,
+          };
+        }
+
+        if (signalState.kind === "expired") {
+          await closeCardAndEcho(cardId, { state: "expired" }, ctx);
+          return { output: [{ type: "text", text: "The user did not answer before the card expired." }] };
+        }
+
+        if (signalState.value.outcome === "cancelled") {
+          await closeCardAndEcho(cardId, { state: "cancelled" }, ctx);
+          return { output: [{ type: "text", text: "The user dismissed or cancelled the question." }] };
+        }
+
+        await closeCardAndEcho(
+          cardId,
+          {
+            state: "answered",
+            options: signalState.value.options,
+            text: signalState.value.text,
+          },
+          ctx,
+        );
+
+        return {
+          output: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                options: signalState.value.options ?? [],
+                text: signalState.value.text ?? null,
+              }),
+            },
+          ],
+        };
+      },
+    });
+
+    const coreExtension = defineExtension({
+      name: "askbot.core",
+      tools: [askUserTool, ...options.tools.map((t) => t.tool)],
+      tasks: [DeliverReplyTask],
+      sections: [section("rules", () => rulesText, { tag: false })],
+      hooks: [
+        hook(ToolTask, {
+          beforeTool: async (call, api, ctx) => {
+            if (call.name === "ask_user") return undefined;
+
+            // Default-deny: any tool without an explicit "read" risk requires approval.
+            const policy = policyByTool.get(call.name);
+            const risk = policy?.risk ?? "confirm";
+            if (risk === "read") return undefined;
+
+            const usage = await api.snapshot(UsageDoc, api.conversationId, ctx);
+            if (totalUsageCost(usage) >= maxCostUsd) {
+              return { block: "Conversation spend limit reached" };
+            }
+
+            const argsObj = (call.arguments ?? {}) as Record<string, unknown>;
+            const signalKey = `approval:${api.taskId}:${digestArgs(argsObj)}`;
+            const state = await api.readSignal(ApprovalSignal, signalKey, ctx);
+            const until = await api.memo(`askbot.a.until.${signalKey}`, api.now() + askTimeoutMs, ctx);
+
+            if (state === undefined) {
+              const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
+              if (chatId === undefined) {
+                return { block: "No Delta Chat room bound to conversation" };
+              }
+
+              const docState = await getHarness().snapshot(BotStateDoc, ctx);
+              if (!docState?.cards[signalKey]) {
+                const formatted = policy?.formatApproval
+                  ? policy.formatApproval(argsObj)
+                  : {
+                      prompt: `Run tool "${call.name}"?`,
+                      details: JSON.stringify(argsObj, null, 2),
+                    };
+
+                if (codePointLength(formatted.prompt.trim()) > 500) {
+                  return { block: "Approval prompt exceeds 500 code points" };
+                }
+
+                let detailsText = formatted.details;
+                if (codePointLength(detailsText.trim()) > 500) {
+                  // Never silently truncate approval arguments: send full details first.
+                  await options.messenger.sendText(
+                    chatId,
+                    `Full details for "${policy?.approvalTitle ?? call.name}":\n\n${detailsText}`,
+                  );
+                  detailsText = "Full details sent in the message above.";
+                }
+
+                const built = buildOpenApprovalSnapshot({
+                  title: policy?.approvalTitle ?? call.name,
+                  prompt: formatted.prompt,
+                  details: detailsText,
+                });
+                if (!built.ok) {
+                  return { block: `Cannot build valid approval card: ${built.error}` };
+                }
+
+                const msgId = await options.messenger.sendAskCard(chatId, signalKey, built.snapshot);
+                await getHarness().commit(async (tx) => {
+                  const doc = await tx.doc(BotStateDoc);
+                  doc.cards[signalKey] = {
+                    cardId: signalKey,
+                    kind: "approval",
+                    chatId,
+                    msgId,
+                    taskId: api.taskId,
+                    signalKey,
+                    snapshot: built.snapshot,
+                    expiresAt: until,
+                    closed: false,
+                  };
+                  doc.cardByMsgId[String(msgId)] = signalKey;
+                }, ctx);
+              }
+
+              return {
+                sleep: {
+                  signals: [ApprovalSignal.key(signalKey)],
+                  until,
+                },
+              };
+            }
+
+            if (state.kind === "expired") {
+              await closeCardAndEcho(signalKey, { state: "expired" }, ctx);
+              return { block: "Approval expired" };
+            }
+
+            if (state.value.decision === "approve") {
+              await closeCardAndEcho(
+                signalKey,
+                { state: "answered", options: ["approve"] },
+                ctx,
+              );
+              return undefined;
+            }
+
+            if (state.value.decision === "cancelled") {
+              await closeCardAndEcho(signalKey, { state: "cancelled" }, ctx);
+              return { block: "Approval cancelled" };
+            }
+
+            await closeCardAndEcho(
+              signalKey,
+              { state: "answered", options: ["deny"] },
+              ctx,
+            );
+            return { block: "Action denied by user" };
+          },
+        }),
+        hook(GenerationTask, {
+          onYield: async (answer, api, ctx) => {
+            const text = extractAssistantText(answer);
+            if (Array.from(text).length <= maxReplyChars) return undefined;
+
+            const alreadyRewritten = await api.memo<boolean>("askbot.rewritten", ctx);
+            if (alreadyRewritten) return undefined;
+
+            await api.memo("askbot.rewritten", true, ctx);
+            return {
+              kind: "continue",
+              continue: `Too long for mobile chat. Rewrite in under ${maxReplyChars} characters, direct and plain, no filler.`,
+            };
+          },
+          afterRun: async (run) => {
+            if (run.reason !== "answer") return undefined;
+            return {
+              tasks: [hookTask(DeliverReplyTask, { answerEntryId: run.answer })],
+            };
+          },
+          onRunEnd: async (end, api) => {
+            if (end.kind !== "unanswered") return;
+            if (end.reason === "aborted" || end.reason === "reset") return;
+            const state = await api.snapshot(BotStateDoc, BACKGROUND_CONTEXT);
+            const chatId = state?.chatByConversation[api.conversationId];
+            if (chatId !== undefined) {
+              await options.messenger.sendText(chatId, "Could not complete that request.");
+            }
+          },
+        }),
+      ],
+    });
+
+    const registry = createRegistry();
+    registry.install(coreExtension);
+
+    const storage =
+      options.storage ??
+      (await openNodeSqliteStorage(options.sqlitePath ?? "./data/bot.sqlite"));
+
+    const harness = await Harness.open(
+      storage,
+      {
+        models: options.models,
+        registry,
+        now: options.now,
+        onReport: options.onReport ?? ((report) => {
+          console.error("[askbot.report]", report);
+        }),
+        settings: {
+          toolExecution: "sequential",
+        },
+        identity: { attribution: null },
+      },
+      context,
+    );
+    harnessRef = harness;
+
+    return new AskBotAgent(harness, options.messenger, options.model, maxTurns, maxCostUsd);
+  }
+
+  get harness(): Harness {
+    return this.#harness;
+  }
+
+  resume(): void {
+    this.#harness.resume();
+  }
+
+  async close(context: Context = BACKGROUND_CONTEXT): Promise<void> {
+    await this.#harness.close(context);
+  }
+
+  async getOpenCards(
+    context: Context = BACKGROUND_CONTEXT,
+  ): Promise<Array<{ msgId: number; chatId: number; lastSerial: number }>> {
+    const state = await this.#harness.snapshot(BotStateDoc, context);
+    if (!state) return [];
+    const out: Array<{ msgId: number; chatId: number; lastSerial: number }> = [];
+    for (const card of Object.values(state.cards)) {
+      if (card.closed) continue;
+      out.push({
+        msgId: card.msgId,
+        chatId: card.chatId,
+        lastSerial: state.lastSerialByMsgId[String(card.msgId)] ?? 0,
+      });
+    }
+    return out;
+  }
+
+  async #getOrCreateConversation(chatId: number, context: Context): Promise<ConversationId> {
+    const existing = await this.#harness.snapshot(BotStateDoc, context);
+    const key = String(chatId);
+    if (existing?.chats[key]) {
+      return existing.chats[key] as ConversationId;
+    }
+
+    const created = await this.#harness.createConversation(
+      {
+        ownership: { kind: "ownerless" },
+        agent: {
+          model: this.#model,
+          maxTurns: this.#maxTurns,
+        },
+      },
+      context,
+    );
+
+    await this.#harness.commit(async (tx) => {
+      const doc = await tx.doc(BotStateDoc);
+      if (!doc.chats[key]) {
+        doc.chats[key] = created.id;
+        doc.chatByConversation[created.id] = chatId;
+      }
+    }, context);
+
+    const finalState = await this.#harness.snapshot(BotStateDoc, context);
+    return (finalState?.chats[key] ?? created.id) as ConversationId;
+  }
+
+  /**
+   * Cancels any open card in a chat (e.g. when a new user message arrives while a card is open).
+   */
+  async cancelOpenCardsForChat(chatId: number, context: Context = BACKGROUND_CONTEXT): Promise<void> {
+    const state = await this.#harness.snapshot(BotStateDoc, context);
+    if (!state) return;
+
+    const openCards = Object.values(state.cards).filter(
+      (c) => c.chatId === chatId && !c.closed,
+    );
+    for (const card of openCards) {
+      if (card.kind === "approval") {
+        await this.#harness.signal(
+          card.taskId as TaskId,
+          ApprovalSignal,
+          card.signalKey,
+          { decision: "cancelled" },
+          context,
+        );
+      } else {
+        await this.#harness.signal(
+          card.taskId as TaskId,
+          QuestionSignal,
+          card.signalKey,
+          { outcome: "cancelled" },
+          context,
+        );
+      }
+    }
+  }
+
+  async handleIncomingText(
+    chatId: number,
+    msgId: number,
+    text: string,
+    context: Context = BACKGROUND_CONTEXT,
+  ): Promise<void> {
+    const conversationId = await this.#getOrCreateConversation(chatId, context);
+
+    const usage = await this.#harness.snapshot(UsageDoc, conversationId, context);
+    if (totalUsageCost(usage) >= this.#maxCostUsd) {
+      await this.#messenger.sendText(chatId, "Spend limit reached for this chat.");
+      return;
+    }
+
+    // Never leave a chat wedged on an unanswered card if the user sends a new instruction.
+    await this.cancelOpenCardsForChat(chatId, context);
+
+    const conv = await this.#harness.conversation(conversationId, context);
+    if (!conv) return;
+
+    await conv.submit(
+      {
+        type: "input",
+        content: text,
+        requestId: `dc:${this.#messenger.accountId}:${msgId}`,
+        whenBusy: "followUp",
+      },
+      context,
+    );
+  }
+
+  async handleWebxdcUpdate(
+    chatId: number,
+    msgId: number,
+    serial: number,
+    payload: unknown,
+    context: Context = BACKGROUND_CONTEXT,
+  ): Promise<"delivered" | "ignored" | "duplicate" | "closed"> {
+    const state = await this.#harness.snapshot(BotStateDoc, context);
+    if (!state) return "ignored";
+
+    const cardId = state.cardByMsgId[String(msgId)];
+    if (!cardId) return "ignored";
+
+    const card = state.cards[cardId];
+    if (!card || card.chatId !== chatId || card.closed) return "ignored";
+
+    const prevSerial = state.lastSerialByMsgId[String(msgId)] ?? 0;
+    if (serial <= prevSerial) return "ignored";
+
+    await this.#harness.commit(async (tx) => {
+      const doc = await tx.doc(BotStateDoc);
+      doc.lastSerialByMsgId[String(msgId)] = serial;
+    }, context);
+
+    // Strictly validate against the bot's own stored open snapshot (ignores peer-injected snapshots).
+    const action = parseIncomingAction(payload, card.snapshot);
+    if (!action) return "ignored";
+
+    let signalResult;
+    if (card.kind === "approval") {
+      const decision: "approve" | "deny" | "cancelled" =
+        action.action === "dismiss"
+          ? "cancelled"
+          : action.options[0] === "approve"
+            ? "approve"
+            : "deny";
+
+      signalResult = await this.#harness.signal(
+        card.taskId as TaskId,
+        ApprovalSignal,
+        card.signalKey,
+        { decision },
+        context,
+      );
+    } else {
+      const signalPayload: { outcome: "answered" | "cancelled"; options?: string[]; text?: string } =
+        action.action === "dismiss"
+          ? { outcome: "cancelled" }
+          : { outcome: "answered" };
+      if (action.action === "answer") {
+        if (action.options.length > 0) signalPayload.options = action.options;
+        if (action.text !== undefined) signalPayload.text = action.text;
+      }
+      signalResult = await this.#harness.signal(
+        card.taskId as TaskId,
+        QuestionSignal,
+        card.signalKey,
+        signalPayload,
+        context,
+      );
+    }
+
+    if (signalResult === "delivered") return "delivered";
+    if (signalResult === "duplicate") return "duplicate";
+
+    // Task already closed/expired: echo terminal expired snapshot so client UI closes cleanly.
+    let cardToEcho: StoredCard | null = null;
+    await this.#harness.commit(async (tx) => {
+      const doc = await tx.doc(BotStateDoc);
+      const current = doc.cards[cardId];
+      if (current && !current.closed) {
+        cardToEcho = JSON.parse(JSON.stringify(current)) as StoredCard;
+        doc.cards[cardId] = { ...cardToEcho, closed: true };
+      }
+    }, context);
+    if (cardToEcho) {
+      const closedCard = cardToEcho as StoredCard;
+      const terminal = buildTerminalSnapshot(closedCard.snapshot, { state: "expired" });
+      await this.#messenger.sendAskUpdate(closedCard.chatId, closedCard.msgId, terminal, false);
+    }
+    return "closed";
+  }
+}

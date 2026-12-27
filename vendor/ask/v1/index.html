@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Ask</title>
+<script src="webxdc.js"></script>
+<style>
+  :root {
+    --bg: #ffffff;
+    --surface: #f4f5f7;
+    --text: #111827;
+    --muted: #6b7280;
+    --border: #e5e7eb;
+    --primary: #2563eb;
+    --primary-fg: #ffffff;
+    --danger: #dc2626;
+    --danger-fg: #ffffff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111318;
+      --surface: #1c2028;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --border: #2e3440;
+      --primary: #3b82f6;
+      --primary-fg: #ffffff;
+      --danger: #ef4444;
+      --danger-fg: #ffffff;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 16px;
+    font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  .card {
+    max-width: 520px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  h1 { font-size: 17px; margin: 0; }
+  .prompt { margin: 0; white-space: pre-wrap; }
+  .details {
+    margin: 0;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--surface);
+    color: var(--muted);
+    font-size: 13px;
+    white-space: pre-wrap;
+  }
+  .options { display: flex; flex-direction: column; gap: 8px; }
+  button.opt {
+    text-align: left;
+    padding: 11px 14px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
+  }
+  button.opt.primary { background: var(--primary); color: var(--primary-fg); border-color: transparent; }
+  button.opt.destructive { background: var(--danger); color: var(--danger-fg); border-color: transparent; }
+  button.opt.selected { outline: 2px solid var(--primary); outline-offset: 1px; }
+  button.opt:disabled { opacity: 0.6; cursor: default; }
+  .opt-desc { display: block; font-size: 13px; opacity: 0.8; margin-top: 2px; }
+  .free-text { display: flex; gap: 8px; }
+  .free-text input {
+    flex: 1;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+  }
+  .status { font-size: 13px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main class="card" id="app"><p class="status">Loading…</p></main>
+<script type="module">
+import { reduceAskUpdates } from "./reduce.js";
+
+const app = document.getElementById("app");
+const updates = [];
+const multiSelected = new Set();
+
+function sendAction(payload, summary) {
+  window.webxdc.sendUpdate({ payload: { v: 1, ...payload }, summary }, "");
+}
+
+function render() {
+  const { snapshot, pendingAction } = reduceAskUpdates(updates);
+  app.textContent = "";
+
+  if (!snapshot) {
+    const p = document.createElement("p");
+    p.className = "status";
+    p.textContent = "Waiting for prompt…";
+    app.appendChild(p);
+    return;
+  }
+
+  if (snapshot.title) {
+    const h1 = document.createElement("h1");
+    h1.textContent = snapshot.title;
+    app.appendChild(h1);
+  }
+
+  const promptEl = document.createElement("p");
+  promptEl.className = "prompt";
+  promptEl.textContent = snapshot.prompt;
+  app.appendChild(promptEl);
+
+  if (snapshot.details) {
+    const detailsEl = document.createElement("p");
+    detailsEl.className = "details";
+    detailsEl.textContent = snapshot.details;
+    app.appendChild(detailsEl);
+  }
+
+  const disabled = snapshot.state !== "open" || pendingAction !== null;
+  const chosenIds = new Set(
+    snapshot.answer?.options ?? pendingAction?.options ?? (snapshot.selection === "multiple" ? [...multiSelected] : [])
+  );
+
+  const list = document.createElement("div");
+  list.className = "options";
+  for (const opt of snapshot.options) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `opt ${opt.style !== "default" ? opt.style : ""} ${chosenIds.has(opt.id) ? "selected" : ""}`.trim();
+    btn.disabled = disabled;
+    btn.textContent = opt.label;
+    if (opt.description) {
+      const desc = document.createElement("span");
+      desc.className = "opt-desc";
+      desc.textContent = opt.description;
+      btn.appendChild(desc);
+    }
+    btn.addEventListener("click", () => {
+      if (snapshot.selection === "multiple") {
+        if (multiSelected.has(opt.id)) multiSelected.delete(opt.id);
+        else multiSelected.add(opt.id);
+        render();
+      } else {
+        sendAction({ action: "answer", options: [opt.id] }, "Answered");
+      }
+    });
+    list.appendChild(btn);
+  }
+  app.appendChild(list);
+
+  if (!disabled && snapshot.selection === "multiple") {
+    const submit = document.createElement("button");
+    submit.type = "button";
+    submit.className = "opt primary";
+    submit.disabled = multiSelected.size === 0;
+    submit.textContent = "Submit";
+    submit.addEventListener("click", () => {
+      sendAction({ action: "answer", options: [...multiSelected] }, "Answered");
+    });
+    app.appendChild(submit);
+  }
+
+  if (!disabled && snapshot.allowFreeText) {
+    const form = document.createElement("form");
+    form.className = "free-text";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.placeholder = "Write an answer…";
+    input.maxLength = 500;
+    const send = document.createElement("button");
+    send.type = "submit";
+    send.className = "opt primary";
+    send.textContent = "Send";
+    form.append(input, send);
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const text = input.value.trim();
+      if (!text) return;
+      const opts = snapshot.selection === "multiple" ? [...multiSelected] : [];
+      const action = opts.length > 0 ? { action: "answer", options: opts, text } : { action: "answer", text };
+      sendAction(action, "Answered");
+    });
+    app.appendChild(form);
+  }
+
+  const statusText =
+    snapshot.state === "answered"
+      ? snapshot.answer?.text
+        ? `Answered: ${snapshot.answer.text}`
+        : "Answered"
+      : snapshot.state === "cancelled"
+        ? "Cancelled"
+        : snapshot.state === "expired"
+          ? "Expired"
+          : pendingAction
+            ? "Sending answer…"
+            : "";
+
+  if (statusText) {
+    const status = document.createElement("p");
+    status.className = "status";
+    status.textContent = statusText;
+    app.appendChild(status);
+  }
+}
+
+window.webxdc.setUpdateListener((update) => {
+  updates.push(update);
+  render();
+}, 0);
+</script>
+</body>
+</html>

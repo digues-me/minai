@@ -1,0 +1,354 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  reduceAskUpdates,
+  sanitizeText,
+  validateAction,
+  validateSnapshot,
+  type AskAction,
+  type AskKind,
+  type AskOptionStyle,
+  type AskSelection,
+  type AskSnapshot,
+} from "../vendor/ask/v1/reduce.js";
+
+export { reduceAskUpdates, sanitizeText, validateAction, validateSnapshot };
+export type { AskAction, AskKind, AskOptionStyle, AskSelection, AskSnapshot };
+
+const VENDOR_DIR = join(
+  dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "vendor",
+  "ask",
+  "v1",
+);
+
+const XDC_FILES = [
+  "manifest.toml",
+  "native.json",
+  "index.html",
+  "reduce.js",
+] as const;
+
+export interface AskOptionInput {
+  id: string;
+  label: string;
+  description?: string;
+  style?: AskOptionStyle;
+}
+
+export interface QuestionCardInput {
+  title?: string;
+  prompt: string;
+  details?: string;
+  selection?: AskSelection;
+  options: AskOptionInput[];
+  allowFreeText?: boolean;
+}
+
+export interface ApprovalCardInput {
+  title: string;
+  prompt: string;
+  details: string;
+  approveLabel?: string;
+  denyLabel?: string;
+}
+
+export type TerminalOutcome =
+  | { state: "answered"; options?: string[]; text?: string }
+  | { state: "cancelled" }
+  | { state: "expired" };
+
+export interface StatusUpdateEnvelope {
+  payload: Record<string, unknown>;
+  summary: string;
+  document?: string;
+  notify?: Record<string, string>;
+}
+
+export function codePointLength(text: string): number {
+  return Array.from(text).length;
+}
+
+export function buildOpenQuestionSnapshot(
+  input: QuestionCardInput,
+): { ok: true; snapshot: AskSnapshot } | { ok: false; error: string } {
+  const raw: Record<string, unknown> = {
+    v: 1,
+    seq: 1,
+    state: "open",
+    kind: "question",
+    prompt: input.prompt,
+    selection: input.selection ?? "single",
+    options: input.options,
+    allowFreeText: input.allowFreeText ?? false,
+  };
+  if (input.title !== undefined) raw.title = input.title;
+  if (input.details !== undefined) raw.details = input.details;
+
+  const snapshot = validateSnapshot(raw);
+  if (!snapshot) {
+    return { ok: false, error: "Invalid question snapshot (check limits, unique option IDs, and non-empty fields)" };
+  }
+  return { ok: true, snapshot };
+}
+
+export function buildOpenApprovalSnapshot(
+  input: ApprovalCardInput,
+): { ok: true; snapshot: AskSnapshot } | { ok: false; reason: "prompt_too_long" | "details_too_long" | "invalid"; error: string } {
+  if (codePointLength(input.prompt.trim()) > 500) {
+    return { ok: false, reason: "prompt_too_long", error: "Approval prompt exceeds 500 code points" };
+  }
+  if (codePointLength(input.details.trim()) > 500) {
+    return { ok: false, reason: "details_too_long", error: "Approval details exceed 500 code points" };
+  }
+
+  const raw: Record<string, unknown> = {
+    v: 1,
+    seq: 1,
+    state: "open",
+    kind: "approval",
+    title: input.title,
+    prompt: input.prompt,
+    details: input.details,
+    selection: "single",
+    allowFreeText: false,
+    options: [
+      { id: "approve", label: input.approveLabel ?? "Approve", style: "primary" },
+      { id: "deny", label: input.denyLabel ?? "Deny", style: "destructive" },
+    ],
+  };
+
+  const snapshot = validateSnapshot(raw);
+  if (!snapshot) {
+    return { ok: false, reason: "invalid", error: "Invalid approval snapshot" };
+  }
+  return { ok: true, snapshot };
+}
+
+/**
+ * Builds a terminal snapshot (`answered`, `cancelled`, or `expired`) from the
+ * bot's own stored open snapshot. Omits `answer.options` when empty so free-text
+ * answers pass `validateSnapshot` strictly.
+ */
+export function buildTerminalSnapshot(
+  openSnapshot: AskSnapshot,
+  outcome: TerminalOutcome,
+): AskSnapshot {
+  const raw: Record<string, unknown> = {
+    v: 1,
+    seq: openSnapshot.seq + 1,
+    state: outcome.state,
+    kind: openSnapshot.kind,
+    prompt: openSnapshot.prompt,
+    selection: openSnapshot.selection,
+    options: openSnapshot.options,
+    allowFreeText: openSnapshot.allowFreeText,
+  };
+  if (openSnapshot.title !== undefined) raw.title = openSnapshot.title;
+  if (openSnapshot.details !== undefined) raw.details = openSnapshot.details;
+
+  if (outcome.state === "answered") {
+    const answer: Record<string, unknown> = {};
+    if (outcome.options && outcome.options.length > 0) {
+      answer.options = outcome.options;
+    }
+    if (outcome.text !== undefined) {
+      answer.text = outcome.text;
+    }
+    raw.answer = answer;
+  }
+
+  const validated = validateSnapshot(raw);
+  if (!validated) {
+    throw new Error(`Failed to construct valid terminal snapshot (${outcome.state})`);
+  }
+  return validated;
+}
+
+/**
+ * Validates an incoming WebXDC update payload against the bot's own stored open
+ * snapshot. Never trusts peer-sent snapshots from the update log.
+ */
+export function parseIncomingAction(
+  payload: unknown,
+  storedOpenSnapshot: AskSnapshot,
+): AskAction | null {
+  if (
+    payload === null ||
+    typeof payload !== "object" ||
+    Array.isArray(payload)
+  ) {
+    return null;
+  }
+  const record = payload as Record<string, unknown>;
+  if (typeof record.action !== "string") {
+    return null;
+  }
+  return validateAction(payload, storedOpenSnapshot);
+}
+
+/**
+ * Serializes a snapshot into a WebXDC status update payload.
+ * Strips empty `answer.options` arrays so wire payloads stay strictly spec-valid.
+ */
+export function snapshotToWirePayload(snapshot: AskSnapshot): Record<string, unknown> {
+  const wire: Record<string, unknown> = {
+    v: snapshot.v,
+    seq: snapshot.seq,
+    state: snapshot.state,
+    kind: snapshot.kind,
+    prompt: snapshot.prompt,
+    selection: snapshot.selection,
+    options: snapshot.options,
+    allowFreeText: snapshot.allowFreeText,
+  };
+  if (snapshot.title !== undefined) wire.title = snapshot.title;
+  if (snapshot.details !== undefined) wire.details = snapshot.details;
+  if (snapshot.answer !== undefined) {
+    const answer: Record<string, unknown> = {};
+    if (snapshot.answer.options.length > 0) {
+      answer.options = snapshot.answer.options;
+    }
+    if (snapshot.answer.text !== undefined) {
+      answer.text = snapshot.answer.text;
+    }
+    wire.answer = answer;
+  }
+  return wire;
+}
+
+export function buildStatusUpdateEnvelope(
+  snapshot: AskSnapshot,
+  opts: { isOpening: boolean },
+): StatusUpdateEnvelope {
+  const label = snapshot.title ?? snapshot.prompt.split("\n")[0] ?? "Prompt";
+  let summary: string;
+  if (snapshot.state === "open") {
+    summary =
+      snapshot.kind === "approval"
+        ? `Approval needed: ${label}`
+        : snapshot.prompt.split("\n")[0] ?? label;
+  } else if (snapshot.state === "answered") {
+    const chosen = snapshot.answer?.options
+      .map((id) => snapshot.options.find((o) => o.id === id)?.label ?? id)
+      .join(", ");
+    const free = snapshot.answer?.text;
+    const parts = [chosen, free].filter((p): p is string => Boolean(p));
+    summary = parts.length > 0 ? `Answered: ${parts.join(" - ")}` : "Answered";
+  } else if (snapshot.state === "cancelled") {
+    summary = "Cancelled";
+  } else {
+    summary = "Expired";
+  }
+
+  const envelope: StatusUpdateEnvelope = {
+    payload: snapshotToWirePayload(snapshot),
+    summary: summary.slice(0, 140),
+  };
+  if (snapshot.title !== undefined) {
+    envelope.document = snapshot.title;
+  }
+  if (opts.isOpening) {
+    envelope.notify = { "*": envelope.summary };
+  }
+  return envelope;
+}
+
+// --- Zero-dependency ZIP (store method 0) for packaging .ask.xdc ---
+
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let j = 0; j < 8; j++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC_TABLE[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function createStoredZip(entries: Array<{ name: string; data: Buffer }>): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, "utf8");
+    const crc = crc32(entry.data);
+    const size = entry.data.length;
+
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(0, 8);
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(0, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(size, 18);
+    local.writeUInt32LE(size, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    nameBuf.copy(local, 30);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0, 8);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt16LE(0, 12);
+    central.writeUInt16LE(0, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(size, 20);
+    central.writeUInt32LE(size, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+
+    localParts.push(local, entry.data);
+    centralParts.push(central);
+    offset += local.length + entry.data.length;
+  }
+
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
+
+let cachedXdcBuffer: Buffer | null = null;
+
+export function getAskXdcBuffer(): Buffer {
+  if (cachedXdcBuffer) return cachedXdcBuffer;
+  const entries = XDC_FILES.map((name) => ({
+    name,
+    data: readFileSync(join(VENDOR_DIR, name)),
+  }));
+  cachedXdcBuffer = createStoredZip(entries);
+  return cachedXdcBuffer;
+}
