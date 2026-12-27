@@ -97,7 +97,7 @@ async function main(): Promise<void> {
 
   const addr = await dc.getAddress();
   const qr = await dc.getInviteQr();
-  console.log(`Ask Bot online as ${addr ?? "unknown"}`);
+  console.log(`minai online as ${addr ?? "unknown"}`);
   console.log(`Invite URI: ${qr}`);
 
   const shutdown = async () => {
