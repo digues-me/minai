@@ -54,6 +54,7 @@ export type StoredCard = {
   readonly cardId: string;
   readonly kind: "approval" | "question";
   readonly chatId: number;
+  readonly conversationId: number;
   readonly msgId: number;
   readonly taskId: number;
   readonly signalKey: string;
@@ -69,6 +70,7 @@ export type BotState = {
   cardByMsgId: Record<string, string>;
   lastSerialByMsgId: Record<string, number>;
   deliveredAnswers: Record<string, boolean>;
+  dailySpendBaseline: Record<string, number>;
 };
 
 export const BotStateDoc = defineDoc<BotState>({
@@ -82,6 +84,7 @@ export const BotStateDoc = defineDoc<BotState>({
     cardByMsgId: {},
     lastSerialByMsgId: {},
     deliveredAnswers: {},
+    dailySpendBaseline: {},
   }),
   checkpointWhen: () => true,
 });
@@ -175,6 +178,11 @@ function totalUsageCost(usage: Readonly<{ models: Record<string, { cost?: { tota
   return total;
 }
 
+function utcDayKey(nowMs: number, conversationId: number): string {
+  const day = new Date(nowMs).toISOString().slice(0, 10);
+  return `${conversationId}:${day}`;
+}
+
 function trimVisibly(text: string, maxChars: number): string {
   const chars = Array.from(text);
   if (chars.length <= maxChars) return text;
@@ -252,7 +260,7 @@ export interface AskBotOptions {
   readonly askTimeoutMs?: number;
   readonly maxReplyChars?: number;
   readonly maxTurns?: number;
-  readonly maxCostUsd?: number;
+  readonly maxDailyCostUsd?: number;
   readonly now?: () => number;
   readonly onReport?: (report: unknown) => void;
 }
@@ -262,27 +270,31 @@ export class AskBotAgent {
   readonly #messenger: BotMessenger;
   readonly #model: ModelRef;
   readonly #maxTurns: number;
-  readonly #maxCostUsd: number;
+  readonly #maxDailyCostUsd: number;
+  readonly #now: () => number;
 
   private constructor(
     harness: Harness,
     messenger: BotMessenger,
     model: ModelRef,
     maxTurns: number,
-    maxCostUsd: number,
+    maxDailyCostUsd: number,
+    now: () => number,
   ) {
     this.#harness = harness;
     this.#messenger = messenger;
     this.#model = model;
     this.#maxTurns = maxTurns;
-    this.#maxCostUsd = maxCostUsd;
+    this.#maxDailyCostUsd = maxDailyCostUsd;
+    this.#now = now;
   }
 
   static async open(options: AskBotOptions, context: Context = BACKGROUND_CONTEXT): Promise<AskBotAgent> {
     const askTimeoutMs = options.askTimeoutMs ?? 3_600_000;
     const maxReplyChars = options.maxReplyChars ?? 900;
     const maxTurns = options.maxTurns ?? 8;
-    const maxCostUsd = options.maxCostUsd ?? 0.25;
+    const maxDailyCostUsd = options.maxDailyCostUsd ?? 0.5;
+    const nowFn = options.now ?? (() => Date.now());
     const rulesText =
       options.rulesText ??
       (options.rulesPath ? readFileSync(options.rulesPath, "utf8").trim() : "Be concise and direct.");
@@ -424,6 +436,7 @@ export class AskBotAgent {
                 cardId,
                 kind: "question",
                 chatId,
+                conversationId: api.conversationId,
                 msgId,
                 taskId: api.taskId,
                 signalKey: cardId,
@@ -498,6 +511,43 @@ export class AskBotAgent {
       tasks: [DeliverReplyTask],
       sections: [section("rules", () => rulesText, { tag: false })],
       hooks: [
+        hook(GenerationTask, {
+          onYield: async (answer, api, ctx) => {
+            const text = extractAssistantText(answer);
+            if (Array.from(text).length <= maxReplyChars) return undefined;
+
+            const alreadyRewritten = await api.memo<boolean>("askbot.rewritten", ctx);
+            if (alreadyRewritten) return undefined;
+
+            await api.memo("askbot.rewritten", true, ctx);
+            return {
+              kind: "continue",
+              continue: `Too long for mobile chat. Rewrite in under ${maxReplyChars} characters, direct and plain, no filler.`,
+            };
+          },
+          afterRun: async (run) => {
+            if (run.reason !== "answer") return undefined;
+            return {
+              tasks: [hookTask(DeliverReplyTask, { answerEntryId: run.answer })],
+            };
+          },
+          onRunEnd: async (end, api) => {
+            if (end.kind !== "unanswered") return;
+            if (end.reason === "aborted" || end.reason === "reset") return;
+            const state = await api.snapshot(BotStateDoc, BACKGROUND_CONTEXT);
+            const chatId = state?.chatByConversation[api.conversationId];
+            if (chatId !== undefined) {
+              await options.messenger.sendText(chatId, "Could not complete that request.");
+            }
+          },
+        }),
+      ],
+    });
+
+    // Policy gate installed LAST so no later hook can mutate approved arguments.
+    const policyGateExtension = defineExtension({
+      name: "askbot.policy-gate",
+      hooks: [
         hook(ToolTask, {
           beforeTool: async (call, api, ctx) => {
             if (call.name === "ask_user") return undefined;
@@ -508,8 +558,12 @@ export class AskBotAgent {
             if (risk === "read") return undefined;
 
             const usage = await api.snapshot(UsageDoc, api.conversationId, ctx);
-            if (totalUsageCost(usage) >= maxCostUsd) {
-              return { block: "Conversation spend limit reached" };
+            const totalCost = totalUsageCost(usage);
+            const dayKey = utcDayKey(api.now(), api.conversationId);
+            const docSnap = await getHarness().snapshot(BotStateDoc, ctx);
+            const baseline = docSnap?.dailySpendBaseline[dayKey] ?? totalCost;
+            if (totalCost - baseline >= maxDailyCostUsd) {
+              return { block: "Daily spend limit reached" };
             }
 
             const argsObj = (call.arguments ?? {}) as Record<string, unknown>;
@@ -562,6 +616,7 @@ export class AskBotAgent {
                     cardId: signalKey,
                     kind: "approval",
                     chatId,
+                    conversationId: api.conversationId,
                     msgId,
                     taskId: api.taskId,
                     signalKey,
@@ -608,41 +663,12 @@ export class AskBotAgent {
             return { block: "Action denied by user" };
           },
         }),
-        hook(GenerationTask, {
-          onYield: async (answer, api, ctx) => {
-            const text = extractAssistantText(answer);
-            if (Array.from(text).length <= maxReplyChars) return undefined;
-
-            const alreadyRewritten = await api.memo<boolean>("askbot.rewritten", ctx);
-            if (alreadyRewritten) return undefined;
-
-            await api.memo("askbot.rewritten", true, ctx);
-            return {
-              kind: "continue",
-              continue: `Too long for mobile chat. Rewrite in under ${maxReplyChars} characters, direct and plain, no filler.`,
-            };
-          },
-          afterRun: async (run) => {
-            if (run.reason !== "answer") return undefined;
-            return {
-              tasks: [hookTask(DeliverReplyTask, { answerEntryId: run.answer })],
-            };
-          },
-          onRunEnd: async (end, api) => {
-            if (end.kind !== "unanswered") return;
-            if (end.reason === "aborted" || end.reason === "reset") return;
-            const state = await api.snapshot(BotStateDoc, BACKGROUND_CONTEXT);
-            const chatId = state?.chatByConversation[api.conversationId];
-            if (chatId !== undefined) {
-              await options.messenger.sendText(chatId, "Could not complete that request.");
-            }
-          },
-        }),
       ],
     });
 
     const registry = createRegistry();
     registry.install(coreExtension);
+    registry.install(policyGateExtension);
 
     const storage =
       options.storage ??
@@ -666,7 +692,7 @@ export class AskBotAgent {
     );
     harnessRef = harness;
 
-    return new AskBotAgent(harness, options.messenger, options.model, maxTurns, maxCostUsd);
+    return new AskBotAgent(harness, options.messenger, options.model, maxTurns, maxDailyCostUsd, nowFn);
   }
 
   get harness(): Harness {
@@ -729,14 +755,18 @@ export class AskBotAgent {
   }
 
   /**
-   * Cancels any open card in a chat (e.g. when a new user message arrives while a card is open).
+   * Cancels open cards belonging to one specific conversation (never cancelling
+   * unrelated routine conversations that share the same Delta Chat room).
    */
-  async cancelOpenCardsForChat(chatId: number, context: Context = BACKGROUND_CONTEXT): Promise<void> {
+  async cancelOpenCardsForConversation(
+    conversationId: ConversationId,
+    context: Context = BACKGROUND_CONTEXT,
+  ): Promise<void> {
     const state = await this.#harness.snapshot(BotStateDoc, context);
     if (!state) return;
 
     const openCards = Object.values(state.cards).filter(
-      (c) => c.chatId === chatId && !c.closed,
+      (c) => c.conversationId === conversationId && !c.closed,
     );
     for (const card of openCards) {
       if (card.kind === "approval") {
@@ -768,13 +798,25 @@ export class AskBotAgent {
     const conversationId = await this.#getOrCreateConversation(chatId, context);
 
     const usage = await this.#harness.snapshot(UsageDoc, conversationId, context);
-    if (totalUsageCost(usage) >= this.#maxCostUsd) {
-      await this.#messenger.sendText(chatId, "Spend limit reached for this chat.");
+    const totalCost = totalUsageCost(usage);
+    const dayKey = utcDayKey(this.#now(), conversationId);
+    let baseline = (await this.#harness.snapshot(BotStateDoc, context))?.dailySpendBaseline[dayKey];
+    if (baseline === undefined) {
+      await this.#harness.commit(async (tx) => {
+        const doc = await tx.doc(BotStateDoc);
+        if (doc.dailySpendBaseline[dayKey] === undefined) {
+          doc.dailySpendBaseline[dayKey] = totalCost;
+        }
+      }, context);
+      baseline = totalCost;
+    }
+    if (totalCost - baseline >= this.#maxDailyCostUsd) {
+      await this.#messenger.sendText(chatId, "Daily spend limit reached for this chat.");
       return;
     }
 
-    // Never leave a chat wedged on an unanswered card if the user sends a new instruction.
-    await this.cancelOpenCardsForChat(chatId, context);
+    // Never leave the interactive conversation wedged on an unanswered card.
+    await this.cancelOpenCardsForConversation(conversationId, context);
 
     const conv = await this.#harness.conversation(conversationId, context);
     if (!conv) return;

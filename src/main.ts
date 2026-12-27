@@ -31,7 +31,7 @@ async function main(): Promise<void> {
 
   const allowedContacts = parseAllowlist(requireEnv("ALLOWED_CONTACTS"));
   const provider = process.env.AI_PROVIDER?.trim() || "anthropic";
-  const modelId = process.env.AI_MODEL?.trim() || "claude-sonnet-4-5";
+  const modelId = process.env.AI_MODEL?.trim() || "claude-sonnet-5-6";
   const baseUrl = process.env.AI_BASE_URL?.trim() || undefined;
   const apiKey = process.env.AI_API_KEY?.trim() || undefined;
 
@@ -56,7 +56,7 @@ async function main(): Promise<void> {
     askTimeoutMs: Number(process.env.ASK_TIMEOUT_SECONDS ?? "3600") * 1000,
     maxReplyChars: Number(process.env.MAX_REPLY_CHARS ?? "900"),
     maxTurns: Number(process.env.MAX_TURNS ?? "8"),
-    maxCostUsd: Number(process.env.MAX_COST_USD ?? "0.25"),
+    maxDailyCostUsd: Number(process.env.MAX_DAILY_COST_USD ?? process.env.MAX_COST_USD ?? "0.50"),
   });
 
   // Startup order: sync Delta Chat and deliver pending card signals BEFORE resuming pi-durable
