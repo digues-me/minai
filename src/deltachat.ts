@@ -1,6 +1,6 @@
 import { C, type T } from "@deltachat/jsonrpc-client";
 import { startDeltaChat, type DeltaChatOverJsonRpcServer } from "@deltachat/stdio-rpc-server";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   buildStatusUpdateEnvelope,
@@ -37,6 +37,7 @@ export interface DeltaChatConfig {
   readonly tempDir: string;
   readonly accountUri?: string;
   readonly botName: string;
+  readonly avatarPath?: string;
   readonly allowedContacts: ReadonlySet<string>;
 }
 
@@ -102,6 +103,13 @@ export class DeltaChatTransport implements BotMessenger {
         bot: "1",
         displayname: this.#config.botName,
       });
+    }
+
+    if (this.#config.avatarPath && existsSync(this.#config.avatarPath)) {
+      const currentAvatar = await this.#dc.rpc.getConfig(accountId, "selfavatar");
+      if (!currentAvatar) {
+        await this.#dc.rpc.setConfig(accountId, "selfavatar", this.#config.avatarPath);
+      }
     }
   }
 
