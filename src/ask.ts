@@ -2,19 +2,38 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  MAX_BATCH_TEXT_CODE_POINTS,
   reduceAskUpdates,
   sanitizeText,
   validateAction,
   validateSnapshot,
   type AskAction,
+  type AskBatchAnswer,
+  type AskBatchQuestion,
   type AskKind,
   type AskOptionStyle,
   type AskSelection,
   type AskSnapshot,
 } from "../vendor/ask/v1/reduce.js";
 
-export { reduceAskUpdates, sanitizeText, validateAction, validateSnapshot };
-export type { AskAction, AskKind, AskOptionStyle, AskSelection, AskSnapshot };
+export {
+  MAX_BATCH_TEXT_CODE_POINTS,
+  reduceAskUpdates,
+  sanitizeText,
+  validateAction,
+  validateSnapshot,
+};
+export type {
+  AskAction,
+  AskBatchAnswer,
+  AskBatchQuestion,
+  AskKind,
+  AskOptionStyle,
+  AskSelection,
+  AskSnapshot,
+};
+
+export const MAX_UPDATE_BYTES = 8_192;
 
 const VENDOR_DIR = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -47,6 +66,21 @@ export interface QuestionCardInput {
   allowFreeText?: boolean;
 }
 
+export interface BatchQuestionItemInput {
+  id: string;
+  title?: string;
+  prompt: string;
+  details?: string;
+  selection?: AskSelection;
+  options: AskOptionInput[];
+  allowFreeText?: boolean;
+}
+
+export interface BatchQuestionCardInput {
+  title?: string;
+  questions: BatchQuestionItemInput[];
+}
+
 export interface ApprovalCardInput {
   title: string;
   prompt: string;
@@ -56,7 +90,7 @@ export interface ApprovalCardInput {
 }
 
 export type TerminalOutcome =
-  | { state: "answered"; options?: string[]; text?: string }
+  | { state: "answered"; options?: string[]; text?: string; answers?: AskBatchAnswer[] }
   | { state: "cancelled" }
   | { state: "expired" };
 
@@ -69,6 +103,42 @@ export interface StatusUpdateEnvelope {
 
 export function codePointLength(text: string): number {
   return Array.from(text).length;
+}
+
+export function utf8ByteLength(obj: unknown): number {
+  return Buffer.byteLength(JSON.stringify(obj), "utf8");
+}
+
+function checkWorstCaseEnvelopeBytes(openSnapshot: AskSnapshot): { ok: true } | { ok: false; bytes: number } {
+  const openBytes = utf8ByteLength(buildStatusUpdateEnvelope(openSnapshot, { isOpening: true }));
+  if (openBytes > MAX_UPDATE_BYTES) {
+    return { ok: false, bytes: openBytes };
+  }
+
+  let worstTerminal: AskSnapshot;
+  if (Array.isArray(openSnapshot.questions)) {
+    const worstEmoji = "😀".repeat(MAX_BATCH_TEXT_CODE_POINTS);
+    const answers: AskBatchAnswer[] = openSnapshot.questions.map((q) => ({
+      id: q.id,
+      options: q.selection === "multiple" ? q.options.map((o) => o.id) : [q.options[0]!.id],
+      ...(q.allowFreeText ? { text: worstEmoji } : {}),
+    }));
+    worstTerminal = buildTerminalSnapshot(openSnapshot, { state: "answered", answers });
+  } else {
+    const worstEmoji = "😀".repeat(500);
+    const opts = openSnapshot.options ?? [];
+    worstTerminal = buildTerminalSnapshot(openSnapshot, {
+      state: "answered",
+      options: openSnapshot.selection === "multiple" ? opts.map((o) => o.id) : [opts[0]!.id],
+      ...(openSnapshot.allowFreeText ? { text: worstEmoji } : {}),
+    });
+  }
+
+  const echoBytes = utf8ByteLength(buildStatusUpdateEnvelope(worstTerminal, { isOpening: false }));
+  if (echoBytes > MAX_UPDATE_BYTES) {
+    return { ok: false, bytes: echoBytes };
+  }
+  return { ok: true };
 }
 
 export function buildOpenQuestionSnapshot(
@@ -90,6 +160,54 @@ export function buildOpenQuestionSnapshot(
   const snapshot = validateSnapshot(raw);
   if (!snapshot) {
     return { ok: false, error: "Invalid question snapshot (check limits, unique option IDs, and non-empty fields)" };
+  }
+  const sizeCheck = checkWorstCaseEnvelopeBytes(snapshot);
+  if (!sizeCheck.ok) {
+    return {
+      ok: false,
+      error: `Question card worst-case update exceeds ${MAX_UPDATE_BYTES} UTF-8 bytes (${sizeCheck.bytes} bytes); shorten text or options`,
+    };
+  }
+  return { ok: true, snapshot };
+}
+
+export function buildOpenBatchQuestionSnapshot(
+  input: BatchQuestionCardInput,
+): { ok: true; snapshot: AskSnapshot } | { ok: false; error: string } {
+  if (input.questions.length === 1) {
+    const only = input.questions[0]!;
+    return buildOpenQuestionSnapshot({
+      title: only.title ?? input.title,
+      prompt: only.prompt,
+      details: only.details,
+      selection: only.selection,
+      options: only.options,
+      allowFreeText: only.allowFreeText,
+    });
+  }
+
+  const raw: Record<string, unknown> = {
+    v: 1,
+    seq: 1,
+    state: "open",
+    kind: "question",
+    questions: input.questions,
+  };
+  if (input.title !== undefined) raw.title = input.title;
+
+  const snapshot = validateSnapshot(raw);
+  if (!snapshot) {
+    return {
+      ok: false,
+      error: "Invalid batch question snapshot (2-4 questions, unique IDs, 1-8 options each)",
+    };
+  }
+  const sizeCheck = checkWorstCaseEnvelopeBytes(snapshot);
+  if (!sizeCheck.ok) {
+    return {
+      ok: false,
+      error: `Batch question worst-case update exceeds ${MAX_UPDATE_BYTES} UTF-8 bytes (${sizeCheck.bytes} bytes); shorten prompts/options`,
+    };
   }
   return { ok: true, snapshot };
 }
@@ -129,13 +247,39 @@ export function buildOpenApprovalSnapshot(
 
 /**
  * Builds a terminal snapshot (`answered`, `cancelled`, or `expired`) from the
- * bot's own stored open snapshot. Omits `answer.options` when empty so free-text
+ * bot's own stored open snapshot. Omits `options` when empty so free-text
  * answers pass `validateSnapshot` strictly.
  */
 export function buildTerminalSnapshot(
   openSnapshot: AskSnapshot,
   outcome: TerminalOutcome,
 ): AskSnapshot {
+  if (Array.isArray(openSnapshot.questions)) {
+    const raw: Record<string, unknown> = {
+      v: 1,
+      seq: openSnapshot.seq + 1,
+      state: outcome.state,
+      kind: "question",
+      questions: openSnapshot.questions,
+    };
+    if (openSnapshot.title !== undefined) raw.title = openSnapshot.title;
+
+    if (outcome.state === "answered") {
+      raw.answers = (outcome.answers ?? []).map((a) => {
+        const entry: Record<string, unknown> = { id: a.id };
+        if (a.options.length > 0) entry.options = a.options;
+        if (a.text !== undefined) entry.text = a.text;
+        return entry;
+      });
+    }
+
+    const validated = validateSnapshot(raw);
+    if (!validated) {
+      throw new Error(`Failed to construct valid batch terminal snapshot (${outcome.state})`);
+    }
+    return validated;
+  }
+
   const raw: Record<string, unknown> = {
     v: 1,
     seq: openSnapshot.seq + 1,
@@ -191,9 +335,29 @@ export function parseIncomingAction(
 
 /**
  * Serializes a snapshot into a WebXDC status update payload.
- * Strips empty `answer.options` arrays so wire payloads stay strictly spec-valid.
+ * Strips empty `options` arrays so wire payloads stay strictly spec-valid.
  */
 export function snapshotToWirePayload(snapshot: AskSnapshot): Record<string, unknown> {
+  if (Array.isArray(snapshot.questions)) {
+    const wire: Record<string, unknown> = {
+      v: snapshot.v,
+      seq: snapshot.seq,
+      state: snapshot.state,
+      kind: snapshot.kind,
+      questions: snapshot.questions,
+    };
+    if (snapshot.title !== undefined) wire.title = snapshot.title;
+    if (snapshot.answers !== undefined) {
+      wire.answers = snapshot.answers.map((a) => {
+        const entry: Record<string, unknown> = { id: a.id };
+        if (a.options.length > 0) entry.options = a.options;
+        if (a.text !== undefined) entry.text = a.text;
+        return entry;
+      });
+    }
+    return wire;
+  }
+
   const wire: Record<string, unknown> = {
     v: snapshot.v,
     seq: snapshot.seq,
@@ -223,20 +387,32 @@ export function buildStatusUpdateEnvelope(
   snapshot: AskSnapshot,
   opts: { isOpening: boolean },
 ): StatusUpdateEnvelope {
-  const label = snapshot.title ?? snapshot.prompt.split("\n")[0] ?? "Prompt";
+  const isBatch = Array.isArray(snapshot.questions);
+  const firstPrompt = isBatch
+    ? snapshot.questions?.[0]?.prompt.split("\n")[0] ?? "Questions"
+    : snapshot.prompt?.split("\n")[0] ?? "Prompt";
+  const label = snapshot.title ?? firstPrompt;
+
   let summary: string;
   if (snapshot.state === "open") {
-    summary =
-      snapshot.kind === "approval"
-        ? `Approval needed: ${label}`
-        : snapshot.prompt.split("\n")[0] ?? label;
+    if (isBatch) {
+      summary = `${label} (${snapshot.questions!.length} questions)`;
+    } else if (snapshot.kind === "approval") {
+      summary = `Approval needed: ${label}`;
+    } else {
+      summary = firstPrompt;
+    }
   } else if (snapshot.state === "answered") {
-    const chosen = snapshot.answer?.options
-      .map((id) => snapshot.options.find((o) => o.id === id)?.label ?? id)
-      .join(", ");
-    const free = snapshot.answer?.text;
-    const parts = [chosen, free].filter((p): p is string => Boolean(p));
-    summary = parts.length > 0 ? `Answered: ${parts.join(" - ")}` : "Answered";
+    if (isBatch) {
+      summary = "Answered";
+    } else {
+      const chosen = (snapshot.answer?.options ?? [])
+        .map((id) => snapshot.options?.find((o) => o.id === id)?.label ?? id)
+        .join(", ");
+      const free = snapshot.answer?.text;
+      const parts = [chosen, free].filter((p): p is string => Boolean(p));
+      summary = parts.length > 0 ? `Answered: ${parts.join(" - ")}` : "Answered";
+    }
   } else if (snapshot.state === "cancelled") {
     summary = "Cancelled";
   } else {

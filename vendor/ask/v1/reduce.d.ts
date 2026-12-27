@@ -15,31 +15,56 @@ export type AskAnswer = {
   text?: string;
 };
 
-export type AskSnapshot = {
-  v: 1;
-  seq: number;
-  state: AskState;
-  kind: AskKind;
+export type AskBatchQuestion = {
+  id: string;
   title?: string;
   prompt: string;
   details?: string;
   selection: AskSelection;
   options: AskOption[];
   allowFreeText: boolean;
-  answer?: AskAnswer;
 };
 
-export interface AskActionAnswer {
-  action: "answer";
+export type AskBatchAnswer = {
+  id: string;
   options: string[];
   text?: string;
-}
+};
 
-export interface AskActionDismiss {
+export type AskSnapshot = {
+  v: 1;
+  seq: number;
+  state: AskState;
+  kind: AskKind;
+  title?: string;
+  prompt?: string;
+  details?: string;
+  selection?: AskSelection;
+  options?: AskOption[];
+  allowFreeText?: boolean;
+  answer?: AskAnswer;
+  questions?: AskBatchQuestion[];
+  answers?: AskBatchAnswer[];
+};
+
+export type AskActionAnswer = {
+  action: "answer";
+  seq?: number;
+  options?: string[];
+  text?: string;
+  answers?: AskBatchAnswer[];
+};
+
+export type AskActionDismiss = {
   action: "dismiss";
-}
+};
 
 export type AskAction = AskActionAnswer | AskActionDismiss;
+
+export declare const MAX_BATCH_QUESTIONS: number;
+export declare const MIN_BATCH_QUESTIONS: number;
+export declare const MAX_SINGLE_TEXT_CODE_POINTS: number;
+export declare const MAX_BATCH_TEXT_CODE_POINTS: number;
 
 export function sanitizeText(
   value: unknown,

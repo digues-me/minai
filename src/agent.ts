@@ -36,10 +36,12 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import {
   buildOpenApprovalSnapshot,
+  buildOpenBatchQuestionSnapshot,
   buildOpenQuestionSnapshot,
   buildTerminalSnapshot,
   codePointLength,
   parseIncomingAction,
+  type AskBatchAnswer,
   type AskSnapshot,
   type TerminalOutcome,
 } from "./ask.ts";
@@ -94,6 +96,12 @@ const ApprovalSignal = defineSignal({
   }),
 });
 
+const BatchAnswerSignalSchema = obj({
+  id: str(),
+  options: opt(arr(str())),
+  text: opt(str()),
+});
+
 const QuestionSignal = defineSignal({
   name: "askbot.question",
   version: 1,
@@ -101,10 +109,11 @@ const QuestionSignal = defineSignal({
     outcome: union([lit("answered"), lit("cancelled")]),
     options: opt(arr(str())),
     text: opt(str()),
+    answers: opt(arr(BatchAnswerSignalSchema)),
   }),
 });
 
-// --- ask_user tool schema (strictly kind: "question") ---
+// --- ask_user tool schema (strictly kind: "question", single or 2..4 batch) ---
 
 const AskUserOptionSchema = obj({
   id: str({ description: "1-32 ASCII chars [A-Za-z0-9_-]" }),
@@ -113,13 +122,28 @@ const AskUserOptionSchema = obj({
   style: opt(union([lit("default"), lit("primary"), lit("destructive")])),
 });
 
-const AskUserParams = obj({
-  title: opt(str({ description: "Short card title (1-80 chars)" })),
+const AskUserBatchItemSchema = obj({
+  id: str({ description: "Unique question ID, 1-32 ASCII chars [A-Za-z0-9_-]" }),
+  title: opt(str({ description: "Short step title (1-80 chars)" })),
   prompt: str({ description: "Question shown to the user (1-500 chars)" }),
   details: opt(str({ description: "Optional extra context (1-500 chars)" })),
   selection: opt(union([lit("single"), lit("multiple")])),
   options: arr(AskUserOptionSchema, { description: "1 to 8 options" }),
-  allowFreeText: opt(bool({ description: "Allow custom text reply" })),
+  allowFreeText: opt(bool({ description: "Allow custom text reply (max 200 chars in batch)" })),
+});
+
+const AskUserParams = obj({
+  title: opt(str({ description: "Short card title (1-80 chars)" })),
+  prompt: opt(str({ description: "Question for single-question card (omit when using questions[])" })),
+  details: opt(str({ description: "Optional extra context for single-question card" })),
+  selection: opt(union([lit("single"), lit("multiple")])),
+  options: opt(arr(AskUserOptionSchema, { description: "1 to 8 options for single-question card" })),
+  allowFreeText: opt(bool({ description: "Allow custom text reply for single-question card" })),
+  questions: opt(
+    arr(AskUserBatchItemSchema, {
+      description: "2 to 4 related questions shown as a 1/N stepper card with atomic submit",
+    }),
+  ),
 });
 
 // --- Helpers ---
@@ -280,20 +304,21 @@ export class AskBotAgent {
       ctx: Context,
     ): Promise<void> => {
       const harness = getHarness();
-      let cardToEcho: StoredCard | null = null;
-      await harness.commit(async (tx) => {
-        const state = await tx.doc(BotStateDoc);
-        const card = state.cards[cardId];
-        if (!card || card.closed) return;
-        cardToEcho = JSON.parse(JSON.stringify(card)) as StoredCard;
-        state.cards[cardId] = { ...cardToEcho, closed: true };
-      }, ctx);
+      const state = await harness.snapshot(BotStateDoc, ctx);
+      const card = state?.cards[cardId];
+      if (!card || card.closed) return;
 
-      if (cardToEcho) {
-        const card = cardToEcho as StoredCard;
-        const terminal = buildTerminalSnapshot(card.snapshot, outcome);
-        await options.messenger.sendAskUpdate(card.chatId, card.msgId, terminal, false);
-      }
+      // Send terminal echo BEFORE marking closed so a transient send failure can retry.
+      const terminal = buildTerminalSnapshot(card.snapshot, outcome);
+      await options.messenger.sendAskUpdate(card.chatId, card.msgId, terminal, false);
+
+      await harness.commit(async (tx) => {
+        const doc = await tx.doc(BotStateDoc);
+        const current = doc.cards[cardId];
+        if (!current || current.closed) return;
+        const cloned = JSON.parse(JSON.stringify(current)) as StoredCard;
+        doc.cards[cardId] = { ...cloned, closed: true };
+      }, ctx);
     };
 
     const resolveChatIdForConversation = async (
@@ -353,11 +378,11 @@ export class AskBotAgent {
         runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx),
     });
 
-    // Built-in structured question tool (strictly kind: "question")
+    // Built-in structured question tool (strictly kind: "question", single or 2..4 batch)
     const askUserTool = defineTool({
       name: "ask_user",
       description:
-        "Send a native interactive question card with 1-8 options and wait for the user's choice. Use only for questions, never for approvals.",
+        "Send a native interactive question card (either 1 question with prompt+options, or a 2-4 question batch via questions[]) and wait for the user's answer. Never use for approvals.",
       parameters: AskUserParams,
       replay: "safe",
       execute: async (args: Static<typeof AskUserParams>, api, ctx) => {
@@ -371,14 +396,21 @@ export class AskBotAgent {
             return { output: [{ type: "text", text: "Error: no Delta Chat room bound to this conversation." }], isError: true };
           }
 
-          const built = buildOpenQuestionSnapshot({
-            title: args.title,
-            prompt: args.prompt,
-            details: args.details,
-            selection: args.selection,
-            options: args.options,
-            allowFreeText: args.allowFreeText,
-          });
+          const built = Array.isArray(args.questions)
+            ? buildOpenBatchQuestionSnapshot({
+                title: args.title,
+                questions: args.questions,
+              })
+            : args.prompt && Array.isArray(args.options)
+              ? buildOpenQuestionSnapshot({
+                  title: args.title,
+                  prompt: args.prompt,
+                  details: args.details,
+                  selection: args.selection,
+                  options: args.options,
+                  allowFreeText: args.allowFreeText,
+                })
+              : { ok: false as const, error: "Provide either prompt+options or questions[] (2-4 items)" };
           if (!built.ok) {
             return { output: [{ type: "text", text: `Invalid question card: ${built.error}` }], isError: true };
           }
@@ -418,6 +450,22 @@ export class AskBotAgent {
         if (signalState.value.outcome === "cancelled") {
           await closeCardAndEcho(cardId, { state: "cancelled" }, ctx);
           return { output: [{ type: "text", text: "The user dismissed or cancelled the question." }] };
+        }
+
+        if (Array.isArray(signalState.value.answers)) {
+          const normalizedAnswers: AskBatchAnswer[] = signalState.value.answers.map((a) => ({
+            id: a.id,
+            options: a.options ?? [],
+            ...(a.text !== undefined ? { text: a.text } : {}),
+          }));
+          await closeCardAndEcho(
+            cardId,
+            { state: "answered", answers: normalizedAnswers },
+            ctx,
+          );
+          return {
+            output: [{ type: "text", text: JSON.stringify({ answers: normalizedAnswers }) }],
+          };
         }
 
         await closeCardAndEcho(
@@ -775,7 +823,7 @@ export class AskBotAgent {
       const decision: "approve" | "deny" | "cancelled" =
         action.action === "dismiss"
           ? "cancelled"
-          : action.options[0] === "approve"
+          : action.options?.[0] === "approve"
             ? "approve"
             : "deny";
 
@@ -787,13 +835,27 @@ export class AskBotAgent {
         context,
       );
     } else {
-      const signalPayload: { outcome: "answered" | "cancelled"; options?: string[]; text?: string } =
+      const signalPayload: {
+        outcome: "answered" | "cancelled";
+        options?: string[];
+        text?: string;
+        answers?: Array<{ id: string; options?: string[]; text?: string }>;
+      } =
         action.action === "dismiss"
           ? { outcome: "cancelled" }
           : { outcome: "answered" };
       if (action.action === "answer") {
-        if (action.options.length > 0) signalPayload.options = action.options;
-        if (action.text !== undefined) signalPayload.text = action.text;
+        if (Array.isArray(action.answers)) {
+          signalPayload.answers = action.answers.map((a) => {
+            const entry: { id: string; options?: string[]; text?: string } = { id: a.id };
+            if (a.options.length > 0) entry.options = a.options;
+            if (a.text !== undefined) entry.text = a.text;
+            return entry;
+          });
+        } else {
+          if (action.options && action.options.length > 0) signalPayload.options = action.options;
+          if (action.text !== undefined) signalPayload.text = action.text;
+        }
       }
       signalResult = await this.#harness.signal(
         card.taskId as TaskId,

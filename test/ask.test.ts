@@ -5,6 +5,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   buildOpenApprovalSnapshot,
+  buildOpenBatchQuestionSnapshot,
   buildOpenQuestionSnapshot,
   buildStatusUpdateEnvelope,
   buildTerminalSnapshot,
@@ -26,8 +27,8 @@ const FIXTURES_DIR = join(
 describe("ask v1 conformance fixtures", () => {
   const files = readdirSync(FIXTURES_DIR).filter((f) => f.endsWith(".json")).sort();
 
-  it("loads all 5 official fixtures", () => {
-    assert.equal(files.length, 5);
+  it("loads all 11 official fixtures", () => {
+    assert.equal(files.length, 11);
   });
 
   for (const file of files) {
@@ -102,5 +103,19 @@ describe("ask v1 builder and validation hardening", () => {
     assert.equal(buf.includes(Buffer.from("index.html")), true);
     assert.equal(buf.includes(Buffer.from("reduce.js")), true);
     assert.equal(buf.includes(Buffer.from("manifest.toml")), true);
+  });
+
+  it("rejects batch cards whose worst-case UTF-8 terminal echo exceeds 8,192 bytes", () => {
+    const oversized = buildOpenBatchQuestionSnapshot({
+      title: "Too large",
+      questions: [1, 2, 3, 4].map((i) => ({
+        id: `q${i}`,
+        prompt: "P".repeat(450),
+        details: "D".repeat(450),
+        allowFreeText: true,
+        options: [1, 2, 3, 4].map((j) => ({ id: `o${j}`, label: "L".repeat(50) })),
+      })),
+    });
+    assert.equal(oversized.ok, false);
   });
 });

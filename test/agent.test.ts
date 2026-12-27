@@ -366,4 +366,97 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
       env.cleanup();
     }
   });
+
+  it("supports ask_user multi-question batch (2..4) with atomic seq-checked answers", async () => {
+    const env = makeTempEnv();
+    try {
+      const faux = fauxProvider();
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const model = faux.getModel();
+
+      faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall("ask_user", {
+              title: "Setup",
+              questions: [
+                {
+                  id: "db",
+                  prompt: "Database?",
+                  options: [
+                    { id: "pg", label: "PostgreSQL", style: "primary" },
+                    { id: "sqlite", label: "SQLite" },
+                  ],
+                },
+                {
+                  id: "env",
+                  prompt: "Environment?",
+                  selection: "multiple",
+                  allowFreeText: true,
+                  options: [
+                    { id: "prod", label: "Production" },
+                    { id: "staging", label: "Staging" },
+                  ],
+                },
+              ],
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("Configured PostgreSQL with local note."),
+      ]);
+
+      const messenger = new FakeMessenger();
+      const agent = await AskBotAgent.open({
+        sqlitePath: env.sqlitePath,
+        models,
+        model: { provider: model.provider, modelId: model.id },
+        messenger,
+        tools: createExampleTools(env.notesDir),
+      });
+
+      try {
+        await agent.handleIncomingText(50, 1, "Set up my project");
+        await waitFor(() => messenger.cards.length === 1);
+        const card = messenger.cards[0]!;
+        assert.equal(card.snapshot.questions?.length, 2);
+
+        // Stale seq is ignored
+        const stale = await agent.handleWebxdcUpdate(50, card.msgId, 1, {
+          v: 1,
+          seq: 99,
+          action: "answer",
+          answers: [
+            { id: "db", options: ["pg"] },
+            { id: "env", text: "Local only" },
+          ],
+        });
+        assert.equal(stale, "ignored");
+
+        // Valid atomic batch answer
+        const ok = await agent.handleWebxdcUpdate(50, card.msgId, 2, {
+          v: 1,
+          seq: 1,
+          action: "answer",
+          answers: [
+            { id: "db", options: ["pg"] },
+            { id: "env", text: "Local only" },
+          ],
+        });
+        assert.equal(ok, "delivered");
+
+        await waitFor(() => messenger.texts.length === 1);
+        assert.equal(messenger.texts[0]!.text, "Configured PostgreSQL with local note.");
+        const terminal = messenger.updates.at(-1)!;
+        assert.equal(terminal.snapshot.state, "answered");
+        assert.equal(terminal.snapshot.answers?.length, 2);
+        assert.notEqual(validateSnapshot(snapshotToWirePayload(terminal.snapshot)), null);
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
 });
