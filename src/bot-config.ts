@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadRoutines } from "./modules/routines.ts";
+import { formatRoutineSchedule, loadRoutines, setRoutineEnabled } from "./modules/routines.ts";
 
 export const MAX_BOT_CONFIG_UPDATE_BYTES = 8_192;
 export const MAX_DOC_CONTENT_CODE_POINTS = 4_000;
@@ -94,13 +94,6 @@ function sanitizeText(value: unknown, opts: { min?: number; max: number; multili
 
 function computeRev(content: string): string {
   return `r-${createHash("sha256").update(content, "utf8").digest("hex").slice(0, 8)}`;
-}
-
-function formatSchedule(intervalMinutes: number): string {
-  if (intervalMinutes >= 60 && intervalMinutes % 60 === 0) {
-    return `Every ${intervalMinutes / 60}h`;
-  }
-  return `Every ${intervalMinutes}m`;
 }
 
 function formatRoutineLabel(id: string): string {
@@ -247,7 +240,7 @@ export function buildWorkspaceConfigSnapshot(
     .map((r) => ({
       id: r.id,
       label: formatRoutineLabel(r.id),
-      schedule: formatSchedule(r.intervalMinutes),
+      schedule: formatRoutineSchedule(r),
       enabled: r.enabled,
       canRunNow: true,
     }));
@@ -394,26 +387,6 @@ export function parseIncomingBotConfigAction(
   return null;
 }
 
-function updateRoutineEnabledOnDisk(routinesDir: string, routineId: string, enabled: boolean): boolean {
-  if (!existsSync(routinesDir)) return false;
-  for (const file of readdirSync(routinesDir).filter((f) => f.endsWith(".md")).sort()) {
-    const fullPath = join(routinesDir, file);
-    const raw = readFileSync(fullPath, "utf8");
-    const match = raw.match(/^(---\r?\n)([\s\S]*?)(\r?\n---\r?\n[\s\S]*)$/);
-    if (!match) continue;
-    const fm = match[2]!;
-    const id = fm.match(/^id:[ \t]*([^\r\n]+)$/m)?.[1]?.trim() || file.replace(/\.md$/, "");
-    if (id !== routineId) continue;
-
-    const updatedFm = /^enabled:[ \t]*[^\r\n]*$/m.test(fm)
-      ? fm.replace(/^enabled:[ \t]*[^\r\n]*$/m, `enabled: ${enabled ? "true" : "false"}`)
-      : `${fm}\nenabled: ${enabled ? "true" : "false"}`;
-    writeFileSync(fullPath, `${match[1]}${updatedFm}${match[3]}`, "utf8");
-    return true;
-  }
-  return false;
-}
-
 export async function applyBotConfigAction(
   workspaceDir: string,
   current: BotConfigSnapshot,
@@ -475,7 +448,7 @@ export async function applyBotConfigAction(
   }
 
   if (action.action === "toggle_routine") {
-    const ok = updateRoutineEnabledOnDisk(join(workspaceDir, "routines"), action.id, action.enabled);
+    const ok = setRoutineEnabled(join(workspaceDir, "routines"), action.id, action.enabled);
     const label = current.routines.find((r) => r.id === action.id)?.label ?? action.id;
     return buildWorkspaceConfigSnapshot(workspaceDir, {
       seq: nextSeq,

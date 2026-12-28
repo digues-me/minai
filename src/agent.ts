@@ -36,6 +36,7 @@ import {
   type ModelRef,
   type Storage,
   type TaskId,
+  type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { arr, bool, lit, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
@@ -64,7 +65,12 @@ import {
   type BotConfigSetting,
   type BotConfigSnapshot,
 } from "./bot-config.ts";
-import { loadRoutines } from "./modules/routines.ts";
+import {
+  createEmptySchedulesState,
+  isValidTimeZone,
+  loadRoutines,
+  type SchedulesState,
+} from "./modules/routines.ts";
 import type { BotMessenger } from "./deltachat.ts";
 import type { BotModule, BotModuleRuntime } from "./modules/types.ts";
 import type { RegisteredBotTool, ToolPolicyMeta } from "./tools.ts";
@@ -90,6 +96,12 @@ export type StoredConfigCard = {
   readonly snapshot: BotConfigSnapshot;
 };
 
+export type RecentNotification = {
+  readonly at: number;
+  readonly source: string;
+  readonly text: string;
+};
+
 export type BotState = {
   chats: Record<string, number>;
   chatByConversation: Record<string, number>;
@@ -99,6 +111,10 @@ export type BotState = {
   lastSerialByMsgId: Record<string, number>;
   deliveredAnswers: Record<string, boolean>;
   dailySpendBaseline: Record<string, number>;
+  globalDailySpendBaseline?: Record<string, number>;
+  backgroundSpendByDay?: Record<string, number>;
+  routineConversations?: Record<string, number>;
+  recentNotificationsByChat?: Record<string, RecentNotification[]>;
   activeModel?: ModelRef;
   fallbackAttemptsByRun?: Record<string, boolean>;
   routineErrorNoticeByDay?: Record<string, boolean>;
@@ -117,11 +133,37 @@ export const BotStateDoc = defineDoc<BotState>({
     lastSerialByMsgId: {},
     deliveredAnswers: {},
     dailySpendBaseline: {},
+    globalDailySpendBaseline: {},
+    backgroundSpendByDay: {},
+    routineConversations: {},
+    recentNotificationsByChat: {},
     fallbackAttemptsByRun: {},
     routineErrorNoticeByDay: {},
   }),
   checkpointWhen: () => true,
 });
+
+export const SchedulesDoc = defineDoc<SchedulesState>({
+  kind: "askbot.schedules",
+  version: 1,
+  scope: "session",
+  initial: () => createEmptySchedulesState(),
+  checkpointWhen: () => true,
+});
+
+const AUTOMATED_BLOCKED_TOOL_NAMES = new Set([
+  "upsert_routine",
+  "toggle_routine",
+  "delete_routine",
+  "run_routine",
+  "watch_create",
+  "remind",
+  "cancel_schedule",
+  "open_bot_config",
+  "update_workspace_doc",
+]);
+
+const MAX_CONCURRENT_BACKGROUND_RUNS = 2;
 
 // --- Durable signals for ask v1 cards ---
 
@@ -212,9 +254,28 @@ function totalUsageCost(usage: Readonly<{ models: Record<string, { cost?: { tota
   return total;
 }
 
-function utcDayKey(nowMs: number, conversationId: number): string {
-  const day = new Date(nowMs).toISOString().slice(0, 10);
-  return `${conversationId}:${day}`;
+function utcDay(nowMs: number): string {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+
+function formatClockPrefix(nowMs: number, timeZone: string): string {
+  const safeTz = isValidTimeZone(timeZone) ? timeZone : "UTC";
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: safeTz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).formatToParts(new Date(nowMs));
+    const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+    const hour = get("hour") === "24" ? "00" : get("hour");
+    return `[${get("year")}-${get("month")}-${get("day")} ${hour}:${get("minute")} ${safeTz}]`;
+  } catch {
+    return `[${new Date(nowMs).toISOString().slice(0, 16).replace("T", " ")} UTC]`;
+  }
 }
 
 function trimVisibly(text: string, maxChars: number): string {
@@ -647,6 +708,8 @@ export interface AskBotOptions {
   readonly maxReplyChars?: number;
   readonly maxTurns?: number;
   readonly maxDailyCostUsd?: number;
+  readonly maxBackgroundCostUsd?: number;
+  readonly timeZone?: string;
   readonly now?: () => number;
   readonly onReport?: (report: unknown) => void;
 }
@@ -660,14 +723,23 @@ export class AskBotAgent {
   readonly #fallbackModels: readonly ModelRef[];
   readonly #maxTurns: number;
   readonly #maxDailyCostUsd: number;
+  readonly #maxBackgroundCostUsd: number;
+  readonly #timeZone: string;
   readonly #now: () => number;
   readonly #modules: readonly BotModule[];
+  readonly #policyByTool: ReadonlyMap<string, ToolPolicyMeta>;
+  readonly #toolExecutors: ReadonlyMap<
+    string,
+    (args: Record<string, unknown>) => Promise<{ output: ReadonlyArray<{ type: string; text?: string }>; isError?: boolean }>
+  >;
+  readonly #blockedToolsForAutomation: readonly ToolRegistration[];
   readonly #workspaceDir?: string;
   readonly #botName: string;
   readonly #extraSlashCommands: readonly BotConfigCommand[];
   readonly #primaryChatId?: number;
   readonly #stopCallbacks: Array<() => Promise<void>> = [];
   readonly #configInitInFlight = new Set<number>();
+  #activeBackgroundRuns = 0;
 
   private constructor(
     harness: Harness,
@@ -678,8 +750,16 @@ export class AskBotAgent {
     fallbackModels: readonly ModelRef[],
     maxTurns: number,
     maxDailyCostUsd: number,
+    maxBackgroundCostUsd: number,
+    timeZone: string,
     now: () => number,
     modules: readonly BotModule[],
+    policyByTool: ReadonlyMap<string, ToolPolicyMeta>,
+    toolExecutors: ReadonlyMap<
+      string,
+      (args: Record<string, unknown>) => Promise<{ output: ReadonlyArray<{ type: string; text?: string }>; isError?: boolean }>
+    >,
+    blockedToolsForAutomation: readonly ToolRegistration[],
     primaryChatId?: number,
     workspaceDir?: string,
     botName = "Minai",
@@ -693,8 +773,13 @@ export class AskBotAgent {
     this.#fallbackModels = fallbackModels;
     this.#maxTurns = maxTurns;
     this.#maxDailyCostUsd = maxDailyCostUsd;
+    this.#maxBackgroundCostUsd = maxBackgroundCostUsd;
+    this.#timeZone = timeZone;
     this.#now = now;
     this.#modules = modules;
+    this.#policyByTool = policyByTool;
+    this.#toolExecutors = toolExecutors;
+    this.#blockedToolsForAutomation = blockedToolsForAutomation;
     this.#primaryChatId = primaryChatId;
     this.#workspaceDir = workspaceDir;
     this.#botName = botName;
@@ -706,6 +791,9 @@ export class AskBotAgent {
     const maxReplyChars = options.maxReplyChars ?? 900;
     const maxTurns = options.maxTurns ?? 8;
     const maxDailyCostUsd = options.maxDailyCostUsd ?? 0.5;
+    const maxBackgroundCostUsd = options.maxBackgroundCostUsd ?? Number((maxDailyCostUsd * 0.4).toFixed(4));
+    const rawTz = options.timeZone?.trim() || process.env.BOT_TZ?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    const timeZone = isValidTimeZone(rawTz) ? rawTz : "UTC";
     const nowFn = options.now ?? (() => Date.now());
     const modelPresets: readonly ModelPreset[] =
       options.modelPresets && options.modelPresets.length > 0
@@ -749,6 +837,16 @@ export class AskBotAgent {
       );
 
     const policyByTool = new Map<string, ToolPolicyMeta>();
+    const toolExecutors = new Map<
+      string,
+      (args: Record<string, unknown>) => Promise<{ output: ReadonlyArray<{ type: string; text?: string }>; isError?: boolean }>
+    >();
+    const registerExecutor = (tool: { name: string; execute: (...a: any[]) => Promise<any> }) => {
+      toolExecutors.set(tool.name, async (args) => {
+        const res = await tool.execute(args, { conversationId: 0, taskId: 0, now: nowFn }, BACKGROUND_CONTEXT);
+        return res ?? { output: [] };
+      });
+    };
     for (const item of options.tools) {
       if (!item.policy) {
         throw new Error(
@@ -756,6 +854,7 @@ export class AskBotAgent {
         );
       }
       policyByTool.set(item.tool.name, item.policy);
+      registerExecutor(item.tool);
     }
 
     const modules = options.modules ?? [];
@@ -768,6 +867,7 @@ export class AskBotAgent {
           );
         }
         policyByTool.set(tool.name, policy);
+        registerExecutor(tool);
       }
     }
 
@@ -844,6 +944,17 @@ export class AskBotAgent {
             if (rawText.length > 0 && !isNoReply) {
               const finalText = trimVisibly(rawText, maxReplyChars);
               await options.messenger.sendText(chatId, finalText);
+              if (!isInteractiveChat) {
+                await harness.commit(async (tx) => {
+                  const doc = await tx.doc(BotStateDoc);
+                  if (!doc.recentNotificationsByChat) doc.recentNotificationsByChat = {};
+                  const key = String(chatId);
+                  const list = doc.recentNotificationsByChat[key] ?? [];
+                  list.push({ at: nowFn(), source: "routine", text: finalText.slice(0, 300) });
+                  if (list.length > 5) list.splice(0, list.length - 5);
+                  doc.recentNotificationsByChat[key] = list;
+                }, ctx);
+              }
             }
             if (isInteractiveChat || !isNoReply) {
               await options.messenger.sendPresence?.(chatId, "done", undefined, 4000);
@@ -1276,11 +1387,31 @@ export class AskBotAgent {
     }
 
     const hasIdentityModule = modules.some((m) => m.name === "identity");
+    const recentNotificationsSection = section(
+      "recent_notifications",
+      async (input, ctx) => {
+        const state = await getHarness().snapshot(BotStateDoc, ctx);
+        const chatId = state?.chatByConversation[input.conversationId];
+        if (chatId === undefined || state?.chats[String(chatId)] !== input.conversationId) {
+          return undefined;
+        }
+        const items = state?.recentNotificationsByChat?.[String(chatId)] ?? [];
+        if (items.length === 0) return undefined;
+        const lines = items.map(
+          (n: RecentNotification) => `- ${formatClockPrefix(n.at, timeZone)} [${n.source}] ${n.text}`,
+        );
+        return `Recent background alerts delivered to this chat:\n${lines.join("\n")}`;
+      },
+      { tag: false },
+    );
     const coreExtension = defineExtension({
       name: "askbot.core",
       tools: [...builtInTools, ...options.tools.map((t) => t.tool)],
       tasks: [DeliverReplyTask],
-      sections: hasIdentityModule ? [] : [section("rules", () => rulesText, { tag: false })],
+      sections: [
+        ...(hasIdentityModule ? [] : [section("rules", () => rulesText, { tag: false })]),
+        recentNotificationsSection,
+      ],
       hooks: [
         hook(GenerationTask, {
           onYield: async (answer, api, ctx) => {
@@ -1446,6 +1577,32 @@ export class AskBotAgent {
             const argsObj = (call.arguments ?? {}) as Record<string, unknown>;
             const signalKey = `approval:${api.taskId}:${digestArgs(argsObj)}`;
 
+            // Enforce global daily spend cap BEFORE the read-tool early return so
+            // read-only tool loops and background routines cannot bypass MAX_DAILY_COST_USD.
+            const globalUsage = await getHarness().usage(ctx);
+            const globalCost = totalUsageCost(globalUsage);
+            const day = utcDay(api.now());
+            const docSnapForCost = await getHarness().snapshot(BotStateDoc, ctx);
+            let globalBaseline = docSnapForCost?.globalDailySpendBaseline?.[day];
+            if (globalBaseline === undefined) {
+              await getHarness().commit(async (tx) => {
+                const doc = await tx.doc(BotStateDoc);
+                if (!doc.globalDailySpendBaseline) doc.globalDailySpendBaseline = {};
+                if (doc.globalDailySpendBaseline[day] === undefined) {
+                  doc.globalDailySpendBaseline[day] = globalCost;
+                }
+              }, ctx);
+              globalBaseline = globalCost;
+            }
+            if (globalCost - globalBaseline >= maxDailyCostUsd) {
+              return { block: "Daily spend limit reached" };
+            }
+            const isInteractiveConv =
+              activeChatId !== undefined && docSnapForCost?.chats[String(activeChatId)] === api.conversationId;
+            if (!isInteractiveConv && (docSnapForCost?.backgroundSpendByDay?.[day] ?? 0) >= maxBackgroundCostUsd) {
+              return { block: "Daily background spend limit reached" };
+            }
+
             // Default-deny: any tool without an explicit "read" risk requires approval.
             // Memoize the first resolved risk for this task+args so a pending or denied
             // approval can never be bypassed if dynamic risk metadata flips on resume.
@@ -1477,15 +1634,6 @@ export class AskBotAgent {
                 );
               }
               return undefined;
-            }
-
-            const usage = await api.snapshot(UsageDoc, api.conversationId, ctx);
-            const totalCost = totalUsageCost(usage);
-            const dayKey = utcDayKey(api.now(), api.conversationId);
-            const docSnap = await getHarness().snapshot(BotStateDoc, ctx);
-            const baseline = docSnap?.dailySpendBaseline[dayKey] ?? totalCost;
-            if (totalCost - baseline >= maxDailyCostUsd) {
-              return { block: "Daily spend limit reached" };
             }
 
             const state = await api.readSignal(ApprovalSignal, signalKey, ctx);
@@ -1640,6 +1788,15 @@ export class AskBotAgent {
     );
     harnessRef = harness;
 
+    const allRegisteredTools: ToolRegistration[] = [
+      ...builtInTools,
+      ...options.tools.map((t) => t.tool),
+      ...modules.flatMap((m) => m.extension.tools ?? []),
+    ];
+    const blockedToolsForAutomation = allRegisteredTools.filter((t) =>
+      AUTOMATED_BLOCKED_TOOL_NAMES.has(t.name),
+    );
+
     return new AskBotAgent(
       harness,
       options.models,
@@ -1649,8 +1806,13 @@ export class AskBotAgent {
       fallbackModels,
       maxTurns,
       maxDailyCostUsd,
+      maxBackgroundCostUsd,
+      timeZone,
       nowFn,
       modules,
+      policyByTool,
+      toolExecutors,
+      blockedToolsForAutomation,
       options.primaryChatId,
       options.workspaceDir,
       options.botName ?? "Minai",
@@ -1666,9 +1828,128 @@ export class AskBotAgent {
     this.#harness.resume();
   }
 
+  #resolveToolRisk(toolName: string, args: Record<string, unknown>): "read" | "confirm" {
+    const policy = this.#policyByTool.get(toolName);
+    if (!policy) return "confirm";
+    if (policy.resolveRisk) {
+      try {
+        return policy.resolveRisk(args) === "read" ? "read" : "confirm";
+      } catch {
+        return "confirm";
+      }
+    }
+    return policy.risk === "read" ? "read" : "confirm";
+  }
+
+  async #invokeReadTool(
+    toolName: string,
+    args: Record<string, unknown>,
+    timeoutMs = 5_000,
+  ): Promise<{ ok: boolean; text: string; isError?: boolean }> {
+    if (AUTOMATED_BLOCKED_TOOL_NAMES.has(toolName) || toolName === "memory_log" || toolName === "ask_user" || toolName === "set_model") {
+      return { ok: false, text: `Tool "${toolName}" is not allowed as a probe`, isError: true };
+    }
+    if (this.#resolveToolRisk(toolName, args) !== "read") {
+      return { ok: false, text: `Tool "${toolName}" is not read-only`, isError: true };
+    }
+    const executor = this.#toolExecutors.get(toolName);
+    if (!executor) {
+      return { ok: false, text: `Unknown tool "${toolName}"`, isError: true };
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        executor(args),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Tool probe "${toolName}" timed out`)), timeoutMs);
+        }),
+      ]);
+      const text = (result.output ?? [])
+        .filter((b) => b.type === "text" && typeof b.text === "string")
+        .map((b) => b.text!)
+        .join("\n");
+      return { ok: !result.isError, text, isError: Boolean(result.isError) };
+    } catch (err) {
+      return { ok: false, text: err instanceof Error ? err.message : String(err), isError: true };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async #sendDirectMessage(
+    chatId: number,
+    text: string,
+    source: string,
+    context: Context = BACKGROUND_CONTEXT,
+  ): Promise<boolean> {
+    const finalText = trimVisibly(text, 900);
+    await this.#messenger.sendText(chatId, finalText);
+    await this.#harness.commit(async (tx) => {
+      const doc = await tx.doc(BotStateDoc);
+      if (!doc.recentNotificationsByChat) doc.recentNotificationsByChat = {};
+      const key = String(chatId);
+      const list = doc.recentNotificationsByChat[key] ?? [];
+      list.push({ at: this.#now(), source, text: finalText.slice(0, 300) });
+      if (list.length > 5) list.splice(0, list.length - 5);
+      doc.recentNotificationsByChat[key] = list;
+    }, context);
+    return true;
+  }
+
+  async #checkDailyBudget(
+    kind: "interactive" | "background",
+    context: Context,
+  ): Promise<{ allowed: boolean; reason?: string }> {
+    const usage = await this.#harness.usage(context);
+    const totalCost = totalUsageCost(usage);
+    const day = utcDay(this.#now());
+    const state = await this.#harness.snapshot(BotStateDoc, context);
+    let baseline = state?.globalDailySpendBaseline?.[day];
+    if (baseline === undefined) {
+      await this.#harness.commit(async (tx) => {
+        const doc = await tx.doc(BotStateDoc);
+        if (!doc.globalDailySpendBaseline) doc.globalDailySpendBaseline = {};
+        if (doc.globalDailySpendBaseline[day] === undefined) {
+          doc.globalDailySpendBaseline[day] = totalCost;
+        }
+      }, context);
+      baseline = totalCost;
+    }
+    if (totalCost - baseline >= this.#maxDailyCostUsd) {
+      return { allowed: false, reason: "global_cap" };
+    }
+    if (kind === "background" && (state?.backgroundSpendByDay?.[day] ?? 0) >= this.#maxBackgroundCostUsd) {
+      return { allowed: false, reason: "background_cap" };
+    }
+    return { allowed: true };
+  }
+
   async startModules(): Promise<void> {
     const runtime: BotModuleRuntime = {
       runRoutine: (params) => this.runRoutine(params),
+      sendDirectMessage: (chatId, text, source) => this.#sendDirectMessage(chatId, text, source),
+      getDefaultChatId: async () => {
+        if (this.#primaryChatId !== undefined) return this.#primaryChatId;
+        const state = await this.#harness.snapshot(BotStateDoc, BACKGROUND_CONTEXT);
+        const first = state ? Number(Object.keys(state.chats)[0] ?? NaN) : NaN;
+        return Number.isFinite(first) ? first : undefined;
+      },
+      resolveChatIdForConversation: async (conversationId) => {
+        const state = await this.#harness.snapshot(BotStateDoc, BACKGROUND_CONTEXT);
+        return state?.chatByConversation[conversationId];
+      },
+      resolveToolRisk: (toolName, args) => this.#resolveToolRisk(toolName, args),
+      invokeReadTool: (toolName, args, timeoutMs) => this.#invokeReadTool(toolName, args, timeoutMs),
+      getSchedulesState: async <T>() =>
+        (await this.#harness.snapshot(SchedulesDoc, BACKGROUND_CONTEXT)) as unknown as T | undefined,
+      updateSchedulesState: async <T>(mutator: (draft: T) => void) => {
+        await this.#harness.commit(async (tx) => {
+          const doc = await tx.doc(SchedulesDoc);
+          mutator(doc as unknown as T);
+        }, BACKGROUND_CONTEXT);
+      },
+      timeZone: this.#timeZone,
+      maxTurns: this.#maxTurns,
     };
     for (const mod of this.#modules) {
       if (mod.start) {
@@ -1756,54 +2037,114 @@ export class AskBotAgent {
   }
 
   async runRoutine(
-    params: { routineId: string; slotKey: string; prompt: string; maxTurns: number },
+    params: {
+      routineId: string;
+      slotKey: string;
+      prompt: string;
+      maxTurns: number;
+      chatId?: number;
+      model?: ModelRef;
+    },
     context: Context = BACKGROUND_CONTEXT,
-  ): Promise<{ delivered: boolean; text: string }> {
+  ): Promise<{ delivered: boolean; text: string; skippedReason?: string }> {
     const state = await this.#harness.snapshot(BotStateDoc, context);
     const chatId =
+      params.chatId ??
       this.#primaryChatId ??
       (state ? Number(Object.keys(state.chats)[0] ?? NaN) : NaN);
     if (!Number.isFinite(chatId)) {
-      return { delivered: false, text: "" };
+      return { delivered: false, text: "", skippedReason: "no_chat" };
     }
 
-    const activeModel = state?.activeModel ?? this.#model;
+    const budget = await this.#checkDailyBudget("background", context);
+    if (!budget.allowed) {
+      return { delivered: false, text: "", skippedReason: "budget" };
+    }
 
-    // Each routine occurrence runs in its own isolated conversation bound to the owner's chatId.
-    const conv = await this.#harness.createConversation(
-      {
-        ownership: { kind: "ownerless" },
-        agent: {
-          model: activeModel,
-          maxTurns: params.maxTurns,
+    if (this.#activeBackgroundRuns >= MAX_CONCURRENT_BACKGROUND_RUNS) {
+      return { delivered: false, text: "", skippedReason: "concurrency" };
+    }
+
+    this.#activeBackgroundRuns += 1;
+    try {
+      const desiredModel = params.model ?? state?.activeModel ?? this.#model;
+      const effectiveMaxTurns = Math.max(1, Math.min(params.maxTurns, this.#maxTurns));
+
+      // Reuse a single persistent conversation per routineId to prevent SQLite leaks
+      // and give routines continuity across runs. Strip schedule-mutating tools to prevent recursion.
+      let convId = state?.routineConversations?.[params.routineId] as ConversationId | undefined;
+      let conv = convId !== undefined ? await this.#harness.conversation(convId, context) : undefined;
+      if (!conv) {
+        conv = await this.#harness.createConversation(
+          {
+            ownership: { kind: "ownerless" },
+            agent: {
+              model: desiredModel,
+              maxTurns: effectiveMaxTurns,
+              tools: { remove: this.#blockedToolsForAutomation },
+            },
+          },
+          context,
+        );
+        convId = conv.id;
+        await this.#harness.commit(async (tx) => {
+          const doc = await tx.doc(BotStateDoc);
+          if (!doc.routineConversations) doc.routineConversations = {};
+          doc.routineConversations[params.routineId] = conv!.id;
+          doc.chatByConversation[conv!.id] = chatId;
+        }, context);
+      } else {
+        await conv.configure(
+          {
+            model: desiredModel,
+            maxTurns: effectiveMaxTurns,
+            tools: { remove: this.#blockedToolsForAutomation },
+          },
+          context,
+        );
+        if (state?.chatByConversation[conv.id] !== chatId) {
+          await this.#harness.commit(async (tx) => {
+            const doc = await tx.doc(BotStateDoc);
+            doc.chatByConversation[conv!.id] = chatId;
+          }, context);
+        }
+      }
+
+      const usageBefore = totalUsageCost(await this.#harness.snapshot(UsageDoc, conv.id, context));
+      const clock = formatClockPrefix(this.#now(), this.#timeZone);
+      const sub = await conv.submit(
+        {
+          type: "input",
+          content: `${clock} [Routine: ${params.routineId}]\n${params.prompt}`,
+          requestId: params.slotKey,
         },
-      },
-      context,
-    );
-    await this.#harness.commit(async (tx) => {
-      const doc = await tx.doc(BotStateDoc);
-      doc.chatByConversation[conv.id] = chatId;
-    }, context);
+        context,
+      );
+      const settled = await sub.wait(context);
+      const usageAfter = totalUsageCost(await this.#harness.snapshot(UsageDoc, conv.id, context));
+      const deltaCost = Math.max(0, usageAfter - usageBefore);
+      if (deltaCost > 0) {
+        const day = utcDay(this.#now());
+        await this.#harness.commit(async (tx) => {
+          const doc = await tx.doc(BotStateDoc);
+          if (!doc.backgroundSpendByDay) doc.backgroundSpendByDay = {};
+          doc.backgroundSpendByDay[day] = (doc.backgroundSpendByDay[day] ?? 0) + deltaCost;
+        }, context);
+      }
 
-    const sub = await conv.submit(
-      {
-        type: "input",
-        content: `[Routine: ${params.routineId}]\n${params.prompt}`,
-        requestId: params.slotKey,
-      },
-      context,
-    );
-    const settled = await sub.wait(context);
-    if (settled.status !== "done" || settled.type !== "input") {
-      return { delivered: false, text: "" };
+      if (settled.status !== "done" || settled.type !== "input") {
+        return { delivered: false, text: "" };
+      }
+      const entry = await conv.commit((tx) => tx.entry(AssistantEntry, settled.answer), context);
+      const modelMsg = entry?.model?.[0];
+      const text = modelMsg?.role === "assistant" ? extractAssistantText(modelMsg) : "";
+      return {
+        delivered: text.length > 0 && text.trim() !== "NO_REPLY",
+        text,
+      };
+    } finally {
+      this.#activeBackgroundRuns = Math.max(0, this.#activeBackgroundRuns - 1);
     }
-    const entry = await conv.commit((tx) => tx.entry(AssistantEntry, settled.answer), context);
-    const modelMsg = entry?.model?.[0];
-    const text = modelMsg?.role === "assistant" ? extractAssistantText(modelMsg) : "";
-    return {
-      delivered: text.length > 0 && text.trim() !== "NO_REPLY",
-      text,
-    };
   }
 
   async getOpenCards(
@@ -2117,21 +2458,9 @@ export class AskBotAgent {
       }
     }
 
-    const usage = await this.#harness.snapshot(UsageDoc, conversationId, context);
-    const totalCost = totalUsageCost(usage);
-    const dayKey = utcDayKey(this.#now(), conversationId);
-    let baseline = (await this.#harness.snapshot(BotStateDoc, context))?.dailySpendBaseline[dayKey];
-    if (baseline === undefined) {
-      await this.#harness.commit(async (tx) => {
-        const doc = await tx.doc(BotStateDoc);
-        if (doc.dailySpendBaseline[dayKey] === undefined) {
-          doc.dailySpendBaseline[dayKey] = totalCost;
-        }
-      }, context);
-      baseline = totalCost;
-    }
-    if (totalCost - baseline >= this.#maxDailyCostUsd) {
-      await this.#messenger.sendText(chatId, "Daily spend limit reached for this chat.");
+    const budget = await this.#checkDailyBudget("interactive", context);
+    if (!budget.allowed) {
+      await this.#messenger.sendText(chatId, "Daily spend limit reached.");
       return;
     }
 
@@ -2151,10 +2480,11 @@ export class AskBotAgent {
 
     await this.#messenger.sendPresence?.(chatId, "thinking", "Thinking…", 10000);
 
+    const clockPrefix = formatClockPrefix(this.#now(), this.#timeZone);
     await conv.submit(
       {
         type: "input",
-        content: text,
+        content: `${clockPrefix}\n${text}`,
         requestId: `dc:${this.#messenger.accountId}:${msgId}`,
         whenBusy: "followUp",
       },

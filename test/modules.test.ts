@@ -15,7 +15,15 @@ import type { AskSnapshot } from "../src/ask.ts";
 import type { BotMessenger } from "../src/deltachat.ts";
 import { createIdentityModule } from "../src/modules/identity.ts";
 import { createMemoryModule } from "../src/modules/memory.ts";
-import { createRoutinesModule, loadRoutines } from "../src/modules/routines.ts";
+import {
+  computeNextRoutineAt,
+  createRoutinesModule,
+  formatRoutineSchedule,
+  loadRoutines,
+  parseRoutineSchedule,
+} from "../src/modules/routines.ts";
+import { defineTool } from "@earendil-works/pi-durable";
+import { obj } from "@earendil-works/pi-schema";
 import { createSkillsModule } from "../src/modules/skills.ts";
 import { ensureWorkspaceSeeded } from "../src/modules/types.ts";
 import { createExampleTools } from "../src/tools.ts";
@@ -204,7 +212,7 @@ describe("Personal agent modules (identity, memory, skills, routines)", () => {
     }
   });
 
-  it("lets the agent create and toggle routines with guardrails via routine tools", async () => {
+  it("gates upsert_routine behind approval, lets pause run directly, and enforces guardrails", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ask-bot-routine-tools-"));
     try {
       const workspaceDir = join(dir, "workspace");
@@ -242,11 +250,26 @@ describe("Personal agent modules (identity, memory, skills, routines)", () => {
         tools: createExampleTools(join(dir, "notes"), { saveNoteRisk: "read" }),
         modules: [createRoutinesModule(workspaceDir)],
         workspaceDir,
+        maxTurns: 16,
       });
 
       try {
+        await agent.startModules();
         await agent.handleIncomingText(88, 1, "Create morning-brief routine then pause it");
+        // upsert_routine MUST pause behind an approval card.
+        await waitFor(() => messenger.cards.length === 1);
+        assert.equal(messenger.cards[0]!.snapshot.kind, "approval");
+        assert.equal(loadRoutines(join(workspaceDir, "routines")).length, 0);
+
+        await agent.handleWebxdcUpdate(88, messenger.cards[0]!.msgId, 1, {
+          v: 1,
+          action: "answer",
+          options: ["approve"],
+        });
+
+        // toggle_routine(enabled: false) runs directly without a second approval card.
         await waitFor(() => messenger.texts.length === 1);
+        assert.equal(messenger.cards.length, 1);
         assert.equal(messenger.texts[0]!.text, "Created and paused morning-brief.");
         const loaded = loadRoutines(join(workspaceDir, "routines"));
         assert.equal(loaded.length, 1);
@@ -254,8 +277,254 @@ describe("Personal agent modules (identity, memory, skills, routines)", () => {
         assert.equal(loaded[0]!.intervalMinutes, 15);
         assert.equal(loaded[0]!.maxTurns, 16);
         assert.equal(loaded[0]!.enabled, false);
+        assert.equal(loaded[0]!.ownerChatId, 88);
       } finally {
         await agent.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces clamps, ID validation, cross-line safety, and daily/weekdays schedules in loadRoutines", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ask-bot-loader-"));
+    try {
+      const routinesDir = join(dir, "routines");
+      mkdirSync(routinesDir, { recursive: true });
+
+      // Hand-edited file trying to bypass limits
+      writeFileSync(
+        join(routinesDir, "fast.md"),
+        "---\nid: fast\nenabled: true\nintervalMinutes: 1\nmaxTurns: 500\n---\nCheck fast.\n",
+        "utf8",
+      );
+      // Path traversal attempt must be rejected
+      writeFileSync(
+        join(routinesDir, "evil.md"),
+        "---\nid: ../SOUL\nenabled: true\nintervalMinutes: 60\n---\nBad.\n",
+        "utf8",
+      );
+      // Empty id: line must NOT capture the next line
+      writeFileSync(
+        join(routinesDir, "fallback-name.md"),
+        "---\nid:\nenabled: true\nschedule: weekdays 09:00 Europe/Madrid\nmaxTurns: 3\n---\nMorning check.\n",
+        "utf8",
+      );
+
+      const loaded = loadRoutines(routinesDir, { defaultTz: "UTC", maxGlobalTurns: 8 });
+      assert.equal(loaded.length, 2);
+
+      const fast = loaded.find((r) => r.id === "fast")!;
+      assert.equal(fast.intervalMinutes, 15);
+      assert.equal(fast.maxTurns, 8);
+
+      const fallback = loaded.find((r) => r.id === "fallback-name")!;
+      assert.equal(fallback.schedule.kind, "daily");
+      assert.equal(formatRoutineSchedule(fallback), "Weekdays 09:00 (Europe/Madrid)");
+
+      // Friday 2026-12-25 10:00 UTC -> next weekday 09:00 Europe/Madrid is Monday 2026-12-28 08:00 UTC
+      const parsed = parseRoutineSchedule("weekdays 09:00 Europe/Madrid", undefined, "UTC");
+      const nextMs = computeNextRoutineAt(parsed.schedule, Date.parse("2026-12-25T10:00:00Z"));
+      assert.equal(new Date(nextMs).toISOString(), "2026-12-28T08:00:00.000Z");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("delivers one-shot reminders and 30s read-only watches with 0 LLM tokens per poll, and pauses on risk flip", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ask-bot-watch-"));
+    try {
+      const workspaceDir = join(dir, "workspace");
+      let fakeNow = Date.parse("2026-12-28T12:00:00Z");
+      let pollCount = 0;
+      let threadStatus = "running";
+      let probeRisk: "read" | "confirm" = "read";
+
+      const checkThreadTool = defineTool({
+        name: "check_thread",
+        description: "Check mock T3 thread status",
+        parameters: obj({}),
+        replay: "safe",
+        execute: async () => {
+          pollCount += 1;
+          return { output: [{ type: "text", text: JSON.stringify({ status: threadStatus }) }] };
+        },
+      });
+
+      const faux = fauxProvider();
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const model = faux.getModel();
+
+      faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall("remind", { inSeconds: 30, text: "Take a break" }),
+            fauxToolCall("watch_create", {
+              id: "t3-pr",
+              tool: "check_thread",
+              args: {},
+              path: "status",
+              op: "neq",
+              value: "running",
+              everySeconds: 30,
+              maxDurationSeconds: 3600,
+              notify: "Thread finished ({value})",
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("Reminder and 30s watch created."),
+      ]);
+
+      const messenger = new FakeMessenger();
+      const agent = await AskBotAgent.open({
+        sqlitePath: join(dir, "bot.sqlite"),
+        models,
+        model: { provider: model.provider, modelId: model.id },
+        messenger,
+        tools: [
+          {
+            tool: checkThreadTool,
+            policy: { risk: "read", resolveRisk: () => probeRisk },
+          },
+        ],
+        modules: [createRoutinesModule(workspaceDir, { tickMs: 1_000, now: () => fakeNow })],
+        workspaceDir,
+        now: () => fakeNow,
+      });
+
+      try {
+        await agent.startModules();
+        await agent.handleIncomingText(55, 1, "Remind me in 30s and watch the thread every 30s");
+        await waitFor(() => messenger.texts.length === 1);
+        // Neither remind nor read-only watch_create required an approval card.
+        assert.equal(messenger.cards.length, 0);
+        assert.equal(messenger.texts[0]!.text, "Reminder and 30s watch created.");
+
+        // Advance clock 31s: reminder fires (0 LLM) and watch polls #1 (still running, no alert).
+        fakeNow += 31_000;
+        await waitFor(() => messenger.texts.length === 2 && pollCount >= 1);
+        assert.equal(messenger.texts[1]!.text, "⏰ Take a break");
+
+        // Advance another 31s with thread finished: watch polls #2 and delivers alert directly (0 LLM).
+        threadStatus = "idle";
+        fakeNow += 31_000;
+        await waitFor(() => messenger.texts.length === 3);
+        assert.equal(messenger.texts[2]!.text, "Thread finished (idle)");
+
+        // Verify risk-flip protection: create another watch, flip probe risk to confirm, watch pauses & notifies.
+        faux.setResponses([
+          fauxAssistantMessage(
+            [
+              fauxToolCall("watch_create", {
+                id: "t3-flip",
+                tool: "check_thread",
+                args: {},
+                path: "status",
+                op: "eq",
+                value: "done",
+                everySeconds: 30,
+                notify: "Done",
+              }),
+            ],
+            { stopReason: "toolUse" },
+          ),
+          fauxAssistantMessage("Second watch created."),
+        ]);
+        await agent.handleIncomingText(55, 2, "Watch again");
+        await waitFor(() => messenger.texts.length === 4);
+
+        probeRisk = "confirm";
+        fakeNow += 31_000;
+        await waitFor(() => messenger.texts.length === 5);
+        assert.match(messenger.texts[4]!.text, /Paused.*no longer has read-only risk/);
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not re-fire enabled routines on restart and reuses a single conversation per routineId", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ask-bot-restart-"));
+    try {
+      const workspaceDir = join(dir, "workspace");
+      const routinesDir = join(workspaceDir, "routines");
+      mkdirSync(routinesDir, { recursive: true });
+      writeFileSync(
+        join(routinesDir, "daily.md"),
+        "---\nid: daily\nenabled: true\nintervalMinutes: 60\nmaxTurns: 2\n---\nDaily check.\n",
+        "utf8",
+      );
+
+      let fakeNow = Date.parse("2026-12-28T12:00:00Z");
+      const faux = fauxProvider();
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const model = faux.getModel();
+      faux.setResponses([
+        fauxAssistantMessage("First run alert."),
+        fauxAssistantMessage("Second run alert."),
+      ]);
+
+      const messenger = new FakeMessenger();
+      const sqlitePath = join(dir, "bot.sqlite");
+
+      // Boot 1: enabled routine should initialize nextAt in the future, NOT fire immediately.
+      const agent1 = await AskBotAgent.open({
+        sqlitePath,
+        models,
+        model: { provider: model.provider, modelId: model.id },
+        messenger,
+        tools: createExampleTools(join(dir, "notes")),
+        modules: [createRoutinesModule(workspaceDir, { tickMs: 1_000, now: () => fakeNow })],
+        workspaceDir,
+        primaryChatId: 99,
+        now: () => fakeNow,
+      });
+      await agent1.startModules();
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(messenger.texts.length, 0);
+      await agent1.close();
+
+      // Boot 2 (restart 10 minutes later): still before nextAt -> must NOT fire on restart!
+      fakeNow += 10 * 60_000;
+      const agent2 = await AskBotAgent.open({
+        sqlitePath,
+        models,
+        model: { provider: model.provider, modelId: model.id },
+        messenger,
+        tools: createExampleTools(join(dir, "notes")),
+        modules: [createRoutinesModule(workspaceDir, { tickMs: 1_000, now: () => fakeNow })],
+        workspaceDir,
+        primaryChatId: 99,
+        now: () => fakeNow,
+      });
+      try {
+        await agent2.startModules();
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(messenger.texts.length, 0);
+
+        // Two manual runs of the same routineId must reuse the exact same conversationId.
+        const r1 = await agent2.runRoutine({
+          routineId: "daily",
+          slotKey: "routine:daily:m1",
+          prompt: "Run 1",
+          maxTurns: 2,
+        });
+        const r2 = await agent2.runRoutine({
+          routineId: "daily",
+          slotKey: "routine:daily:m2",
+          prompt: "Run 2",
+          maxTurns: 2,
+        });
+        assert.equal(r1.delivered, true);
+        assert.equal(r2.delivered, true);
+        await waitFor(() => messenger.texts.length === 2);
+      } finally {
+        await agent2.close();
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

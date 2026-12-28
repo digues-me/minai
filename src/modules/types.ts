@@ -9,7 +9,22 @@ export interface BotModuleRuntime {
     slotKey: string;
     prompt: string;
     maxTurns: number;
-  }): Promise<{ delivered: boolean; text: string }>;
+    chatId?: number;
+    model?: { provider: string; modelId: string };
+  }): Promise<{ delivered: boolean; text: string; skippedReason?: string }>;
+  sendDirectMessage?(chatId: number, text: string, source: string): Promise<boolean>;
+  getDefaultChatId?(): Promise<number | undefined>;
+  resolveChatIdForConversation?(conversationId: number): Promise<number | undefined>;
+  resolveToolRisk?(toolName: string, args: Record<string, unknown>): "read" | "confirm";
+  invokeReadTool?(
+    toolName: string,
+    args: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<{ ok: boolean; text: string; isError?: boolean }>;
+  getSchedulesState?<T>(): Promise<T | undefined>;
+  updateSchedulesState?<T>(mutator: (draft: T) => void): Promise<void>;
+  readonly timeZone?: string;
+  readonly maxTurns?: number;
 }
 
 export interface BotModule {

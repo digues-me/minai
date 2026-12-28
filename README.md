@@ -91,15 +91,19 @@ The `personal` profile reads your workspace in `data/workspace/`:
 
 Put a skill folder at `data/workspace/skills/<name>/SKILL.md` with a `name` and `description` in its frontmatter. Only the list of names and descriptions goes into the prompt. minai loads the full instructions with `skill_read` when it needs them
 
-### ⏰ Routines
+### ⏰ Routines, reminders, and watches
 
-Each Markdown file in `data/workspace/routines/` is a scheduled prompt:
+minai has one SQLite-persisted scheduler covering three primitives:
+
+- **Routines** (`data/workspace/routines/*.md`): recurring LLM prompts (`intervalMinutes` >= 15, or `schedule: daily 09:00 Europe/Madrid` / `weekdays 09:00 Europe/Madrid`), reusing one conversation per routine ID so they stay bounded and keep continuity. A reply of exact `NO_REPLY` stays silent. Creating, enabling, running, or deleting a routine requires an approval card; pausing runs directly.
+- **Reminders** (`remind`): one-shot plain text reminders (`inSeconds`, `inMinutes`, or ISO `at`) delivered directly with 0 LLM tokens.
+- **Watches** (`watch_create`): short-cadence polling (15s–3600s, default 30s) of any read-only tool (including read-only MCP tools) with a condition (`eq`, `neq`, `contains`, `not_contains`, `changed`) and mandatory expiry (default 2h, max 24h). Polling uses 0 LLM tokens and notifies once on match; if the probe tool's risk ever flips away from `read`, the watch auto-pauses.
 
 ```markdown
 ---
 id: daily-checkin
 enabled: true
-intervalMinutes: 1440
+schedule: weekdays 09:00 Europe/Madrid
 maxTurns: 4
 ---
 check today's notes and memory. if there is a real blocker or reminder
@@ -107,7 +111,7 @@ worth surfacing right now, send one short message or an `ask_user` card.
 otherwise reply with exact `NO_REPLY`
 ```
 
-Each run gets its own conversation, and a routine never overlaps with its previous run. A reply of exactly `NO_REPLY` sends nothing, so routines stay quiet unless they have something to say. The bundled `daily-checkin` routine starts disabled
+Spend is capped globally across interactive and background runs (`MAX_DAILY_COST_USD`, plus `MAX_BACKGROUND_COST_USD` defaulting to 40% of the daily cap). Set `BOT_TZ` for local clock prefixes and default routine timezones. The bundled `daily-checkin` routine starts disabled
 
 ### 🔧 Starter tools
 

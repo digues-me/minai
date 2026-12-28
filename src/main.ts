@@ -110,13 +110,18 @@ async function main(): Promise<void> {
   const templatesDir = fileURLToPath(new URL("../templates", import.meta.url));
   const workspaceDir = join(dataDir, "workspace");
   const modules: BotModule[] = [];
+  const timeZone = process.env.BOT_TZ?.trim() || undefined;
+  const maxDailyCostUsd = Number(process.env.MAX_DAILY_COST_USD ?? process.env.MAX_COST_USD ?? "0.50");
+  const maxBackgroundCostUsd = process.env.MAX_BACKGROUND_COST_USD?.trim()
+    ? Number(process.env.MAX_BACKGROUND_COST_USD.trim())
+    : undefined;
   if (profile === "personal") {
     ensureWorkspaceSeeded(templatesDir, workspaceDir);
     modules.push(
       createIdentityModule(workspaceDir),
       createMemoryModule(workspaceDir),
       createSkillsModule([join(workspaceDir, "skills")]),
-      createRoutinesModule(workspaceDir),
+      createRoutinesModule(workspaceDir, { timeZone }),
       createMcpModule(workspaceDir, {
         configPath: process.env.MCP_CONFIG_PATH?.trim() || undefined,
       }),
@@ -138,7 +143,9 @@ async function main(): Promise<void> {
     askTimeoutMs: Number(process.env.ASK_TIMEOUT_SECONDS ?? "3600") * 1000,
     maxReplyChars: Number(process.env.MAX_REPLY_CHARS ?? "900"),
     maxTurns: Number(process.env.MAX_TURNS ?? "8"),
-    maxDailyCostUsd: Number(process.env.MAX_DAILY_COST_USD ?? process.env.MAX_COST_USD ?? "0.50"),
+    maxDailyCostUsd,
+    maxBackgroundCostUsd,
+    timeZone,
   });
 
   // Startup order: sync Delta Chat and deliver pending card signals BEFORE resuming pi-durable
