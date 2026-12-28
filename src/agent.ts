@@ -137,6 +137,7 @@ export type BotState = {
   configCardsByMsgId: Record<string, StoredConfigCard>;
   lastSerialByMsgId: Record<string, number>;
   deliveredAnswers: Record<string, boolean>;
+  deliveredAnswerBubbles?: Record<string, number>;
   dailySpendBaseline: Record<string, number>;
   globalDailySpendBaseline?: Record<string, number>;
   backgroundSpendByDay?: Record<string, number>;
@@ -246,7 +247,7 @@ const AskUserBatchItemSchema = obj({
   prompt: str({ description: "Question shown to the user (1-500 chars)" }),
   details: opt(str({ description: "Optional extra context (1-500 chars)" })),
   selection: opt(union([lit("single"), lit("multiple")])),
-  options: arr(AskUserOptionSchema, { description: "1 to 8 options" }),
+  options: arr(AskUserOptionSchema, { description: "2 to 8 options" }),
   allowFreeText: opt(bool({ description: "Allow custom text reply (max 200 chars in batch)" })),
 });
 
@@ -255,7 +256,7 @@ const AskUserParams = obj({
   prompt: opt(str({ description: "Question for single-question card (omit when using questions[])" })),
   details: opt(str({ description: "Optional extra context for single-question card" })),
   selection: opt(union([lit("single"), lit("multiple")])),
-  options: opt(arr(AskUserOptionSchema, { description: "1 to 8 options for single-question card" })),
+  options: opt(arr(AskUserOptionSchema, { description: "2 to 8 options for single-question card" })),
   allowFreeText: opt(bool({ description: "Allow custom text reply for single-question card" })),
   questions: opt(
     arr(AskUserBatchItemSchema, {
@@ -323,6 +324,87 @@ function trimVisibly(text: string, maxChars: number): string {
   const suffix = " ... [trimmed]";
   const keep = Math.max(1, maxChars - suffix.length);
   return `${chars.slice(0, keep).join("").trimEnd()}${suffix}`;
+}
+
+export const DEFAULT_MAX_REPLY_BUBBLES = 5;
+
+const LIST_ITEM_RE = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/;
+const HEADING_LINE_RE = /^[ \t]{0,3}#{1,6}[ \t]+\S/;
+const INDENTED_CODE_RE = /^(?: {4}|\t)/;
+
+export function splitReplyParagraphs(
+  text: string,
+  maxBubbles = DEFAULT_MAX_REPLY_BUBBLES,
+): string[] {
+  const normalized = text.replace(/\r\n?/g, "\n");
+  const lines = normalized.split("\n");
+  const rawBlocks: string[] = [];
+  let current: string[] = [];
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+
+  const flush = (): void => {
+    if (current.length === 0) return;
+    const joined = current.join("\n").trimEnd();
+    const chunk = INDENTED_CODE_RE.test(joined) ? joined : joined.trimStart();
+    if (chunk.trim().length > 0) {
+      rawBlocks.push(chunk);
+    }
+    current = [];
+  };
+
+  for (const line of lines) {
+    if (fenceChar === null) {
+      if (line.trim().length === 0) {
+        flush();
+        continue;
+      }
+      const openMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+      if (openMatch) {
+        const marker = openMatch[1]!;
+        const char = marker[0] as "`" | "~";
+        if (char === "~" || !line.slice(openMatch[0].length).includes("`")) {
+          fenceChar = char;
+          fenceLen = marker.length;
+        }
+      }
+      current.push(line);
+    } else {
+      current.push(line);
+      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (closeMatch && closeMatch[1]![0] === fenceChar && closeMatch[1]!.length >= fenceLen) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+    }
+  }
+  flush();
+
+  const merged: string[] = [];
+  for (const block of rawBlocks) {
+    if (merged.length > 0) {
+      const prev = merged[merged.length - 1]!;
+      const prevIsHeadingOnly = !prev.includes("\n") && HEADING_LINE_RE.test(prev);
+      const prevLastLine = prev.slice(prev.lastIndexOf("\n") + 1);
+      const isLooseListContinuation =
+        LIST_ITEM_RE.test(block) &&
+        (LIST_ITEM_RE.test(prevLastLine) || LIST_ITEM_RE.test(prev));
+      const isIndentedCodeContinuation =
+        INDENTED_CODE_RE.test(prev) && INDENTED_CODE_RE.test(block);
+      if (prevIsHeadingOnly || isLooseListContinuation || isIndentedCodeContinuation) {
+        merged[merged.length - 1] = `${prev}\n\n${block}`;
+        continue;
+      }
+    }
+    merged.push(block);
+  }
+
+  const limit = Math.max(1, Math.floor(maxBubbles));
+  if (merged.length <= limit) return merged;
+  return [
+    ...merged.slice(0, limit - 1),
+    merged.slice(limit - 1).join("\n\n"),
+  ];
 }
 
 export interface LocalAiConfig {
@@ -1453,7 +1535,18 @@ export class AskBotAgent {
             const isNoReply = rawText.trim() === "NO_REPLY";
             if (rawText.length > 0 && !isNoReply) {
               const finalText = trimVisibly(rawText, maxReplyChars);
-              await options.messenger.sendText(chatId, finalText);
+              const bubbles = splitReplyParagraphs(finalText);
+              const alreadySent = state?.deliveredAnswerBubbles?.[task.input.answerEntryId] ?? 0;
+              for (let i = alreadySent; i < bubbles.length; i++) {
+                await options.messenger.sendText(chatId, bubbles[i]!);
+                if (bubbles.length > 1) {
+                  await harness.commit(async (tx) => {
+                    const doc = await tx.doc(BotStateDoc);
+                    if (!doc.deliveredAnswerBubbles) doc.deliveredAnswerBubbles = {};
+                    doc.deliveredAnswerBubbles[task.input.answerEntryId] = i + 1;
+                  }, ctx);
+                }
+              }
               if (!isInteractiveChat) {
                 await harness.commit(async (tx) => {
                   const doc = await tx.doc(BotStateDoc);
@@ -1474,6 +1567,9 @@ export class AskBotAgent {
           await harness.commit(async (tx) => {
             const doc = await tx.doc(BotStateDoc);
             doc.deliveredAnswers[task.input.answerEntryId] = true;
+            if (doc.deliveredAnswerBubbles) {
+              delete doc.deliveredAnswerBubbles[task.input.answerEntryId];
+            }
           }, ctx);
 
           await runtime.commit(
@@ -1490,7 +1586,7 @@ export class AskBotAgent {
     const askUserTool = defineTool({
       name: "ask_user",
       description:
-        "Send a native tappable question card and wait for the answer: either 1 question (prompt + 2-8 short options) or a 2-4 question batch via questions[]. Use ONLY when you need the user's choice to continue a task (e.g. picking parameters, confirming which direction to take, or disambiguating an action). Set allowFreeText: true when the user might want another option. Keep option labels short; put detail in description. Do NOT use for ideas, suggestions, brainstorming, or informative lists where no follow-up action depends on a tap—reply in plain text instead. Never use for approvals.",
+        "Send a native tappable question card to resolve a decision blocking progress: either 1 question (prompt + 2-8 short options) or a 2-4 question batch via questions[]. Use instead of ending a turn waiting for a reply in chat. Set allowFreeText: true unless closed. Keep option labels short; put detail in description. Do NOT use for ideas, suggestions, or informative lists where no action depends on a tap—reply in plain text instead. Never use for tool permission: call the tool directly and its approval card asks.",
       parameters: AskUserParams,
       replay: "safe",
       execute: async (args: Static<typeof AskUserParams>, api, ctx) => {
@@ -2747,7 +2843,9 @@ export class AskBotAgent {
     context: Context = BACKGROUND_CONTEXT,
   ): Promise<boolean> {
     const finalText = trimVisibly(text, 900);
-    await this.#messenger.sendText(chatId, finalText);
+    for (const bubble of splitReplyParagraphs(finalText)) {
+      await this.#messenger.sendText(chatId, bubble);
+    }
     await this.#harness.commit(async (tx) => {
       const doc = await tx.doc(BotStateDoc);
       if (!doc.recentNotificationsByChat) doc.recentNotificationsByChat = {};

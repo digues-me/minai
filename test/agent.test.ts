@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -21,6 +21,7 @@ import {
   parseModelRef,
   parseRetryAfterMs,
   selectEffectiveModel,
+  splitReplyParagraphs,
 } from "../src/agent.ts";
 import { snapshotToWirePayload, validateSnapshot, type AskSnapshot } from "../src/ask.ts";
 import type { BotMessenger } from "../src/deltachat.ts";
@@ -32,6 +33,7 @@ class FakeMessenger implements BotMessenger {
   readonly texts: Array<{ chatId: number; text: string; msgId: number }> = [];
   readonly cards: Array<{ chatId: number; cardId: string; msgId: number; snapshot: AskSnapshot }> = [];
   readonly updates: Array<{ chatId: number; msgId: number; snapshot: AskSnapshot; isOpening: boolean }> = [];
+  sendPresence?: BotMessenger["sendPresence"];
 
   async sendText(chatId: number, text: string): Promise<number> {
     const msgId = this.#nextMsgId++;
@@ -1225,6 +1227,130 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
         );
       } finally {
         await agent.close();
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("splits multi-paragraph replies into separate chat bubbles while keeping markdown intact and resuming partial sends", async () => {
+    assert.deepEqual(splitReplyParagraphs(""), []);
+    assert.deepEqual(splitReplyParagraphs("   \n\n  "), []);
+    assert.deepEqual(splitReplyParagraphs("Single line reply."), ["Single line reply."]);
+    assert.deepEqual(
+      splitReplyParagraphs("First paragraph.\n\nSecond paragraph.\r\n \t \r\nThird paragraph."),
+      ["First paragraph.", "Second paragraph.", "Third paragraph."],
+    );
+    assert.deepEqual(
+      splitReplyParagraphs("List:\n- one\n- two\n\nClosing note."),
+      ["List:\n- one\n- two", "Closing note."],
+    );
+    assert.deepEqual(
+      splitReplyParagraphs("1. First item\n\n2. Second item\n\n3. Third item\n\nDone."),
+      ["1. First item\n\n2. Second item\n\n3. Third item", "Done."],
+    );
+    assert.deepEqual(
+      splitReplyParagraphs("## Summary\n\nBody paragraph.\n\nNext paragraph."),
+      ["## Summary\n\nBody paragraph.", "Next paragraph."],
+    );
+    assert.deepEqual(
+      splitReplyParagraphs("    const a = 1;\n\n    const b = 2;\n\nAfter."),
+      ["    const a = 1;\n\n    const b = 2;", "After."],
+    );
+    assert.deepEqual(
+      splitReplyParagraphs("Here is the script:\n\n```bash\necho a\n\necho b\n```\n\nRun it."),
+      ["Here is the script:", "```bash\necho a\n\necho b\n```", "Run it."],
+    );
+    assert.deepEqual(
+      splitReplyParagraphs("````md\n```ts\nconst x = 1;\n```\n\nStill inside.\n````\n\nOutside."),
+      ["````md\n```ts\nconst x = 1;\n```\n\nStill inside.\n````", "Outside."],
+    );
+    assert.deepEqual(
+      splitReplyParagraphs("~~~txt\nline 1\n\nline 2\n~~~\n\nAfter."),
+      ["~~~txt\nline 1\n\nline 2\n~~~", "After."],
+    );
+    assert.deepEqual(
+      splitReplyParagraphs("Before.\n\n```ts\nunclosed\n\nstill code ... [trimmed]"),
+      ["Before.", "```ts\nunclosed\n\nstill code ... [trimmed]"],
+    );
+    assert.deepEqual(
+      splitReplyParagraphs("P1\n\nP2\n\nP3\n\nP4\n\nP5\n\nP6\n\nP7"),
+      ["P1", "P2", "P3", "P4", "P5\n\nP6\n\nP7"],
+    );
+
+    const env = makeTempEnv();
+    try {
+      const faux = fauxProvider();
+      const model = faux.getModel();
+      const models = createModels();
+      models.setProvider(faux.provider);
+      faux.setResponses([
+        fauxAssistantMessage("Primer paràgraf curt.\n\nSegon paràgraf.\n\nTercer paràgraf."),
+      ]);
+
+      let holdSecondOnce = true;
+      let secondStarted = false;
+      let releaseSecond: (() => void) | undefined;
+      const doneChats: number[] = [];
+      const messenger1 = new FakeMessenger();
+      const origSendText1 = messenger1.sendText.bind(messenger1);
+      messenger1.sendText = async (chatId: number, text: string) => {
+        if (holdSecondOnce && text === "Segon paràgraf.") {
+          holdSecondOnce = false;
+          secondStarted = true;
+          await new Promise<void>((resolve) => {
+            releaseSecond = resolve;
+          });
+          throw new DOMException("Aborted", "AbortError");
+        }
+        return origSendText1(chatId, text);
+      };
+
+      const agent1 = await AskBotAgent.open({
+        sqlitePath: env.sqlitePath,
+        models,
+        model: { provider: model.provider, modelId: model.id },
+        messenger: messenger1,
+        tools: createExampleTools(env.notesDir),
+      });
+
+      const crashDbPath = `${env.sqlitePath}.crash`;
+      try {
+        await agent1.handleIncomingText(93, 1, "Explica-m'ho");
+        await waitFor(() => secondStarted && messenger1.texts.length === 1);
+        // Snapshot the live SQLite files mid-delivery (simulating a hard process crash after bubble 1).
+        for (const suffix of ["", "-wal", "-shm"]) {
+          if (existsSync(`${env.sqlitePath}${suffix}`)) {
+            copyFileSync(`${env.sqlitePath}${suffix}`, `${crashDbPath}${suffix}`);
+          }
+        }
+      } finally {
+        releaseSecond?.();
+        await agent1.close();
+      }
+
+      // Reopening on the crashed DB resumes the durable deliver task without duplicating bubble 1.
+      const messenger2 = new FakeMessenger();
+      messenger2.sendPresence = async (chatId, kind) => {
+        if (kind === "done") doneChats.push(chatId);
+      };
+      const agent2 = await AskBotAgent.open({
+        sqlitePath: crashDbPath,
+        models,
+        model: { provider: model.provider, modelId: model.id },
+        messenger: messenger2,
+        tools: createExampleTools(env.notesDir),
+      });
+
+      try {
+        agent2.resume();
+        await waitFor(() => doneChats.includes(93));
+        assert.deepEqual(
+          [...messenger1.texts, ...messenger2.texts].map((t) => t.text),
+          ["Primer paràgraf curt.", "Segon paràgraf.", "Tercer paràgraf."],
+        );
+      } finally {
+        await agent2.close();
       }
     } finally {
       env.cleanup();
