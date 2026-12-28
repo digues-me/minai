@@ -7,8 +7,10 @@ export type ToolRisk = "read" | "confirm";
 
 export interface ToolPolicyMeta {
   readonly risk: ToolRisk;
+  readonly resolveRisk?: (args: Record<string, unknown>) => ToolRisk;
   readonly approvalTitle?: string;
   readonly formatApproval?: (args: Record<string, unknown>) => {
+    title?: string;
     prompt: string;
     details: string;
   };
