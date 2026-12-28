@@ -8,6 +8,7 @@ import {
   parseModelPresets,
 } from "./agent.ts";
 import { DeltaChatTransport } from "./deltachat.ts";
+import { createChatMediaModule } from "./modules/chat-media.ts";
 import { createIdentityModule } from "./modules/identity.ts";
 import { createMcpModule } from "./modules/mcp.ts";
 import { createMemoryModule } from "./modules/memory.ts";
@@ -121,6 +122,7 @@ async function main(): Promise<void> {
       createIdentityModule(workspaceDir),
       createMemoryModule(workspaceDir),
       createSkillsModule([join(workspaceDir, "skills")]),
+      createChatMediaModule(dc),
       createRoutinesModule(workspaceDir, { timeZone }),
       createMcpModule(workspaceDir, {
         configPath: process.env.MCP_CONFIG_PATH?.trim() || undefined,

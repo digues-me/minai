@@ -158,6 +158,8 @@ const AUTOMATED_BLOCKED_TOOL_NAMES = new Set([
   "run_routine",
   "watch_create",
   "remind",
+  "react_to_message",
+  "send_gif",
   "cancel_schedule",
   "open_bot_config",
   "update_workspace_doc",
@@ -1449,27 +1451,10 @@ export class AskBotAgent {
             const isInteractiveChat = state?.chats[String(chatId)] === api.conversationId;
 
             if (!isInteractiveChat) {
-              // Deduplicate routine errors to at most one notice per error category per UTC day.
-              const day = new Date(nowFn()).toISOString().slice(0, 10);
-              const noticeKey = `${day}:${classified.category}`;
-              if (state?.routineErrorNoticeByDay?.[noticeKey]) {
-                await options.messenger.sendPresence?.(chatId, "idle");
-                return;
-              }
-              const harness = getHarness();
-              await harness.commit(async (tx) => {
-                const doc = await tx.doc(BotStateDoc);
-                if (!doc.routineErrorNoticeByDay) doc.routineErrorNoticeByDay = {};
-                const keys = Object.keys(doc.routineErrorNoticeByDay);
-                if (keys.length >= 64) {
-                  for (const oldKey of keys.slice(0, keys.length - 32)) {
-                    delete doc.routineErrorNoticeByDay[oldKey];
-                  }
-                }
-                doc.routineErrorNoticeByDay[noticeKey] = true;
-              }, BACKGROUND_CONTEXT);
-              await options.messenger.sendText(chatId, `[Routine] ${classified.userMessage}`);
-              await options.messenger.sendPresence?.(chatId, "error", classified.presenceLabel, 6000);
+              console.error(
+                `[routine-failure] conv=${api.conversationId} category=${classified.category} reason=${end.reason}: ${classified.userMessage}`,
+              );
+              await options.messenger.sendPresence?.(chatId, "idle");
               return;
             }
 
