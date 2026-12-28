@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AskBotAgent, createConfiguredModels } from "./agent.ts";
@@ -41,12 +41,18 @@ async function main(): Promise<void> {
   const baseUrl = process.env.AI_BASE_URL?.trim() || undefined;
   const apiKey = process.env.AI_API_KEY?.trim() || undefined;
 
+  const defaultAvatarPack = fileURLToPath(new URL("../assets/minai.avatar.xdc", import.meta.url));
+  const avatarPackPath =
+    process.env.BOT_AVATAR_PACK?.trim() ||
+    (existsSync(defaultAvatarPack) ? defaultAvatarPack : undefined);
+
   const dc = await DeltaChatTransport.create({
     accountsDir,
     tempDir: join(dataDir, "tmp"),
     accountUri: process.env.DC_ACCOUNT_URI?.trim() || undefined,
     botName: process.env.DC_BOT_NAME?.trim() || "Minai",
     avatarPath: fileURLToPath(new URL("../assets/minai.png", import.meta.url)),
+    avatarPackPath,
     allowedContacts,
   });
 

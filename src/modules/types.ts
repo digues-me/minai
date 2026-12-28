@@ -1,5 +1,5 @@
 import type { Extension } from "@earendil-works/pi-durable";
-import { cpSync, existsSync, mkdirSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { ToolPolicyMeta } from "../tools.ts";
 
@@ -43,5 +43,16 @@ export function ensureWorkspaceSeeded(templatesDir: string, workspaceDir: string
   const sampleSrc = join(templatesDir, "routines", "daily-checkin.md");
   if (!existsSync(sampleDest) && existsSync(sampleSrc)) {
     cpSync(sampleSrc, sampleDest);
+  }
+
+  const skillsSrcDir = join(templatesDir, "skills");
+  if (existsSync(skillsSrcDir)) {
+    for (const entry of readdirSync(skillsSrcDir)) {
+      const src = join(skillsSrcDir, entry);
+      const dest = join(workspaceDir, "skills", entry);
+      if (!existsSync(dest)) {
+        cpSync(src, dest, { recursive: true });
+      }
+    }
   }
 }

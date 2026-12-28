@@ -27,7 +27,7 @@
 
 ## About
 
-minai is an AI agent that connects directly to Delta Chat through its own RPC transport and uses the [webxdc-native](https://github.com/digues-me/webxdc-native) protocol (`ask` v1, draft) for question and approval cards. Cards render natively in [Digues](https://github.com/digues-me/digues-ios) (builds with `ask` v1 support) and fall back to an interactive WebXDC app in [Parla](https://github.com/trufae/parla) and [Delta Chat](https://delta.chat)
+minai is an AI agent that connects directly to Delta Chat through its own RPC transport and uses the [webxdc-native](https://github.com/digues-me/webxdc-native) protocol (`ask` v1, `presence` v1 over `webxdc_realtime`, and `bot-avatar` v1) for question/approval cards, live activity status, and animated state avatars. Live presence and bot avatars render natively in [Digues](https://github.com/digues-me/digues-ios); question and approval cards open as an interactive WebXDC app in Digues, [Parla](https://github.com/trufae/parla) and [Delta Chat](https://delta.chat)
 
 Already have an AI agent (Claude Code, Codex, Hermes, OpenClaw) and only need the Delta Chat bridge? Use [webxdc-native-bridge](https://github.com/digues-me/webxdc-native-bridge) instead
 
@@ -71,6 +71,8 @@ The gate is installed last, after every module, so no other hook can change the 
 - Talks only in 1:1 chats with the addresses in `ALLOWED_CONTACTS`. Groups and everyone else are ignored
 - Replies longer than `MAX_REPLY_CHARS` (900 by default) are sent back to the model to be rewritten shorter
 - `ask_user` sends a native question card: one question, or a batch of 2 to 4, each with up to 8 options and optional free text
+- Live `presence` v1 over `webxdc_realtime` (Iroh): automatically shows `Thinking…`, `Searching…`, `Working…`, `Waiting for your reply`, and `Done` using ephemeral realtime frames over a one-time 3 KB `.presence.xdc` anchor per chat (with startup warm-join and retransmit bursts)
+- Animated `bot-avatar` v1 packs (`.avatar.xdc`, with the bundled builder generating animated WebP loops per state): set `BOT_AVATAR_PACK` or use the bundled provider-agnostic `bot-avatar` skill (`scripts/build-bot-avatar.py`, supporting `codex`, `openai`, `gemini`, `from-dir`, `custom`, and `procedural`); publishing a pack also syncs Delta Chat's `selfavatar` from its `poster` so chat lists and profile screens match
 - `MAX_TURNS` limits how many steps one reply can take, and `MAX_DAILY_COST_USD` caps model spend per chat each UTC day
 
 ### 🧠 Identity and memory

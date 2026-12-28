@@ -397,9 +397,17 @@ export class AskBotAgent {
           const modelMsg = entry?.model?.[0];
           const rawText = modelMsg?.role === "assistant" ? extractAssistantText(modelMsg) : "";
 
-          if (chatId !== undefined && rawText.length > 0 && rawText.trim() !== "NO_REPLY") {
-            const finalText = trimVisibly(rawText, maxReplyChars);
-            await options.messenger.sendText(chatId, finalText);
+          const isInteractiveChat =
+            chatId !== undefined && state?.chats[String(chatId)] === runtime.conversationId;
+          if (chatId !== undefined) {
+            const isNoReply = rawText.trim() === "NO_REPLY";
+            if (rawText.length > 0 && !isNoReply) {
+              const finalText = trimVisibly(rawText, maxReplyChars);
+              await options.messenger.sendText(chatId, finalText);
+            }
+            if (isInteractiveChat || !isNoReply) {
+              await options.messenger.sendPresence?.(chatId, "done", undefined, 4000);
+            }
           }
 
           await harness.commit(async (tx) => {
@@ -473,6 +481,7 @@ export class AskBotAgent {
               };
               doc.cardByMsgId[String(msgId)] = cardId;
             }, ctx);
+            void options.messenger.sendPresence?.(chatId, "waiting_for_user", "Waiting for your reply", 15000);
           }
 
           return {
@@ -532,10 +541,42 @@ export class AskBotAgent {
       },
     });
 
+    const SetBotAvatarPackParams = obj({
+      filePath: str(),
+    });
+    const setBotAvatarPackTool = defineTool({
+      name: "set_bot_avatar_pack",
+      description:
+        "Publish a validated animated webxdc-native bot-avatar v1 (.avatar.xdc) pack to the current chat and sync Delta Chat selfavatar from its poster.",
+      parameters: SetBotAvatarPackParams,
+      replay: "safe",
+      execute: async (args: Static<typeof SetBotAvatarPackParams>, api, ctx) => {
+        if (!options.messenger.sendBotAvatarPack) {
+          return { output: [{ type: "text", text: "Error: bot avatar publishing is not supported by this transport." }], isError: true };
+        }
+        const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
+        if (chatId === undefined) {
+          return { output: [{ type: "text", text: "Error: no Delta Chat room bound to this conversation." }], isError: true };
+        }
+        const msgId = await options.messenger.sendBotAvatarPack(chatId, args.filePath);
+        if (msgId === null) {
+          return { output: [{ type: "text", text: `Error: invalid or unreadable .avatar.xdc pack at ${args.filePath}` }], isError: true };
+        }
+        return { output: [{ type: "text", text: JSON.stringify({ ok: true, msgId }) }] };
+      },
+    });
+
+    const hasSetBotAvatarTool =
+      options.tools.some((t) => t.tool.name === "set_bot_avatar_pack") ||
+      modules.some((m) => "set_bot_avatar_pack" in m.policies);
+    const builtInTools = hasSetBotAvatarTool
+      ? [askUserTool]
+      : [askUserTool, setBotAvatarPackTool];
+
     const hasIdentityModule = modules.some((m) => m.name === "identity");
     const coreExtension = defineExtension({
       name: "askbot.core",
-      tools: [askUserTool, ...options.tools.map((t) => t.tool)],
+      tools: [...builtInTools, ...options.tools.map((t) => t.tool)],
       tasks: [DeliverReplyTask],
       sections: hasIdentityModule ? [] : [section("rules", () => rulesText, { tag: false })],
       hooks: [
@@ -561,11 +602,17 @@ export class AskBotAgent {
           },
           onRunEnd: async (end, api) => {
             if (end.kind !== "unanswered") return;
-            if (end.reason === "aborted" || end.reason === "reset") return;
             const state = await api.snapshot(BotStateDoc, BACKGROUND_CONTEXT);
             const chatId = state?.chatByConversation[api.conversationId];
+            if (end.reason === "aborted" || end.reason === "reset") {
+              if (chatId !== undefined) {
+                await options.messenger.sendPresence?.(chatId, "idle");
+              }
+              return;
+            }
             if (chatId !== undefined) {
               await options.messenger.sendText(chatId, "Could not complete that request.");
+              await options.messenger.sendPresence?.(chatId, "error", "Could not complete request", 6000);
             }
           },
         }),
@@ -578,12 +625,25 @@ export class AskBotAgent {
       hooks: [
         hook(ToolTask, {
           beforeTool: async (call, api, ctx) => {
-            if (call.name === "ask_user") return undefined;
+            if (call.name === "ask_user" || call.name === "set_bot_avatar_pack") return undefined;
+
+            const activeChatId = await resolveChatIdForConversation(api.conversationId, ctx);
 
             // Default-deny: any tool without an explicit "read" risk requires approval.
             const policy = policyByTool.get(call.name);
             const risk = policy?.risk ?? "confirm";
-            if (risk === "read") return undefined;
+            if (risk === "read") {
+              if (activeChatId !== undefined) {
+                const kind = call.name.includes("search") ? "searching" : "working";
+                await options.messenger.sendPresence?.(
+                  activeChatId,
+                  kind,
+                  kind === "searching" ? "Searching…" : "Working…",
+                  10000,
+                );
+              }
+              return undefined;
+            }
 
             const usage = await api.snapshot(UsageDoc, api.conversationId, ctx);
             const totalCost = totalUsageCost(usage);
@@ -657,6 +717,12 @@ export class AskBotAgent {
                   };
                   doc.cardByMsgId[String(msgId)] = signalKey;
                 }, ctx);
+                void options.messenger.sendPresence?.(
+                  chatId,
+                  "waiting_for_user",
+                  "Waiting for approval",
+                  15000,
+                );
               }
 
               return {
@@ -678,6 +744,14 @@ export class AskBotAgent {
                 { state: "answered", options: ["approve"] },
                 ctx,
               );
+              if (activeChatId !== undefined) {
+                await options.messenger.sendPresence?.(
+                  activeChatId,
+                  "working",
+                  "Working…",
+                  10000,
+                );
+              }
               return undefined;
             }
 
@@ -932,6 +1006,8 @@ export class AskBotAgent {
 
     const conv = await this.#harness.conversation(conversationId, context);
     if (!conv) return;
+
+    await this.#messenger.sendPresence?.(chatId, "thinking", "Thinking…", 10000);
 
     await conv.submit(
       {
