@@ -15,10 +15,12 @@ import {
   type Tool as McpTool,
 } from "@earendil-works/pi-mcp";
 import { arr, bool, lit, map, num, obj, opt, str, union, unknown, type Static } from "@earendil-works/pi-schema";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { MAX_APPROVAL_KEY_LEN } from "../approvals.ts";
+import { formatApprovalArgs } from "../ask.ts";
+import { detectSupportedImageMimeType, MAX_INCOMING_MEDIA_BYTES, pruneInboxDir } from "../media.ts";
 import type { ToolRisk } from "../tools.ts";
 import type { BotModule } from "./types.ts";
 
@@ -965,6 +967,54 @@ export function createMcpModule(workspaceDir: string, opts: McpModuleOptions = {
     },
   });
 
+function extensionForMcpImageMime(mime: string | undefined): string {
+  switch (mime?.split(";")[0]?.trim().toLowerCase()) {
+    case "image/png":
+      return ".png";
+    case "image/jpeg":
+    case "image/jpg":
+      return ".jpg";
+    case "image/gif":
+      return ".gif";
+    case "image/webp":
+      return ".webp";
+    default:
+      return ".bin";
+  }
+}
+
+function stageMcpImageOutputs(
+  workspaceDir: string,
+  toolName: string,
+  blocks: ReadonlyArray<{ type: string; data?: string; mimeType?: string }>,
+): string[] {
+  const savedRelPaths: string[] = [];
+  const outboxDir = join(workspaceDir, "outbox");
+  const safeTool = toolName.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 32) || "tool";
+  let pruned = false;
+
+  for (const block of blocks) {
+    if (block.type !== "image" || typeof block.data !== "string" || !block.data) continue;
+    try {
+      const buf = Buffer.from(block.data, "base64");
+      if (buf.length === 0 || buf.length > MAX_INCOMING_MEDIA_BYTES) continue;
+      if (!pruned) {
+        mkdirSync(outboxDir, { recursive: true });
+        pruneInboxDir(outboxDir);
+        pruned = true;
+      }
+      const detected = detectSupportedImageMimeType(buf);
+      const ext = extensionForMcpImageMime(detected ?? block.mimeType);
+      const fileName = `mcp-${safeTool}-${Date.now()}-${randomBytes(4).toString("hex")}${ext}`;
+      writeFileSync(join(outboxDir, fileName), buf, { flag: "wx", mode: 0o600 });
+      savedRelPaths.push(`outbox/${fileName}`);
+    } catch {
+      // Best-effort staging; never fail the MCP tool call.
+    }
+  }
+  return savedRelPaths;
+}
+
   const mcpCall = defineTool({
     name: "mcp_call",
     description: "Invoke a tool on a configured MCP server.",
@@ -977,11 +1027,23 @@ export function createMcpModule(workspaceDir: string, opts: McpModuleOptions = {
           (args.arguments ?? {}) as Record<string, unknown>,
         );
         const llmContent = toLlmContent(result);
+        const stagedPaths = stageMcpImageOutputs(
+          workspaceDir,
+          args.tool,
+          llmContent as ReadonlyArray<{ type: string; data?: string; mimeType?: string }>,
+        );
         const limited = await limitMcpContent(llmContent);
         const output =
           limited.content.length > 0
-            ? limited.content
+            ? [...limited.content]
             : [{ type: "text" as const, text: "(empty MCP tool result)" }];
+        if (stagedPaths.length > 0) {
+          const list = stagedPaths.map((p) => `\`${p}\``).join(", ");
+          output.push({
+            type: "text" as const,
+            text: `[Saved MCP image(s) to workspace: ${list} — send directly in chat with send_file(path="${stagedPaths[0]}")]`,
+          });
+        }
         return {
           output,
           ...(result.isError ? { isError: true } : {}),
@@ -1131,10 +1193,7 @@ export function createMcpModule(workspaceDir: string, opts: McpModuleOptions = {
           const server = String(args.server ?? "");
           const tool = String(args.tool ?? "");
           const callArgs = args.arguments;
-          const details =
-            callArgs && typeof callArgs === "object" && Object.keys(callArgs).length > 0
-              ? JSON.stringify(callArgs, null, 2)
-              : "(no arguments)";
+          const details = formatApprovalArgs(callArgs);
           return {
             title: server ? `MCP: ${server}` : "MCP tool",
             prompt: `Run ${server}.${tool}?`,
@@ -1157,9 +1216,10 @@ export function createMcpModule(workspaceDir: string, opts: McpModuleOptions = {
           if (transport === "stdio") {
             detailsLines.push(`command: ${String(args.command ?? "")}`);
             if (Array.isArray(args.args) && args.args.length > 0) {
-              detailsLines.push(
-                `args: ${JSON.stringify(sanitizeArgsForDisplay(args.args.map(String)))}`,
+              const displayArgs = sanitizeArgsForDisplay(args.args.map(String)).map((a) =>
+                a.length === 0 || /\s|"|'/.test(a) ? JSON.stringify(a) : a,
               );
+              detailsLines.push(`args: ${displayArgs.join(" ")}`);
             }
             if (args.cwd !== undefined) detailsLines.push(`cwd: ${String(args.cwd)}`);
           } else {

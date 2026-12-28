@@ -1,8 +1,9 @@
 import { C, type T } from "@deltachat/jsonrpc-client";
 import { startDeltaChat, type DeltaChatOverJsonRpcServer } from "@deltachat/stdio-rpc-server";
 import { randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
+import { detectSupportedImageMimeType } from "./media.ts";
 import {
   buildStatusUpdateEnvelope,
   getAskXdcBuffer,
@@ -21,6 +22,31 @@ import {
   type PresenceKind,
 } from "./presence.ts";
 
+export interface IncomingMedia {
+  readonly viewType: T.Viewtype;
+  readonly filePath: string | null;
+  readonly fileName: string | null;
+  readonly fileMime: string | null;
+  readonly fileBytes: number;
+  readonly durationMs: number;
+  readonly width: number;
+  readonly height: number;
+  readonly downloadState: T.DownloadState;
+}
+
+export interface IncomingMessage {
+  readonly accountId: number;
+  readonly chatId: number;
+  readonly msgId: number;
+  readonly senderAddr: string;
+  readonly text: string;
+  readonly viewType: T.Viewtype;
+  readonly media?: IncomingMedia;
+  readonly quoteText?: string;
+  readonly location?: { readonly latitude: number; readonly longitude: number };
+  readonly vcard?: { readonly displayName: string; readonly addr: string };
+}
+
 export interface IncomingTextMessage {
   readonly accountId: number;
   readonly chatId: number;
@@ -37,12 +63,22 @@ export interface IncomingWebxdcUpdate {
   readonly payload: unknown;
 }
 
+export type OutgoingFileViewtype = "Image" | "Gif" | "Video" | "Audio" | "File";
+
+export interface SendFileOptions {
+  readonly caption?: string;
+  readonly filename?: string;
+  readonly viewtype?: OutgoingFileViewtype;
+}
+
 export interface BotMessenger {
   readonly accountId: number;
   sendText(chatId: number, text: string): Promise<number>;
   getLatestUserMsgId?(chatId: number): number | undefined;
   sendReaction?(msgId: number, emoji: string): Promise<number>;
   sendGif?(chatId: number, filePath: string, caption?: string): Promise<number>;
+  sendVoice?(chatId: number, filePath: string, caption?: string): Promise<number>;
+  sendFile?(chatId: number, filePath: string, opts?: SendFileOptions): Promise<number>;
   sendAskCard(chatId: number, cardId: string, openSnapshot: AskSnapshot): Promise<number>;
   sendAskUpdate(chatId: number, msgId: number, snapshot: AskSnapshot, isOpening: boolean): Promise<void>;
   fetchWebxdcUpdates(msgId: number, lastKnownSerial: number): Promise<Array<{ serial: number; payload: unknown }>>;
@@ -51,6 +87,8 @@ export interface BotMessenger {
   sendBotConfigCard?(chatId: number, snapshot: BotConfigSnapshot): Promise<number>;
   sendBotConfigUpdate?(chatId: number, msgId: number, snapshot: BotConfigSnapshot): Promise<void>;
   republishAnchors?(chatId: number): Promise<{ presenceMsgId: number; avatarMsgId: number | null }>;
+  getDisplayName?(): Promise<string | null>;
+  setDisplayName?(name: string): Promise<void>;
   setStatus?(status: string): Promise<void>;
 }
 
@@ -65,8 +103,78 @@ export interface DeltaChatConfig {
 }
 
 export interface DeltaChatHandlers {
-  onTextMessage(msg: IncomingTextMessage): Promise<void>;
+  onTextMessage?(msg: IncomingTextMessage): Promise<void>;
+  onMessage?(msg: IncomingMessage): Promise<void>;
   onWebxdcUpdate(update: IncomingWebxdcUpdate): Promise<void>;
+}
+
+export interface EnsureAccountRpc {
+  getAllAccounts(): Promise<ReadonlyArray<{ id: number }>>;
+  addAccount(): Promise<number>;
+  getAccountInfo(accountId: number): Promise<{ kind: string }>;
+  getConfig(accountId: number, key: string): Promise<string | null>;
+  batchSetConfig(accountId: number, config: Record<string, string | null>): Promise<unknown>;
+  setConfig(accountId: number, key: string, value: string | null): Promise<unknown>;
+  addTransportFromQr(accountId: number, qr: string): Promise<unknown>;
+}
+
+const VIDEO_EXTENSIONS = new Set([".mp4", ".mov", ".webm", ".m4v", ".mkv", ".avi", ".3gp"]);
+const AUDIO_EXTENSIONS = new Set([".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".aac", ".oga"]);
+const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".heic", ".heif", ".bmp"]);
+
+export function inferOutgoingViewtype(filePath: string, filename?: string): OutgoingFileViewtype {
+  try {
+    const head = readFileSync(filePath).subarray(0, 64);
+    const mime = detectSupportedImageMimeType(head);
+    if (mime === "image/gif") return "Gif";
+    if (mime) return "Image";
+  } catch {
+    // Fall back to extension-based detection if header cannot be read.
+  }
+
+  const ext = extname((filename && filename.trim()) || filePath).toLowerCase();
+  if (ext === ".gif") return "Gif";
+  if (IMAGE_EXTENSIONS.has(ext)) return "Image";
+  if (VIDEO_EXTENSIONS.has(ext)) return "Video";
+  if (AUDIO_EXTENSIONS.has(ext)) return "Audio";
+  return "File";
+}
+
+/**
+ * Ensures the Delta Chat bot account exists and is marked as a bot without
+ * clobbering an existing persisted `displayname` or `selfavatar`.
+ */
+export async function ensureDeltaChatAccount(
+  rpc: EnsureAccountRpc,
+  config: Pick<DeltaChatConfig, "accountUri" | "botName" | "avatarPath">,
+): Promise<number> {
+  const accounts = await rpc.getAllAccounts();
+  const accountId = accounts.length === 0 ? await rpc.addAccount() : accounts[0]!.id;
+
+  const info = await rpc.getAccountInfo(accountId);
+  const currentName = (await rpc.getConfig(accountId, "displayname"))?.trim();
+  const configPatch: Record<string, string | null> = currentName
+    ? { bot: "1" }
+    : { bot: "1", displayname: config.botName };
+
+  if (info.kind === "Unconfigured") {
+    if (!config.accountUri) {
+      throw new Error("Account is unconfigured and DC_ACCOUNT_URI is not set");
+    }
+    await rpc.batchSetConfig(accountId, configPatch);
+    await rpc.addTransportFromQr(accountId, config.accountUri);
+  } else {
+    await rpc.batchSetConfig(accountId, configPatch);
+  }
+
+  if (config.avatarPath && existsSync(config.avatarPath)) {
+    const currentAvatar = await rpc.getConfig(accountId, "selfavatar");
+    if (!currentAvatar) {
+      await rpc.setConfig(accountId, "selfavatar", config.avatarPath);
+    }
+  }
+
+  return accountId;
 }
 
 export class DeltaChatTransport implements BotMessenger {
@@ -95,6 +203,9 @@ export class DeltaChatTransport implements BotMessenger {
   readonly #refreshTimers = new Map<number, NodeJS.Timeout>();
   readonly #burstTimers = new Map<number, NodeJS.Timeout[]>();
   readonly #avatarSentChats = new Set<number>();
+  readonly #pendingDownloadMsgs = new Map<number, number>();
+  readonly #processedMsgIds = new Set<number>();
+  readonly #chatQueue = new Map<number, Promise<void>>();
   readonly #anchorStatePath: string;
   readonly #cachedAvatarPackPath: string;
   #accountId = 0;
@@ -180,38 +291,7 @@ export class DeltaChatTransport implements BotMessenger {
   }
 
   async #ensureAccount(): Promise<void> {
-    const accounts = await this.#dc.rpc.getAllAccounts();
-    let accountId: number;
-    if (accounts.length === 0) {
-      accountId = await this.#dc.rpc.addAccount();
-    } else {
-      accountId = accounts[0]!.id;
-    }
-    this.#accountId = accountId;
-
-    const info = await this.#dc.rpc.getAccountInfo(accountId);
-    if (info.kind === "Unconfigured") {
-      if (!this.#config.accountUri) {
-        throw new Error("Account is unconfigured and DC_ACCOUNT_URI is not set");
-      }
-      await this.#dc.rpc.batchSetConfig(accountId, {
-        bot: "1",
-        displayname: this.#config.botName,
-      });
-      await this.#dc.rpc.addTransportFromQr(accountId, this.#config.accountUri);
-    } else {
-      await this.#dc.rpc.batchSetConfig(accountId, {
-        bot: "1",
-        displayname: this.#config.botName,
-      });
-    }
-
-    if (this.#config.avatarPath && existsSync(this.#config.avatarPath)) {
-      const currentAvatar = await this.#dc.rpc.getConfig(accountId, "selfavatar");
-      if (!currentAvatar) {
-        await this.#dc.rpc.setConfig(accountId, "selfavatar", this.#config.avatarPath);
-      }
-    }
+    this.#accountId = await ensureDeltaChatAccount(this.#dc.rpc, this.#config);
   }
 
   async getInviteQr(): Promise<string> {
@@ -220,6 +300,15 @@ export class DeltaChatTransport implements BotMessenger {
 
   async getDisplayName(): Promise<string | null> {
     return this.#dc.rpc.getConfig(this.#accountId, "displayname");
+  }
+
+  async setDisplayName(name: string): Promise<void> {
+    if (!this.#accountId) return;
+    const trimmed = name.trim();
+    if (!trimmed) {
+      throw new Error("Display name cannot be empty");
+    }
+    await this.#dc.rpc.setConfig(this.#accountId, "displayname", trimmed);
   }
 
   async setStatus(status: string): Promise<void> {
@@ -241,6 +330,9 @@ export class DeltaChatTransport implements BotMessenger {
     const events = this.#dc.getContextEvents(this.#accountId);
     events.on("IncomingMsg", (ev) => {
       void this.#handleIncomingMsgId(ev.chatId, ev.msgId, handlers);
+    });
+    events.on("MsgsChanged", (ev) => {
+      void this.#handleMsgsChanged(ev.chatId, ev.msgId, handlers);
     });
     events.on("WebxdcStatusUpdate", (ev) => {
       this.#enqueueWebxdcEvent(ev.msgId, ev.statusUpdateSerial, handlers);
@@ -275,12 +367,12 @@ export class DeltaChatTransport implements BotMessenger {
       }
     }
 
-    // Process any fresh messages that arrived while the bot was offline.
-    const freshIds = await this.#dc.rpc.getFreshMsgs(this.#accountId);
+    // Process any fresh messages that arrived while the bot was offline (oldest first).
+    const freshIds = [...(await this.#dc.rpc.getFreshMsgs(this.#accountId))].reverse();
     for (const msgId of freshIds) {
       try {
         const msg = await this.#dc.rpc.getMessage(this.#accountId, msgId);
-        await this.#handleIncomingMsg(msg, handlers);
+        await this.#enqueueForChat(msg.chatId, () => this.#handleIncomingMsg(msg, handlers));
       } catch {
         // Ignore messages deleted before catch-up read.
       }
@@ -329,6 +421,30 @@ export class DeltaChatTransport implements BotMessenger {
       text: caption?.trim() ? caption.trim() : null,
       viewtype: "Gif",
       file: filePath,
+    });
+  }
+
+  async sendVoice(chatId: number, filePath: string, caption?: string): Promise<number> {
+    if (!existsSync(filePath)) throw new Error(`Voice file not found: ${filePath}`);
+    return this.#dc.rpc.sendMsg(this.#accountId, chatId, {
+      ...this.#emptyMessageData(),
+      text: caption?.trim() ? caption.trim() : null,
+      viewtype: "Voice",
+      file: filePath,
+    });
+  }
+
+  async sendFile(chatId: number, filePath: string, opts?: SendFileOptions): Promise<number> {
+    if (!existsSync(filePath)) throw new Error(`File not found: ${filePath}`);
+    const st = statSync(filePath);
+    if (!st.isFile()) throw new Error(`Path is not a regular file: ${filePath}`);
+    const viewtype = opts?.viewtype ?? inferOutgoingViewtype(filePath, opts?.filename);
+    return this.#dc.rpc.sendMsg(this.#accountId, chatId, {
+      ...this.#emptyMessageData(),
+      text: opts?.caption?.trim() ? opts.caption.trim() : null,
+      viewtype,
+      file: filePath,
+      filename: opts?.filename?.trim() ? opts.filename.trim() : null,
     });
   }
 
@@ -713,6 +829,91 @@ export class DeltaChatTransport implements BotMessenger {
     return addr;
   }
 
+  #enqueueForChat(chatId: number, work: () => Promise<void>): Promise<void> {
+    const prev = this.#chatQueue.get(chatId) ?? Promise.resolve();
+    const next = prev
+      .then(work)
+      .catch(() => {})
+      .finally(() => {
+        if (this.#chatQueue.get(chatId) === next) {
+          this.#chatQueue.delete(chatId);
+        }
+      });
+    this.#chatQueue.set(chatId, next);
+    return next;
+  }
+
+  #rememberProcessedMsg(msgId: number): boolean {
+    if (this.#processedMsgIds.has(msgId)) return false;
+    this.#processedMsgIds.add(msgId);
+    if (this.#processedMsgIds.size > 2000) {
+      const oldest = this.#processedMsgIds.values().next().value;
+      if (oldest !== undefined) this.#processedMsgIds.delete(oldest);
+    }
+    return true;
+  }
+
+  async #handleMsgsChanged(
+    chatId: number,
+    msgId: number,
+    handlers: DeltaChatHandlers,
+  ): Promise<void> {
+    if (this.#pendingDownloadMsgs.size === 0) return;
+    const now = Date.now();
+    // Expire stale downloads (> 5 min) so a stuck transfer never loops forever.
+    for (const [id, startedAt] of this.#pendingDownloadMsgs) {
+      if (now - startedAt > 5 * 60_000) {
+        this.#pendingDownloadMsgs.delete(id);
+      }
+    }
+    if (this.#pendingDownloadMsgs.size === 0) return;
+
+    let shouldScanFresh = false;
+    if (msgId > 0 && this.#pendingDownloadMsgs.has(msgId)) {
+      try {
+        const msg = await this.#dc.rpc.getMessage(this.#accountId, msgId);
+        if (msg.downloadState !== "Available" && msg.downloadState !== "InProgress") {
+          await this.#enqueueForChat(msg.chatId, () => this.#handleIncomingMsg(msg, handlers));
+        }
+        return;
+      } catch {
+        // Original pre-message was replaced by downloaded message(s).
+        this.#pendingDownloadMsgs.delete(msgId);
+        shouldScanFresh = true;
+      }
+    } else {
+      const pendingSnapshot = Array.from(this.#pendingDownloadMsgs.keys());
+      for (const pendingId of pendingSnapshot) {
+        try {
+          const msg = await this.#dc.rpc.getMessage(this.#accountId, pendingId);
+          if (msg.downloadState !== "Available" && msg.downloadState !== "InProgress") {
+            await this.#enqueueForChat(msg.chatId, () => this.#handleIncomingMsg(msg, handlers));
+          }
+        } catch {
+          this.#pendingDownloadMsgs.delete(pendingId);
+          shouldScanFresh = true;
+        }
+      }
+    }
+
+    if (!shouldScanFresh) return;
+    try {
+      const freshIds = [...(await this.#dc.rpc.getFreshMsgs(this.#accountId))].reverse();
+      for (const freshId of freshIds) {
+        if (this.#processedMsgIds.has(freshId) || this.#pendingDownloadMsgs.has(freshId)) continue;
+        try {
+          const msg = await this.#dc.rpc.getMessage(this.#accountId, freshId);
+          if (chatId > 0 && msg.chatId !== chatId) continue;
+          await this.#enqueueForChat(msg.chatId, () => this.#handleIncomingMsg(msg, handlers));
+        } catch {
+          // Ignore deleted or unreadable fresh messages.
+        }
+      }
+    } catch {
+      // Ignore catch-up errors on MsgsChanged.
+    }
+  }
+
   async #handleIncomingMsgId(
     chatId: number,
     msgId: number,
@@ -720,8 +921,8 @@ export class DeltaChatTransport implements BotMessenger {
   ): Promise<void> {
     try {
       const msg = await this.#dc.rpc.getMessage(this.#accountId, msgId);
-      if (msg.chatId !== chatId) return;
-      await this.#handleIncomingMsg(msg, handlers);
+      if (chatId > 0 && msg.chatId !== chatId) return;
+      await this.#enqueueForChat(msg.chatId, () => this.#handleIncomingMsg(msg, handlers));
     } catch {
       // Ignore unreadable message events.
     }
@@ -735,8 +936,45 @@ export class DeltaChatTransport implements BotMessenger {
     const senderAddr = await this.#isAuthorized1to1Chat(msg.chatId, msg.fromId);
     if (!senderAddr) return;
 
+    // Webxdc apps (ask cards, presence, config) have their own status-update protocol.
+    if (msg.viewType === "Webxdc") return;
+
     const text = msg.text.trim();
-    if (!text) return;
+    const isMediaView =
+      msg.viewType === "Image" ||
+      msg.viewType === "Gif" ||
+      msg.viewType === "Sticker" ||
+      msg.viewType === "Audio" ||
+      msg.viewType === "Voice" ||
+      msg.viewType === "Video" ||
+      msg.viewType === "File" ||
+      msg.viewType === "Vcard";
+    const hasMedia = isMediaView || Boolean(msg.file);
+
+    if (msg.downloadState === "Available") {
+      if (!this.#pendingDownloadMsgs.has(msg.id)) {
+        this.#pendingDownloadMsgs.set(msg.id, Date.now());
+        void this.sendPresence(msg.chatId, "working", "Downloading…", 10000).catch(() => {});
+        try {
+          await this.#dc.rpc.downloadFullMessage(this.#accountId, msg.id);
+        } catch {
+          this.#pendingDownloadMsgs.delete(msg.id);
+        }
+      }
+      return;
+    }
+    if (msg.downloadState === "InProgress") {
+      if (!this.#pendingDownloadMsgs.has(msg.id)) {
+        this.#pendingDownloadMsgs.set(msg.id, Date.now());
+      }
+      return;
+    }
+    this.#pendingDownloadMsgs.delete(msg.id);
+
+    const hasVcard = Boolean(msg.vcardContact);
+    if (!text && !hasMedia && !msg.hasLocation && !hasVcard) return;
+    if (!this.#rememberProcessedMsg(msg.id)) return;
+
     this.#latestUserMsgIdByChat.set(msg.chatId, msg.id);
 
     const avatarPackPath = this.#resolveAvatarPackPath();
@@ -744,14 +982,71 @@ export class DeltaChatTransport implements BotMessenger {
       void this.sendBotAvatarPack(msg.chatId, avatarPackPath).catch(() => {});
     }
 
-    await this.#dc.rpc.markseenMsgs(this.#accountId, [msg.id]);
-    await handlers.onTextMessage({
-      accountId: this.#accountId,
-      chatId: msg.chatId,
-      msgId: msg.id,
-      senderAddr,
-      text,
-    });
+    let location: { latitude: number; longitude: number } | undefined;
+    if (msg.hasLocation) {
+      try {
+        const begin = Math.max(0, msg.timestamp - 300);
+        const end = msg.timestamp + 300;
+        const locs = await this.#dc.rpc.getLocations(this.#accountId, msg.chatId, msg.fromId, begin, end);
+        const matched = locs.find((l) => l.msgId === msg.id);
+        if (matched) {
+          location = { latitude: matched.latitude, longitude: matched.longitude };
+        }
+      } catch {
+        // Best-effort location lookup.
+      }
+    }
+
+    const vcard = msg.vcardContact
+      ? { displayName: msg.vcardContact.displayName, addr: msg.vcardContact.addr }
+      : undefined;
+
+    const quoteText =
+      msg.quote && "text" in msg.quote && typeof msg.quote.text === "string" && msg.quote.text.trim()
+        ? msg.quote.text.trim().slice(0, 500)
+        : undefined;
+
+    const media: IncomingMedia | undefined = hasMedia
+      ? {
+          viewType: msg.viewType,
+          filePath: msg.file ?? null,
+          fileName: msg.fileName ?? null,
+          fileMime: msg.fileMime ?? null,
+          fileBytes: msg.fileBytes ?? 0,
+          durationMs: msg.duration ?? 0,
+          width: msg.dimensionsWidth ?? 0,
+          height: msg.dimensionsHeight ?? 0,
+          downloadState: msg.downloadState,
+        }
+      : undefined;
+
+    if (handlers.onMessage) {
+      await handlers.onMessage({
+        accountId: this.#accountId,
+        chatId: msg.chatId,
+        msgId: msg.id,
+        senderAddr,
+        text,
+        viewType: msg.viewType,
+        ...(media ? { media } : {}),
+        ...(quoteText ? { quoteText } : {}),
+        ...(location ? { location } : {}),
+        ...(vcard ? { vcard } : {}),
+      });
+      await this.#dc.rpc.markseenMsgs(this.#accountId, [msg.id]);
+      return;
+    }
+
+    if (text && handlers.onTextMessage) {
+      await handlers.onTextMessage({
+        accountId: this.#accountId,
+        chatId: msg.chatId,
+        msgId: msg.id,
+        senderAddr,
+        text,
+      });
+      await this.#dc.rpc.markseenMsgs(this.#accountId, [msg.id]);
+    }
   }
 
   async #isAuthorizedSingleChat(chatId: number): Promise<boolean> {

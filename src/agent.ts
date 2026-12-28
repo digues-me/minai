@@ -17,7 +17,9 @@ import {
   type Models,
 } from "@earendil-works/pi-ai";
 import {
+  AgentDoc,
   AssistantEntry,
+  configure,
   createRegistry,
   defineDoc,
   defineExtension,
@@ -28,6 +30,7 @@ import {
   Harness,
   hook,
   hookTask,
+  LiveDoc,
   section,
   ToolTask,
   UsageDoc,
@@ -42,7 +45,8 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { arr, bool, lit, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { AlwaysAllowStore, isAlwaysAllowSettingId } from "./approvals.ts";
 import {
   buildOpenApprovalSnapshot,
@@ -51,6 +55,7 @@ import {
   buildTerminalSnapshot,
   codePointLength,
   escapeControlAndBidi,
+  formatApprovalArgs,
   parseIncomingAction,
   type AskBatchAnswer,
   type AskSnapshot,
@@ -72,7 +77,16 @@ import {
   loadRoutines,
   type SchedulesState,
 } from "./modules/routines.ts";
-import type { BotMessenger } from "./deltachat.ts";
+import type { BotMessenger, IncomingMessage } from "./deltachat.ts";
+import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
+import {
+  buildImageMarker,
+  expandImagesInMessages,
+  formatBytes,
+  formatDurationMs,
+  stageIncomingFile,
+} from "./media.ts";
+import { parseVoiceReplyMode, type SpeechClient, type VoiceReplyMode } from "./speech.ts";
 import type { BotModule, BotModuleRuntime } from "./modules/types.ts";
 import type { RegisteredBotTool, ToolPolicyMeta } from "./tools.ts";
 
@@ -103,6 +117,16 @@ export type RecentNotification = {
   readonly text: string;
 };
 
+export type ModelCooldownScope = "provider" | "model";
+
+export type ModelCooldown = {
+  readonly until: number;
+  readonly category: RunFailureCategory;
+  readonly failedAt: number;
+  readonly strikes: number;
+  readonly scope: ModelCooldownScope;
+};
+
 export type BotState = {
   chats: Record<string, number>;
   chatByConversation: Record<string, number>;
@@ -117,6 +141,8 @@ export type BotState = {
   routineConversations?: Record<string, number>;
   recentNotificationsByChat?: Record<string, RecentNotification[]>;
   activeModel?: ModelRef;
+  voiceReplies?: VoiceReplyMode;
+  modelCooldowns?: Record<string, ModelCooldown>;
   fallbackAttemptsByRun?: Record<string, boolean>;
   routineErrorNoticeByDay?: Record<string, boolean>;
 };
@@ -138,6 +164,7 @@ export const BotStateDoc = defineDoc<BotState>({
     backgroundSpendByDay: {},
     routineConversations: {},
     recentNotificationsByChat: {},
+    modelCooldowns: {},
     fallbackAttemptsByRun: {},
     routineErrorNoticeByDay: {},
   }),
@@ -161,10 +188,17 @@ const AUTOMATED_BLOCKED_TOOL_NAMES = new Set([
   "remind",
   "react_to_message",
   "send_gif",
+  "send_file",
+  "send_voice",
+  "bash",
   "cancel_schedule",
   "open_bot_config",
   "update_workspace_doc",
 ]);
+
+const MAX_VOICE_DURATION_MS = 10 * 60 * 1000;
+const MAX_AUDIO_DURATION_MS = 15 * 60 * 1000;
+const MAX_IMAGE_BURST_ITEMS = 8;
 
 const MAX_CONCURRENT_BACKGROUND_RUNS = 2;
 
@@ -578,6 +612,231 @@ function sameModel(a: ModelRef | undefined, b: ModelRef | undefined): boolean {
   return a.provider === b.provider && a.modelId === b.modelId;
 }
 
+const MIN_COOLDOWN_MS = 30_000;
+const MAX_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
+const DEFAULT_COOLDOWN_MS: Partial<Record<RunFailureCategory, number>> = {
+  rate_limit: 2 * 60_000,
+  quota: 30 * 60_000,
+  auth: 15 * 60_000,
+  no_model: 5 * 60_000,
+};
+
+function providerCooldownKey(provider: string): string {
+  return `provider:${provider}`;
+}
+
+function modelCooldownKey(ref: ModelRef): string {
+  return `model:${ref.provider}/${ref.modelId}`;
+}
+
+function cooldownScopeForCategory(category: RunFailureCategory): ModelCooldownScope {
+  return category === "quota" || category === "auth" ? "provider" : "model";
+}
+
+function cooldownKeyForFailure(ref: ModelRef, category: RunFailureCategory): string {
+  return cooldownScopeForCategory(category) === "provider"
+    ? providerCooldownKey(ref.provider)
+    : modelCooldownKey(ref);
+}
+
+function clampCooldownMs(ms: number): number {
+  return Math.max(MIN_COOLDOWN_MS, Math.min(MAX_COOLDOWN_MS, Math.round(ms)));
+}
+
+function unitToMs(unit: string | undefined): number {
+  const u = (unit ?? "s").toLowerCase();
+  if (u === "ms") return 1;
+  if (u.startsWith("h")) return 3_600_000;
+  if (u.startsWith("m")) return 60_000;
+  return 1_000;
+}
+
+export function parseRetryAfterMs(detail: string | undefined, nowMs: number): number | null {
+  if (!detail) return null;
+
+  const retryHeader = detail.match(
+    /retry[- ]after[:=\s]+(\d+(?:\.\d+)?)\s*(ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)?\b/i,
+  );
+  if (retryHeader) {
+    const val = Number(retryHeader[1]);
+    if (Number.isFinite(val) && val > 0) {
+      return clampCooldownMs(val * unitToMs(retryHeader[2]));
+    }
+  }
+
+  const isoMatch = detail.match(
+    /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\b/,
+  );
+  if (isoMatch) {
+    const parsed = Date.parse(isoMatch[1]!);
+    if (Number.isFinite(parsed) && parsed > nowMs) {
+      return clampCooldownMs(parsed - nowMs);
+    }
+  }
+
+  const relPhrase = detail.match(
+    /(?:resets?|try again|available|wait|after|in)\s+(?:in\s+)?((?:\d+(?:\.\d+)?\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b[\s,]*(?:and\s+)?)+)/i,
+  );
+  if (relPhrase) {
+    let totalMs = 0;
+    const partRe = /(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b/gi;
+    let m: RegExpExecArray | null;
+    while ((m = partRe.exec(relPhrase[1]!)) !== null) {
+      const val = Number(m[1]);
+      if (Number.isFinite(val) && val > 0) {
+        totalMs += val * unitToMs(m[2]);
+      }
+    }
+    if (totalMs > 0) {
+      return clampCooldownMs(totalMs);
+    }
+  }
+
+  return null;
+}
+
+export function computeModelCooldown(
+  category: RunFailureCategory,
+  detail: string | undefined,
+  nowMs: number,
+  prior?: ModelCooldown,
+): ModelCooldown {
+  const strikes = (prior?.strikes ?? 0) + 1;
+  const parsedMs = parseRetryAfterMs(detail, nowMs);
+  const baseMs = DEFAULT_COOLDOWN_MS[category] ?? 5 * 60_000;
+  const durationMs =
+    parsedMs !== null
+      ? parsedMs
+      : Math.min(MAX_COOLDOWN_MS, baseMs * 2 ** Math.min(strikes - 1, 10));
+  return {
+    until: nowMs + durationMs,
+    category,
+    failedAt: nowMs,
+    strikes,
+    scope: cooldownScopeForCategory(category),
+  };
+}
+
+export function getActiveCooldown(
+  ref: ModelRef,
+  cooldowns: Readonly<Record<string, ModelCooldown>> | undefined,
+  nowMs: number,
+): ModelCooldown | undefined {
+  if (!cooldowns) return undefined;
+  const prov = cooldowns[providerCooldownKey(ref.provider)];
+  const mod = cooldowns[modelCooldownKey(ref)];
+  const activeProv = prov && prov.until > nowMs ? prov : undefined;
+  const activeMod = mod && mod.until > nowMs ? mod : undefined;
+  if (activeProv && activeMod) {
+    return activeProv.until >= activeMod.until ? activeProv : activeMod;
+  }
+  return activeProv ?? activeMod;
+}
+
+function clearCooldownsForModel(
+  cooldowns: Record<string, ModelCooldown> | undefined,
+  ref: ModelRef,
+): void {
+  if (!cooldowns) return;
+  delete cooldowns[modelCooldownKey(ref)];
+  delete cooldowns[providerCooldownKey(ref.provider)];
+}
+
+export function buildPreferenceChain(
+  preferred: ModelRef,
+  fallbackModels: readonly ModelRef[],
+  models: Models,
+): ModelRef[] {
+  if (fallbackModels.length === 0) {
+    return [preferred];
+  }
+  const chain: ModelRef[] = [];
+  const seen = new Set<string>();
+  for (const candidate of [preferred, ...fallbackModels]) {
+    const key = `${candidate.provider}/${candidate.modelId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (models.getModel(candidate.provider, candidate.modelId) !== undefined) {
+      chain.push(candidate);
+    }
+  }
+  return chain.length > 0 ? chain : [preferred];
+}
+
+export interface ModelSelectionResult {
+  readonly model: ModelRef | undefined;
+  readonly allInCooldown: boolean;
+  readonly earliestUntil?: number;
+}
+
+export function selectEffectiveModel(params: {
+  readonly preferred: ModelRef;
+  readonly fallbackModels: readonly ModelRef[];
+  readonly models: Models;
+  readonly cooldowns?: Readonly<Record<string, ModelCooldown>>;
+  readonly nowMs: number;
+  readonly allowAllCoolingFallback: boolean;
+  readonly exclude?: ModelRef;
+}): ModelSelectionResult {
+  const chain = buildPreferenceChain(params.preferred, params.fallbackModels, params.models);
+  let earliestUntil: number | undefined;
+  let soonestModel: ModelRef | undefined;
+
+  for (const candidate of chain) {
+    if (sameModel(candidate, params.exclude)) continue;
+    const active = getActiveCooldown(candidate, params.cooldowns, params.nowMs);
+    if (!active) {
+      return { model: candidate, allInCooldown: false };
+    }
+    if (earliestUntil === undefined || active.until < earliestUntil) {
+      earliestUntil = active.until;
+      soonestModel = candidate;
+    }
+  }
+
+  if (!params.allowAllCoolingFallback) {
+    return { model: undefined, allInCooldown: true, earliestUntil };
+  }
+
+  return {
+    model: soonestModel ?? chain[0] ?? params.preferred,
+    allInCooldown: true,
+    earliestUntil,
+  };
+}
+
+function formatRetryTime(untilMs: number, timeZone: string): string {
+  const safeTz = isValidTimeZone(timeZone) ? timeZone : "UTC";
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: safeTz,
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).formatToParts(new Date(untilMs));
+    const hour = parts.find((p) => p.type === "hour")?.value ?? "00";
+    const minute = parts.find((p) => p.type === "minute")?.value ?? "00";
+    return `${hour === "24" ? "00" : hour}:${minute}`;
+  } catch {
+    return new Date(untilMs).toISOString().slice(11, 16);
+  }
+}
+
+function formatCooldownLabel(cooldown: ModelCooldown, timeZone: string): string {
+  const untilStr = formatRetryTime(cooldown.until, timeZone);
+  if (cooldown.category === "auth") {
+    return `auth failed, retry after ${untilStr}`;
+  }
+  if (cooldown.category === "quota") {
+    return `usage limit, retry after ${untilStr}`;
+  }
+  if (cooldown.category === "rate_limit") {
+    return `rate limited, retry after ${untilStr}`;
+  }
+  return `unavailable, retry after ${untilStr}`;
+}
+
 function buildAgentSlashCommands(
   models: Models,
   modelPresets: readonly ModelPreset[],
@@ -727,6 +986,10 @@ export interface AskBotOptions {
   readonly timeZone?: string;
   readonly now?: () => number;
   readonly onReport?: (report: unknown) => void;
+  readonly speech?: SpeechClient;
+  readonly defaultVoiceReplyMode?: VoiceReplyMode;
+  readonly mediaBurstMs?: number;
+  readonly imageProcessor?: ImageProcessor;
 }
 
 export class AskBotAgent {
@@ -750,13 +1013,22 @@ export class AskBotAgent {
   readonly #blockedToolsForAutomation: readonly ToolRegistration[];
   readonly #workspaceDir?: string;
   readonly #approvals: AlwaysAllowStore;
-  readonly #botName: string;
+  readonly #getBotName: () => string;
   readonly #extraSlashCommands: readonly BotConfigCommand[];
   readonly #primaryChatId?: number;
+  readonly #speech?: SpeechClient;
+  readonly #defaultVoiceReplyMode: VoiceReplyMode;
+  readonly #mediaBurstMs: number;
+  readonly #setSharedVoiceMode: (mode: VoiceReplyMode) => void;
+  readonly #getSharedVoiceMode: () => VoiceReplyMode;
   readonly #stopCallbacks: Array<() => Promise<void>> = [];
   readonly #configInitInFlight = new Set<number>();
   readonly #syncInFlight = new Set<number>();
   readonly #lastSyncAtByChat = new Map<number, number>();
+  readonly #pendingImageBursts = new Map<
+    number,
+    { messages: IncomingMessage[]; timer: NodeJS.Timeout; context: Context }
+  >();
   #activeBackgroundRuns = 0;
 
   private constructor(
@@ -781,8 +1053,13 @@ export class AskBotAgent {
     approvals: AlwaysAllowStore,
     primaryChatId?: number,
     workspaceDir?: string,
-    botName = "Minai",
+    getBotName: () => string = () => "Minai",
     extraSlashCommands: readonly BotConfigCommand[] = [],
+    speech?: SpeechClient,
+    defaultVoiceReplyMode: VoiceReplyMode = "off",
+    mediaBurstMs = 1500,
+    getSharedVoiceMode: () => VoiceReplyMode = () => defaultVoiceReplyMode,
+    setSharedVoiceMode: (mode: VoiceReplyMode) => void = () => {},
   ) {
     this.#harness = harness;
     this.#models = models;
@@ -802,11 +1079,17 @@ export class AskBotAgent {
     this.#approvals = approvals;
     this.#primaryChatId = primaryChatId;
     this.#workspaceDir = workspaceDir;
-    this.#botName = botName;
+    this.#getBotName = getBotName;
     this.#extraSlashCommands = extraSlashCommands;
+    this.#speech = speech;
+    this.#defaultVoiceReplyMode = defaultVoiceReplyMode;
+    this.#mediaBurstMs = mediaBurstMs;
+    this.#getSharedVoiceMode = getSharedVoiceMode;
+    this.#setSharedVoiceMode = setSharedVoiceMode;
   }
 
   static async open(options: AskBotOptions, context: Context = BACKGROUND_CONTEXT): Promise<AskBotAgent> {
+    let currentBotName = options.botName?.trim() || "Minai";
     const askTimeoutMs = options.askTimeoutMs ?? 3_600_000;
     const maxReplyChars = options.maxReplyChars ?? 900;
     const maxTurns = options.maxTurns ?? 8;
@@ -834,6 +1117,11 @@ export class AskBotAgent {
       { now: nowFn },
     );
 
+    const defaultVoiceReplyMode: VoiceReplyMode = options.defaultVoiceReplyMode ?? "off";
+    const hasVoiceModule = (options.modules ?? []).some((m) => m.name === "voice");
+    let sharedVoiceReplyMode: VoiceReplyMode = defaultVoiceReplyMode;
+    const inboxDir = options.workspaceDir ? join(options.workspaceDir, "inbox") : undefined;
+
     const buildModelConfigSettings = (activeModel: ModelRef): BotConfigSetting[] => {
       const settings: BotConfigSetting[] = [];
       if (modelPresets.length >= 2) {
@@ -849,6 +1137,15 @@ export class AskBotAgent {
           kind: "select",
           value: activeValue,
           options: optionsList,
+        });
+      }
+      if (options.speech && hasVoiceModule) {
+        settings.push({
+          id: "voice_replies",
+          label: "Voice replies",
+          kind: "select",
+          value: sharedVoiceReplyMode,
+          options: ["mirror", "always", "off"],
         });
       }
       settings.push(...approvals.toBotConfigSettings(8 - settings.length));
@@ -1145,6 +1442,82 @@ export class AskBotAgent {
       },
     });
 
+    const SetBotNameParams = obj({
+      name: str(),
+    });
+    const setBotNameTool = defineTool({
+      name: "set_bot_name",
+      description:
+        "Change the bot's Delta Chat display name persistently and update open settings cards.",
+      parameters: SetBotNameParams,
+      replay: "safe",
+      execute: async (args: Static<typeof SetBotNameParams>, _api, ctx) => {
+        if (!options.messenger.setDisplayName) {
+          return { output: [{ type: "text", text: "Error: renaming the bot is not supported by this transport." }], isError: true };
+        }
+        const trimmed = args.name.trim();
+        if (!trimmed) {
+          return { output: [{ type: "text", text: "Error: bot name cannot be empty." }], isError: true };
+        }
+        if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+          return { output: [{ type: "text", text: "Error: bot name cannot contain control characters or newlines." }], isError: true };
+        }
+        if (Array.from(trimmed).length > 64) {
+          return { output: [{ type: "text", text: "Error: bot name must be 64 characters or fewer." }], isError: true };
+        }
+        try {
+          await options.messenger.setDisplayName(trimmed);
+        } catch (err) {
+          return { output: [{ type: "text", text: `Error: failed to update display name: ${String(err)}` }], isError: true };
+        }
+        let persistedName = trimmed;
+        if (options.messenger.getDisplayName) {
+          try {
+            const live = (await options.messenger.getDisplayName())?.trim();
+            if (live) persistedName = live;
+          } catch {
+            // Fall back to the written value if readback fails.
+          }
+        }
+        currentBotName = persistedName;
+
+        if (options.workspaceDir && options.messenger.sendBotConfigUpdate) {
+          const state = await getHarness().snapshot(BotStateDoc, ctx);
+          const activeModel = state?.activeModel ?? options.model;
+          const desiredTitle = `${currentBotName} settings`;
+          const openCfgs = Object.values(state?.configCardsByMsgId ?? {}).filter(
+            (c) => c.snapshot.state === "open",
+          );
+          for (const cfgCard of openCfgs) {
+            if (cfgCard.snapshot.title === desiredTitle) continue;
+            const updatedSnap = buildWorkspaceConfigSnapshot(options.workspaceDir, {
+              seq: cfgCard.snapshot.seq + 1,
+              title: desiredTitle,
+              settings: buildModelConfigSettings(activeModel),
+              commands: buildSlashCommands(),
+            });
+            try {
+              await options.messenger.sendBotConfigUpdate(cfgCard.chatId, cfgCard.msgId, updatedSnap);
+            } catch {
+              continue;
+            }
+            await getHarness().commit(async (tx) => {
+              const doc = await tx.doc(BotStateDoc);
+              const current = doc.configCardsByMsgId?.[String(cfgCard.msgId)];
+              if (current && current.snapshot.seq === cfgCard.snapshot.seq) {
+                doc.configCardsByMsgId[String(cfgCard.msgId)] = {
+                  chatId: cfgCard.chatId,
+                  msgId: cfgCard.msgId,
+                  snapshot: updatedSnap,
+                };
+              }
+            }, ctx);
+          }
+        }
+        return { output: [{ type: "text", text: JSON.stringify({ ok: true, name: currentBotName }) }] };
+      },
+    });
+
     const openBotConfigTool = defineTool({
       name: "open_bot_config",
       description:
@@ -1163,7 +1536,7 @@ export class AskBotAgent {
         const activeModel = state?.activeModel ?? options.model;
         const snap = buildWorkspaceConfigSnapshot(options.workspaceDir, {
           seq: 1,
-          title: `${options.botName ?? "Minai"} settings`,
+          title: `${currentBotName} settings`,
           settings: buildModelConfigSettings(activeModel),
           commands: buildSlashCommands(),
         });
@@ -1214,7 +1587,17 @@ export class AskBotAgent {
       replay: "safe",
       execute: async (_args, _api, ctx) => {
         const state = await getHarness().snapshot(BotStateDoc, ctx);
-        const active = state?.activeModel ?? options.model;
+        const nowMs = nowFn();
+        const preferred = state?.activeModel ?? options.model;
+        const picked = selectEffectiveModel({
+          preferred,
+          fallbackModels,
+          models: options.models,
+          cooldowns: state?.modelCooldowns,
+          nowMs,
+          allowAllCoolingFallback: true,
+        });
+        const active = picked.model ?? preferred;
         return {
           output: [
             {
@@ -1225,12 +1608,21 @@ export class AskBotAgent {
                   provider: active.provider,
                   modelId: active.modelId,
                 },
-                presets: modelPresets.map((p) => ({
-                  alias: p.alias,
-                  provider: p.provider,
-                  modelId: p.modelId,
-                  available: options.models.getModel(p.provider, p.modelId) !== undefined,
-                })),
+                preferred: {
+                  alias: formatModelLabel(preferred),
+                  provider: preferred.provider,
+                  modelId: preferred.modelId,
+                },
+                presets: modelPresets.map((p) => {
+                  const cd = getActiveCooldown(p, state?.modelCooldowns, nowMs);
+                  return {
+                    alias: p.alias,
+                    provider: p.provider,
+                    modelId: p.modelId,
+                    available: options.models.getModel(p.provider, p.modelId) !== undefined,
+                    ...(cd ? { cooldownCategory: cd.category, cooldownUntil: new Date(cd.until).toISOString() } : {}),
+                  };
+                }),
                 fallbacks: fallbackModels.map((m) => ({
                   alias: formatModelLabel(m),
                   provider: m.provider,
@@ -1274,6 +1666,7 @@ export class AskBotAgent {
         await harness.commit(async (tx) => {
           const doc = await tx.doc(BotStateDoc);
           doc.activeModel = resolved.ref;
+          clearCooldownsForModel(doc.modelCooldowns, resolved.ref);
         }, ctx);
 
         const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
@@ -1364,6 +1757,9 @@ export class AskBotAgent {
     const hasSetBotAvatarTool =
       options.tools.some((t) => t.tool.name === "set_bot_avatar_pack") ||
       modules.some((m) => "set_bot_avatar_pack" in m.policies);
+    const hasSetBotNameTool =
+      options.tools.some((t) => t.tool.name === "set_bot_name") ||
+      modules.some((m) => "set_bot_name" in m.policies);
     const hasOpenBotConfigTool =
       options.tools.some((t) => t.tool.name === "open_bot_config") ||
       modules.some((m) => "open_bot_config" in m.policies);
@@ -1379,11 +1775,15 @@ export class AskBotAgent {
     const builtInTools = [
       askUserTool,
       ...(hasSetBotAvatarTool ? [] : [setBotAvatarPackTool]),
+      ...(hasSetBotNameTool ? [] : [setBotNameTool]),
       ...(hasOpenBotConfigTool || !options.workspaceDir ? [] : [openBotConfigTool]),
       ...(hasListModelsTool ? [] : [listModelsTool]),
       ...(hasSetModelTool ? [] : [setModelTool]),
       ...(hasUpdateWorkspaceDocTool || !options.workspaceDir ? [] : [updateWorkspaceDocTool]),
     ];
+    if (!hasSetBotNameTool) {
+      policyByTool.set("set_bot_name", { risk: "read" });
+    }
     if (!hasListModelsTool) {
       policyByTool.set("list_models", { risk: "read" });
     }
@@ -1433,6 +1833,19 @@ export class AskBotAgent {
       },
       { tag: false },
     );
+    const attachmentsSection = section(
+      "incoming-attachments",
+      () =>
+        inboxDir
+          ? [
+              "Incoming attachments:",
+              `- All incoming files from chat are saved in \`${inboxDir}\` and referenced in the user message with their full path.`,
+              "- Images, stickers, and GIFs from recent turns are attached inline when your active model supports vision.",
+              "- For any other saved file (PDF, video, CSV, zip, docx, code, logs, or older images), use `read` or `bash` to inspect it directly.",
+            ].join("\n")
+          : undefined,
+      { tag: false },
+    );
     const coreExtension = defineExtension({
       name: "askbot.core",
       tools: [...builtInTools, ...options.tools.map((t) => t.tool)],
@@ -1440,9 +1853,24 @@ export class AskBotAgent {
       sections: [
         ...(hasIdentityModule ? [] : [section("rules", () => rulesText, { tag: false })]),
         recentNotificationsSection,
+        attachmentsSection,
       ],
       hooks: [
         hook(GenerationTask, {
+          beforeRequest: async (request, api, ctx) => {
+            if (!inboxDir) return undefined;
+            const agentState = await api.agent(ctx);
+            const activeModel = agentState.model
+              ? api.models.getModel(agentState.model.provider, agentState.model.modelId)
+              : undefined;
+            const expanded = await expandImagesInMessages(request.messages, {
+              inboxDir,
+              model: activeModel,
+              imageProcessor: options.imageProcessor,
+            });
+            if (expanded === request.messages) return undefined;
+            return { messages: expanded };
+          },
           onYield: async (answer, api, ctx) => {
             const text = extractAssistantText(answer);
             if (Array.from(text).length <= maxReplyChars) return undefined;
@@ -1463,6 +1891,21 @@ export class AskBotAgent {
             };
           },
           onRunEnd: async (end, api) => {
+            if (end.kind === "answered") {
+              const state = await api.snapshot(BotStateDoc, BACKGROUND_CONTEXT);
+              if (!state?.modelCooldowns || Object.keys(state.modelCooldowns).length === 0) {
+                return;
+              }
+              const harness = getHarness();
+              await harness.commit(async (tx) => {
+                const doc = await tx.doc(BotStateDoc);
+                if (!doc.modelCooldowns || Object.keys(doc.modelCooldowns).length === 0) return;
+                const agentDoc = await tx.doc(AgentDoc, api.conversationId);
+                const usedModel = agentDoc.model ?? doc.activeModel ?? options.model;
+                clearCooldownsForModel(doc.modelCooldowns, usedModel);
+              }, BACKGROUND_CONTEXT);
+              return;
+            }
             if (end.kind !== "unanswered") return;
             const state = await api.snapshot(BotStateDoc, BACKGROUND_CONTEXT);
             const chatId = state?.chatByConversation[api.conversationId];
@@ -1477,44 +1920,106 @@ export class AskBotAgent {
             const classified = classifyRunFailure(end.reason, end.detail);
             const isInteractiveChat = state?.chats[String(chatId)] === api.conversationId;
 
-            if (!isInteractiveChat) {
-              console.error(
-                `[routine-failure] conv=${api.conversationId} category=${classified.category} reason=${end.reason}: ${classified.userMessage}`,
-              );
-              await options.messenger.sendPresence?.(chatId, "idle");
-              return;
-            }
-
-            // Bounded 1-hop automatic fallback for interactive chat on quota/auth/rate-limit/no_model.
-            const runKey = String(end.first ?? end.taskId);
-            const alreadyTriedFallback = Boolean(state?.fallbackAttemptsByRun?.[runKey]);
-            if (classified.fallbackEligible && !alreadyTriedFallback && fallbackModels.length > 0) {
+            if (classified.fallbackEligible) {
               const harness = getHarness();
               const conv = await harness.conversation(api.conversationId, BACKGROUND_CONTEXT);
-              const convAgent = conv ? await conv.agent(BACKGROUND_CONTEXT) : undefined;
-              const currentModel = convAgent?.model ?? state?.activeModel ?? options.model;
-              const nextModel = fallbackModels.find(
-                (candidate) =>
-                  !sameModel(candidate, currentModel) &&
-                  options.models.getModel(candidate.provider, candidate.modelId) !== undefined,
-              );
+              const nowMs = nowFn();
 
-              if (conv && nextModel) {
-                await harness.commit(async (tx) => {
-                  const doc = await tx.doc(BotStateDoc);
-                  if (!doc.fallbackAttemptsByRun) doc.fallbackAttemptsByRun = {};
-                  const keys = Object.keys(doc.fallbackAttemptsByRun);
-                  if (keys.length >= 100) {
-                    for (const oldKey of keys.slice(0, keys.length - 50)) {
-                      delete doc.fallbackAttemptsByRun[oldKey];
-                    }
+              type FallbackCommitResult =
+                | { readonly kind: "routine" }
+                | {
+                    readonly kind: "switched";
+                    readonly currentModel: ModelRef;
+                    readonly nextModel: ModelRef;
+                    readonly preferred: ModelRef;
+                    readonly cooldown: ModelCooldown;
                   }
-                  doc.fallbackAttemptsByRun[runKey] = true;
-                  doc.activeModel = nextModel;
-                }, BACKGROUND_CONTEXT);
+                | {
+                    readonly kind: "exhausted";
+                    readonly superseded: boolean;
+                    readonly earliestUntil?: number;
+                  };
 
-                await conv.configure({ model: nextModel }, BACKGROUND_CONTEXT);
+              const result = await harness.commit<FallbackCommitResult>(async (tx) => {
+                const doc = await tx.doc(BotStateDoc);
+                const agentDoc = await tx.doc(AgentDoc, api.conversationId);
+                const liveDoc = await tx.doc(LiveDoc, api.conversationId);
+                const rawCurrent = agentDoc.model ?? doc.activeModel ?? options.model;
+                const currentModel: ModelRef = {
+                  provider: rawCurrent.provider,
+                  modelId: rawCurrent.modelId,
+                };
+                const key = cooldownKeyForFailure(currentModel, classified.category);
+                if (!doc.modelCooldowns) doc.modelCooldowns = {};
+                const priorCooldown = doc.modelCooldowns[key]
+                  ? { ...doc.modelCooldowns[key]! }
+                  : undefined;
+                const cooldown = computeModelCooldown(
+                  classified.category,
+                  end.detail,
+                  nowMs,
+                  priorCooldown,
+                );
+                doc.modelCooldowns[key] = cooldown;
 
+                if (!isInteractiveChat) {
+                  return { kind: "routine" };
+                }
+
+                const superseded =
+                  liveDoc.run !== undefined ||
+                  (liveDoc.runFailure !== undefined && liveDoc.runFailure.taskId !== end.taskId);
+                const rawPreferred = doc.activeModel ?? options.model;
+                const preferred: ModelRef = {
+                  provider: rawPreferred.provider,
+                  modelId: rawPreferred.modelId,
+                };
+                const picked =
+                  fallbackModels.length > 0
+                    ? selectEffectiveModel({
+                        preferred,
+                        fallbackModels,
+                        models: options.models,
+                        cooldowns: doc.modelCooldowns,
+                        nowMs,
+                        allowAllCoolingFallback: false,
+                        exclude: currentModel,
+                      })
+                    : { model: undefined, allInCooldown: true, earliestUntil: cooldown.until };
+
+                if (!superseded && conv && picked.model) {
+                  const nextModel: ModelRef = {
+                    provider: picked.model.provider,
+                    modelId: picked.model.modelId,
+                  };
+                  await configure(tx, api.conversationId, { model: nextModel });
+                  try {
+                    await conv.admit(tx, { type: "continue" });
+                    return {
+                      kind: "switched",
+                      currentModel,
+                      nextModel,
+                      preferred,
+                      cooldown,
+                    };
+                  } catch {
+                    await configure(tx, api.conversationId, { model: currentModel });
+                    return { kind: "exhausted", superseded: true, earliestUntil: picked.earliestUntil };
+                  }
+                }
+
+                return { kind: "exhausted", superseded, earliestUntil: picked.earliestUntil };
+              }, BACKGROUND_CONTEXT);
+
+              if (result.kind === "routine") {
+                console.error(
+                  `[routine-failure] conv=${api.conversationId} category=${classified.category} reason=${end.reason}: ${classified.userMessage}`,
+                );
+                await options.messenger.sendPresence?.(chatId, "idle");
+                return;
+              }
+
+              if (result.kind === "switched") {
                 // Best-effort refresh of open /config cards in this chat.
                 if (options.workspaceDir && options.messenger.sendBotConfigUpdate) {
                   const latestState = await harness.snapshot(BotStateDoc, BACKGROUND_CONTEXT);
@@ -1525,8 +2030,8 @@ export class AskBotAgent {
                     const updatedSnap = buildWorkspaceConfigSnapshot(options.workspaceDir, {
                       seq: cfgCard.snapshot.seq + 1,
                       title: cfgCard.snapshot.title,
-                      notice: `Switched model to ${formatModelLabel(nextModel)}`,
-                      settings: buildModelConfigSettings(nextModel),
+                      notice: `Temporarily using ${formatModelLabel(result.nextModel)}`,
+                      settings: buildModelConfigSettings(result.nextModel),
                       commands: buildSlashCommands(),
                     });
                     await options.messenger
@@ -1545,26 +2050,49 @@ export class AskBotAgent {
                   }
                 }
 
-                const reasonNote =
-                  classified.category === "quota"
-                    ? "usage limit reached"
-                    : classified.category === "auth"
-                      ? "authentication failed"
-                      : classified.category === "rate_limit"
-                        ? "rate limit reached"
-                        : "model unavailable";
-                await options.messenger.sendText(
-                  chatId,
-                  `Switched to ${formatModelLabel(nextModel)} because ${formatModelLabel(currentModel)} failed (${reasonNote}). Retrying… (Use /model ${formatModelLabel(currentModel)} to switch back.)`,
-                );
-                await options.messenger.sendPresence?.(chatId, "thinking", "Retrying…", 10000);
-                try {
-                  await conv.submit({ type: "continue" }, BACKGROUND_CONTEXT);
-                } catch {
-                  // Conversation may already be busy with a newer message; activeModel is already switched.
+                if (result.cooldown.strikes === 1) {
+                  const reasonNote =
+                    classified.category === "quota"
+                      ? "usage limit reached"
+                      : classified.category === "auth"
+                        ? "authentication failed"
+                        : classified.category === "rate_limit"
+                          ? "rate limit reached"
+                          : "model unavailable";
+                  const retryAt = formatRetryTime(result.cooldown.until, timeZone);
+                  await options.messenger.sendText(
+                    chatId,
+                    `Switched to ${formatModelLabel(result.nextModel)} because ${formatModelLabel(result.currentModel)} failed (${reasonNote}). Retrying… (Will retry ${formatModelLabel(result.preferred)} after ${retryAt}, or use /model ${formatModelLabel(result.preferred)}.)`,
+                  );
                 }
+                await options.messenger.sendPresence?.(chatId, "thinking", "Retrying…", 10000);
                 return;
               }
+
+              if (result.superseded) {
+                return;
+              }
+
+              const retryNote =
+                result.earliestUntil !== undefined
+                  ? `\nWill retry automatically after ${formatRetryTime(result.earliestUntil, timeZone)}.`
+                  : "";
+              const switchHint =
+                modelPresets.length > 1 ? "\nUse /model to switch models." : "";
+              await options.messenger.sendText(
+                chatId,
+                `${classified.userMessage}${retryNote}${switchHint}`,
+              );
+              await options.messenger.sendPresence?.(chatId, "error", classified.presenceLabel, 6000);
+              return;
+            }
+
+            if (!isInteractiveChat) {
+              console.error(
+                `[routine-failure] conv=${api.conversationId} category=${classified.category} reason=${end.reason}: ${classified.userMessage}`,
+              );
+              await options.messenger.sendPresence?.(chatId, "idle");
+              return;
             }
 
             const switchHint =
@@ -1678,7 +2206,7 @@ export class AskBotAgent {
                   ? policy.formatApproval(argsObj)
                   : {
                       prompt: `Run tool "${call.name}"?`,
-                      details: JSON.stringify(argsObj, null, 2),
+                      details: formatApprovalArgs(argsObj),
                     };
 
                 const safePrompt = escapeControlAndBidi(formatted.prompt);
@@ -1695,15 +2223,10 @@ export class AskBotAgent {
                   Array.from(rawCardTitle || call.name)
                     .slice(0, 80)
                     .join("") || call.name;
-                let detailsText = safeDetails;
-                if (codePointLength(detailsText.trim()) > 500) {
-                  // Never silently truncate approval arguments: send full details first.
-                  await options.messenger.sendText(
-                    chatId,
-                    `Full details for "${cardTitle}":\n\n${detailsText}`,
-                  );
-                  detailsText = "Full details sent in the message above.";
-                }
+                const isOverflow = codePointLength(safeDetails.trim()) > 500;
+                const detailsText = isOverflow
+                  ? "Full details in the message above."
+                  : safeDetails;
 
                 const built = buildOpenApprovalSnapshot({
                   title: cardTitle,
@@ -1713,6 +2236,19 @@ export class AskBotAgent {
                 });
                 if (!built.ok) {
                   return { block: `Cannot build valid approval card: ${built.error}` };
+                }
+
+                if (isOverflow) {
+                  // Never silently truncate approval arguments: send full details first.
+                  const trimmedPrompt = safePrompt.trim();
+                  const header =
+                    trimmedPrompt && trimmedPrompt !== cardTitle
+                      ? `${cardTitle} — ${trimmedPrompt}`
+                      : cardTitle;
+                  await options.messenger.sendText(
+                    chatId,
+                    `${header}\n\n${safeDetails}`,
+                  );
                 }
 
                 const msgId = await options.messenger.sendAskCard(chatId, signalKey, built.snapshot);
@@ -1838,12 +2374,29 @@ export class AskBotAgent {
       options.storage ??
       (await openNodeSqliteStorage(options.sqlitePath ?? "./data/bot.sqlite"));
 
+    const nodeEnv = options.workspaceDir
+      ? new NodeExecutionEnv({
+          cwd: resolve(options.workspaceDir),
+          shellEnv: {
+            PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+            ...(process.env.HOME ? { HOME: process.env.HOME } : {}),
+            ...(process.env.USER ? { USER: process.env.USER } : {}),
+            ...(process.env.LANG ? { LANG: process.env.LANG } : {}),
+            ...(process.env.LC_ALL ? { LC_ALL: process.env.LC_ALL } : {}),
+            ...(process.env.TERM ? { TERM: process.env.TERM } : {}),
+            ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}),
+            TZ: timeZone,
+          },
+        })
+      : undefined;
+
     const harness = await Harness.open(
       storage,
       {
         models: options.models,
         registry,
         now: options.now,
+        ...(nodeEnv ? { env: () => nodeEnv } : {}),
         onReport: options.onReport ?? ((report) => {
           console.error("[askbot.report]", report);
         }),
@@ -1865,6 +2418,11 @@ export class AskBotAgent {
       AUTOMATED_BLOCKED_TOOL_NAMES.has(t.name),
     );
 
+    const initialState = await harness.snapshot(BotStateDoc, context);
+    if (initialState?.voiceReplies) {
+      sharedVoiceReplyMode = initialState.voiceReplies;
+    }
+
     return new AskBotAgent(
       harness,
       options.models,
@@ -1884,8 +2442,15 @@ export class AskBotAgent {
       approvals,
       options.primaryChatId,
       options.workspaceDir,
-      options.botName ?? "Minai",
+      () => currentBotName,
       options.slashCommands ?? [],
+      options.speech,
+      defaultVoiceReplyMode,
+      options.mediaBurstMs ?? 1500,
+      () => sharedVoiceReplyMode,
+      (mode) => {
+        sharedVoiceReplyMode = mode;
+      },
     );
   }
 
@@ -2067,13 +2632,14 @@ export class AskBotAgent {
     if (openCfgs.length === 0) return;
 
     const desiredCommandsJson = JSON.stringify(sanitizeBotConfigCommands(commands));
+    const desiredTitle = `${this.#getBotName()} settings`;
 
     for (const cfgCard of openCfgs) {
       const existingCommandsJson = JSON.stringify(cfgCard.snapshot.commands ?? []);
-      if (existingCommandsJson === desiredCommandsJson) continue;
+      if (existingCommandsJson === desiredCommandsJson && cfgCard.snapshot.title === desiredTitle) continue;
       const updatedSnap = buildWorkspaceConfigSnapshot(this.#workspaceDir, {
         seq: cfgCard.snapshot.seq + 1,
-        title: cfgCard.snapshot.title,
+        title: desiredTitle,
         settings: this.#buildConfigSettings(activeModel),
         commands,
       });
@@ -2098,6 +2664,10 @@ export class AskBotAgent {
   }
 
   async close(context: Context = BACKGROUND_CONTEXT): Promise<void> {
+    const pendingChatIds = Array.from(this.#pendingImageBursts.keys());
+    for (const chatId of pendingChatIds) {
+      await this.#flushPendingImageBurst(chatId).catch(() => {});
+    }
     for (const stop of this.#stopCallbacks.splice(0)) {
       try {
         await stop();
@@ -2106,6 +2676,13 @@ export class AskBotAgent {
       }
     }
     await this.#harness.close(context);
+  }
+
+  async getVoiceReplyMode(context: Context = BACKGROUND_CONTEXT): Promise<VoiceReplyMode> {
+    const state = await this.#harness.snapshot(BotStateDoc, context);
+    const mode = state?.voiceReplies ?? this.#defaultVoiceReplyMode;
+    this.#setSharedVoiceMode(mode);
+    return mode;
   }
 
   async #cleanupRoutineConversation(
@@ -2155,7 +2732,18 @@ export class AskBotAgent {
 
     this.#activeBackgroundRuns += 1;
     try {
-      const desiredModel = params.model ?? state?.activeModel ?? this.#model;
+      const preferredModel = state?.activeModel ?? this.#model;
+      const desiredModel =
+        params.model ??
+        selectEffectiveModel({
+          preferred: preferredModel,
+          fallbackModels: this.#fallbackModels,
+          models: this.#models,
+          cooldowns: state?.modelCooldowns,
+          nowMs: this.#now(),
+          allowAllCoolingFallback: true,
+        }).model ??
+        preferredModel;
       const effectiveMaxTurns = Math.max(1, Math.min(params.maxTurns, this.#maxTurns));
 
       // Reuse a single persistent conversation per routineId to prevent SQLite leaks
@@ -2357,6 +2945,15 @@ export class AskBotAgent {
         options: optionsList,
       });
     }
+    if (this.#speech && this.#modules.some((m) => m.name === "voice")) {
+      settings.push({
+        id: "voice_replies",
+        label: "Voice replies",
+        kind: "select",
+        value: this.#getSharedVoiceMode(),
+        options: ["mirror", "always", "off"],
+      });
+    }
     settings.push(...this.#approvals.toBotConfigSettings(8 - settings.length));
     return settings;
   }
@@ -2430,6 +3027,7 @@ export class AskBotAgent {
     await this.#harness.commit(async (tx) => {
       const doc = await tx.doc(BotStateDoc);
       doc.activeModel = nextModel;
+      clearCooldownsForModel(doc.modelCooldowns, nextModel);
     }, context);
 
     const state = await this.#harness.snapshot(BotStateDoc, context);
@@ -2489,7 +3087,7 @@ export class AskBotAgent {
     }
     const snap = buildWorkspaceConfigSnapshot(this.#workspaceDir, {
       seq: 1,
-      title: `${this.#botName} settings`,
+      title: `${this.#getBotName()} settings`,
       settings: this.#buildConfigSettings(activeModel),
       commands: this.#buildSlashCommands(),
     });
@@ -2505,6 +3103,277 @@ export class AskBotAgent {
     return cfgMsgId;
   }
 
+  async #flushPendingImageBurst(chatId: number): Promise<void> {
+    const burst = this.#pendingImageBursts.get(chatId);
+    if (!burst) return;
+    clearTimeout(burst.timer);
+    this.#pendingImageBursts.delete(chatId);
+    await this.#processIncomingBatch(chatId, burst.messages, burst.context);
+  }
+
+  async handleIncomingMessage(
+    msg: IncomingMessage,
+    context: Context = BACKGROUND_CONTEXT,
+  ): Promise<void> {
+    const isSlashCommand = !msg.media && msg.text.trim().startsWith("/");
+    const isPlainText =
+      isSlashCommand ||
+      (!msg.media &&
+        !msg.quoteText &&
+        !msg.location &&
+        !msg.vcard &&
+        msg.viewType === "Text");
+    if (isPlainText) {
+      await this.#flushPendingImageBurst(msg.chatId);
+      await this.handleIncomingText(msg.chatId, msg.msgId, msg.text, context);
+      return;
+    }
+
+    const canBurst =
+      this.#mediaBurstMs > 0 &&
+      msg.media?.viewType === "Image" &&
+      msg.media.downloadState === "Done" &&
+      Boolean(msg.media.filePath);
+
+    if (canBurst) {
+      const existing = this.#pendingImageBursts.get(msg.chatId);
+      if (existing) {
+        clearTimeout(existing.timer);
+        existing.messages.push(msg);
+        if (existing.messages.length >= MAX_IMAGE_BURST_ITEMS) {
+          this.#pendingImageBursts.delete(msg.chatId);
+          await this.#processIncomingBatch(msg.chatId, existing.messages, context);
+          return;
+        }
+        existing.timer = setTimeout(() => {
+          void this.#flushPendingImageBurst(msg.chatId).catch(() => {});
+        }, this.#mediaBurstMs);
+        existing.timer.unref();
+        return;
+      }
+
+      const timer = setTimeout(() => {
+        void this.#flushPendingImageBurst(msg.chatId).catch(() => {});
+      }, this.#mediaBurstMs);
+      timer.unref();
+      this.#pendingImageBursts.set(msg.chatId, { messages: [msg], timer, context });
+      return;
+    }
+
+    await this.#flushPendingImageBurst(msg.chatId);
+    await this.#processIncomingBatch(msg.chatId, [msg], context);
+  }
+
+  async #processIncomingBatch(
+    chatId: number,
+    batch: readonly IncomingMessage[],
+    context: Context,
+  ): Promise<void> {
+    if (batch.length === 0) return;
+    const firstMsgId = batch[0]!.msgId;
+    const inboxDir = this.#workspaceDir ? join(this.#workspaceDir, "inbox") : undefined;
+
+    const parts: string[] = [];
+    let onlyDownloadFailure = true;
+
+    for (const msg of batch) {
+      const msgLines: string[] = [];
+      if (msg.quoteText) {
+        msgLines.push(`[Quoted message]: ${msg.quoteText}`);
+      }
+      if (msg.vcard) {
+        msgLines.push(`[Contact card: ${msg.vcard.displayName} <${msg.vcard.addr}>]`);
+      }
+      if (msg.location) {
+        msgLines.push(`[Location: ${msg.location.latitude}, ${msg.location.longitude}]`);
+      }
+
+      const media = msg.media;
+      if (media) {
+        if (media.downloadState === "Failure" || media.downloadState === "Undecipherable") {
+          msgLines.push(`[Attachment (${media.viewType}) failed to download: ${media.downloadState}]`);
+        } else {
+          onlyDownloadFailure = false;
+          if (media.filePath && inboxDir) {
+            try {
+              const staged = stageIncomingFile(inboxDir, msg.msgId, media.filePath, {
+                fileName: media.fileName,
+                nowMs: this.#now(),
+              });
+              const isVoice = media.viewType === "Voice";
+              const isAudio = media.viewType === "Audio";
+              if (isVoice || isAudio) {
+                const durLabel = formatDurationMs(media.durationMs);
+                const maxDur = isVoice ? MAX_VOICE_DURATION_MS : MAX_AUDIO_DURATION_MS;
+                const kindLabel = isVoice ? "Voice note" : `Audio file "${staged.fileName}"`;
+                if (media.durationMs > maxDur) {
+                  msgLines.push(
+                    `[${kindLabel}${durLabel ? ` (${durLabel})` : ""} exceeds transcription duration limit; saved at ${staged.absPath}]`,
+                  );
+                } else if (!this.#speech) {
+                  msgLines.push(
+                    `[${kindLabel}${durLabel ? ` (${durLabel})` : ""} received, but STT server is not configured; saved at ${staged.absPath}]`,
+                  );
+                } else {
+                  await this.#messenger.sendPresence?.(chatId, "working", "Transcribing…", 10000);
+                  try {
+                    const { text: transcript } = await this.#speech.transcribe(staged.absPath, {
+                      filename: staged.fileName,
+                      mimeType: media.fileMime ?? undefined,
+                    });
+                    if (transcript) {
+                      msgLines.push(
+                        `[${kindLabel}${durLabel ? ` (${durLabel})` : ""}]: ${transcript}\n(Saved audio: ${staged.absPath})`,
+                      );
+                    } else {
+                      msgLines.push(
+                        `[${kindLabel}${durLabel ? ` (${durLabel})` : ""}: no speech detected]\n(Saved audio: ${staged.absPath})`,
+                      );
+                    }
+                  } catch (err) {
+                    const reason = err instanceof Error ? err.message : String(err);
+                    msgLines.push(
+                      `[${kindLabel}${durLabel ? ` (${durLabel})` : ""}: transcription failed (${reason}); saved at ${staged.absPath}]`,
+                    );
+                  }
+                }
+              } else if (staged.detectedImageMime) {
+                const kind =
+                  media.viewType === "Sticker"
+                    ? "sticker"
+                    : media.viewType === "Gif"
+                      ? "GIF"
+                      : "image";
+                msgLines.push(
+                  `Attached ${kind} "${staged.fileName}" (${formatBytes(staged.bytes)}): ${staged.absPath}\n${buildImageMarker(staged.relPath)}`,
+                );
+              } else {
+                const mimePart = media.fileMime ? `, ${media.fileMime}` : "";
+                msgLines.push(
+                  `Attached ${media.viewType.toLowerCase()} "${staged.fileName}" (${formatBytes(staged.bytes)}${mimePart}): ${staged.absPath}`,
+                );
+              }
+            } catch (err) {
+              const reason = err instanceof Error ? err.message : String(err);
+              msgLines.push(`[Attachment (${media.viewType}) could not be staged: ${reason}]`);
+            }
+          } else if (media.filePath) {
+            msgLines.push(`Attached ${media.viewType.toLowerCase()}: ${media.filePath}`);
+          } else {
+            msgLines.push(`[Attachment (${media.viewType}) has no local file path]`);
+          }
+        }
+      } else {
+        onlyDownloadFailure = false;
+      }
+
+      if (msg.text) {
+        onlyDownloadFailure = false;
+        msgLines.push(msg.text);
+      }
+
+      if (msgLines.length > 0) {
+        parts.push(msgLines.join("\n"));
+      }
+    }
+
+    if (parts.length === 0) return;
+
+    if (onlyDownloadFailure && batch.length === 1) {
+      await this.#messenger.sendText(
+        chatId,
+        "Could not download that attachment from Delta Chat. Try sending it again.",
+      );
+      return;
+    }
+
+    const assembled = parts.join("\n\n");
+    await this.#submitUserInput(chatId, firstMsgId, assembled, context);
+  }
+
+  async #submitUserInput(
+    chatId: number,
+    msgId: number,
+    content: string,
+    context: Context,
+  ): Promise<void> {
+    const conversationId = await this.#getOrCreateConversation(chatId, context);
+
+    // Transparently ensure a live bot-config card exists once per 1:1 chat so Digues's header gear works without /config.
+    if (this.#workspaceDir && this.#messenger.sendBotConfigCard && !this.#configInitInFlight.has(chatId)) {
+      this.#configInitInFlight.add(chatId);
+      try {
+        const snapDoc = await this.#harness.snapshot(BotStateDoc, context);
+        const hasOpenConfig = Object.values(snapDoc?.configCardsByMsgId ?? {}).some(
+          (c) => c.chatId === chatId && c.snapshot.state === "open",
+        );
+        if (!hasOpenConfig) {
+          const activeModel = snapDoc?.activeModel ?? this.#model;
+          const cfgSnap = buildWorkspaceConfigSnapshot(this.#workspaceDir, {
+            seq: 1,
+            title: `${this.#getBotName()} settings`,
+            settings: this.#buildConfigSettings(activeModel),
+            commands: this.#buildSlashCommands(),
+          });
+          const cfgMsgId = await this.#messenger.sendBotConfigCard(chatId, cfgSnap);
+          await this.#harness.commit(async (tx) => {
+            const doc = await tx.doc(BotStateDoc);
+            if (!doc.configCardsByMsgId) doc.configCardsByMsgId = {};
+            doc.configCardsByMsgId[String(cfgMsgId)] = { chatId, msgId: cfgMsgId, snapshot: cfgSnap };
+          }, context);
+        } else {
+          await this.syncSlashCommands({ chatId, context });
+        }
+      } catch {
+        // Best-effort auto-publish: never block or drop the user's normal chat turn.
+      } finally {
+        this.#configInitInFlight.delete(chatId);
+      }
+    }
+
+    const budget = await this.#checkDailyBudget("interactive", context);
+    if (!budget.allowed) {
+      await this.#messenger.sendText(chatId, "Daily spend limit reached.");
+      return;
+    }
+
+    // Never leave the interactive conversation wedged on an unanswered card.
+    await this.cancelOpenCardsForConversation(conversationId, context);
+
+    const conv = await this.#harness.conversation(conversationId, context);
+    if (!conv) return;
+
+    // Sync preferred/effective model onto existing conversations (covers restarts, env/default changes, and cooldown recovery).
+    const latestState = await this.#harness.snapshot(BotStateDoc, context);
+    const preferredModel = latestState?.activeModel ?? this.#model;
+    const picked = selectEffectiveModel({
+      preferred: preferredModel,
+      fallbackModels: this.#fallbackModels,
+      models: this.#models,
+      cooldowns: latestState?.modelCooldowns,
+      nowMs: this.#now(),
+      allowAllCoolingFallback: true,
+    });
+    const desiredModel = picked.model ?? preferredModel;
+    const convAgent = await conv.agent(context);
+    if (!sameModel(convAgent.model, desiredModel)) {
+      await conv.configure({ model: desiredModel }, context);
+    }
+
+    await this.#messenger.sendPresence?.(chatId, "thinking", "Thinking…", 10000);
+
+    const clockPrefix = formatClockPrefix(this.#now(), this.#timeZone);
+    await conv.submit(
+      {
+        type: "input",
+        content: `${clockPrefix}\n${content}`,
+        requestId: `dc:${this.#messenger.accountId}:${msgId}`,
+        whenBusy: "followUp",
+      },
+      context,
+    );
+  }
+
   async handleIncomingText(
     chatId: number,
     msgId: number,
@@ -2517,18 +3386,41 @@ export class AskBotAgent {
     if (trimmedCmd === "/model" || trimmedCmd.startsWith("/model ")) {
       const arg = trimmedRaw.slice("/model".length).trim();
       const state = await this.#harness.snapshot(BotStateDoc, context);
-      const currentModel = state?.activeModel ?? this.#model;
-      const currentPreset = this.#modelPresets.find((p) => sameModel(p, currentModel));
-      const currentLabel = currentPreset
-        ? `${currentPreset.alias} (${currentModel.provider}/${currentModel.modelId})`
-        : `${currentModel.provider}/${currentModel.modelId}`;
+      const nowMs = this.#now();
+      const preferredModel = state?.activeModel ?? this.#model;
+      const picked = selectEffectiveModel({
+        preferred: preferredModel,
+        fallbackModels: this.#fallbackModels,
+        models: this.#models,
+        cooldowns: state?.modelCooldowns,
+        nowMs,
+        allowAllCoolingFallback: true,
+      });
+      const currentModel = picked.model ?? preferredModel;
+      const formatWithId = (ref: ModelRef): string => {
+        const preset = this.#modelPresets.find((p) => sameModel(p, ref));
+        return preset
+          ? `${preset.alias} (${ref.provider}/${ref.modelId})`
+          : `${ref.provider}/${ref.modelId}`;
+      };
+      const currentLabel = formatWithId(currentModel);
 
       if (!arg) {
-        const lines = [`Active model: ${currentLabel}`, "", "Available models:"];
+        const lines = [`Active model: ${currentLabel}`];
+        if (!sameModel(currentModel, preferredModel)) {
+          const prefCd = getActiveCooldown(preferredModel, state?.modelCooldowns, nowMs);
+          const prefNote = prefCd ? ` (${formatCooldownLabel(prefCd, this.#timeZone)})` : "";
+          lines.push(`Preferred model: ${formatWithId(preferredModel)}${prefNote}`);
+        }
+        lines.push("", "Available models:");
         for (const p of this.#modelPresets) {
           const available = this.#models.getModel(p.provider, p.modelId) !== undefined;
           const mark = sameModel(p, currentModel) ? "*" : "-";
-          const suffix = available ? "" : " (unavailable)";
+          const cd = getActiveCooldown(p, state?.modelCooldowns, nowMs);
+          const notes: string[] = [];
+          if (!available) notes.push("unavailable");
+          if (cd) notes.push(formatCooldownLabel(cd, this.#timeZone));
+          const suffix = notes.length > 0 ? ` (${notes.join("; ")})` : "";
           lines.push(`${mark} ${p.alias} -> ${p.provider}/${p.modelId}${suffix}`);
         }
         lines.push("", "Switch with: /model <alias|provider/modelId>");
@@ -2677,72 +3569,7 @@ export class AskBotAgent {
       return;
     }
 
-    const conversationId = await this.#getOrCreateConversation(chatId, context);
-
-    // Transparently ensure a live bot-config card exists once per 1:1 chat so Digues's header gear works without /config.
-    if (this.#workspaceDir && this.#messenger.sendBotConfigCard && !this.#configInitInFlight.has(chatId)) {
-      this.#configInitInFlight.add(chatId);
-      try {
-        const snapDoc = await this.#harness.snapshot(BotStateDoc, context);
-        const hasOpenConfig = Object.values(snapDoc?.configCardsByMsgId ?? {}).some(
-          (c) => c.chatId === chatId && c.snapshot.state === "open",
-        );
-        if (!hasOpenConfig) {
-          const activeModel = snapDoc?.activeModel ?? this.#model;
-          const cfgSnap = buildWorkspaceConfigSnapshot(this.#workspaceDir, {
-            seq: 1,
-            title: `${this.#botName} settings`,
-            settings: this.#buildConfigSettings(activeModel),
-            commands: this.#buildSlashCommands(),
-          });
-          const cfgMsgId = await this.#messenger.sendBotConfigCard(chatId, cfgSnap);
-          await this.#harness.commit(async (tx) => {
-            const doc = await tx.doc(BotStateDoc);
-            if (!doc.configCardsByMsgId) doc.configCardsByMsgId = {};
-            doc.configCardsByMsgId[String(cfgMsgId)] = { chatId, msgId: cfgMsgId, snapshot: cfgSnap };
-          }, context);
-        } else {
-          await this.syncSlashCommands({ chatId, context });
-        }
-      } catch {
-        // Best-effort auto-publish: never block or drop the user's normal chat turn.
-      } finally {
-        this.#configInitInFlight.delete(chatId);
-      }
-    }
-
-    const budget = await this.#checkDailyBudget("interactive", context);
-    if (!budget.allowed) {
-      await this.#messenger.sendText(chatId, "Daily spend limit reached.");
-      return;
-    }
-
-    // Never leave the interactive conversation wedged on an unanswered card.
-    await this.cancelOpenCardsForConversation(conversationId, context);
-
-    const conv = await this.#harness.conversation(conversationId, context);
-    if (!conv) return;
-
-    // Sync persisted activeModel onto existing conversations (covers restarts and env/default changes).
-    const latestState = await this.#harness.snapshot(BotStateDoc, context);
-    const desiredModel = latestState?.activeModel ?? this.#model;
-    const convAgent = await conv.agent(context);
-    if (!sameModel(convAgent.model, desiredModel)) {
-      await conv.configure({ model: desiredModel }, context);
-    }
-
-    await this.#messenger.sendPresence?.(chatId, "thinking", "Thinking…", 10000);
-
-    const clockPrefix = formatClockPrefix(this.#now(), this.#timeZone);
-    await conv.submit(
-      {
-        type: "input",
-        content: `${clockPrefix}\n${text}`,
-        requestId: `dc:${this.#messenger.accountId}:${msgId}`,
-        whenBusy: "followUp",
-      },
-      context,
-    );
+    await this.#submitUserInput(chatId, msgId, text, context);
   }
 
   async handleWebxdcUpdate(
@@ -2829,6 +3656,22 @@ export class AskBotAgent {
             return {
               notice: `Model set to ${resolved.label}`,
               settings: this.#buildConfigSettings(resolved.ref),
+            };
+          }
+          if (id === "voice_replies" && typeof value === "string") {
+            const nextMode = parseVoiceReplyMode(value, this.#getSharedVoiceMode());
+            this.#setSharedVoiceMode(nextMode);
+            await this.#harness.commit(async (tx) => {
+              const doc = await tx.doc(BotStateDoc);
+              doc.voiceReplies = nextMode;
+            }, context);
+            await this.#refreshAllOpenConfigCards(context, {
+              notice: `Voice replies: ${nextMode}`,
+              excludeMsgId: msgId,
+            }).catch(() => {});
+            return {
+              notice: `Voice replies set to ${nextMode}`,
+              settings: this.#buildConfigSettings(currentActiveModel),
             };
           }
           if (isAlwaysAllowSettingId(id)) {

@@ -1,6 +1,8 @@
 import { existsSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
+import { createBashTool, createReadTool } from "@earendil-works/pi-durable/tools";
 import {
   AskBotAgent,
   createConfiguredModels,
@@ -15,7 +17,9 @@ import { createMemoryModule } from "./modules/memory.ts";
 import { createRoutinesModule } from "./modules/routines.ts";
 import { createSkillsModule } from "./modules/skills.ts";
 import { ensureWorkspaceSeeded, type BotModule } from "./modules/types.ts";
-import { createExampleTools } from "./tools.ts";
+import { createVoiceModule } from "./modules/voice.ts";
+import { createSpeechClientFromEnv, parseVoiceReplyMode } from "./speech.ts";
+import { createExampleTools, type RegisteredBotTool } from "./tools.ts";
 
 function requireEnv(name: string): string {
   const value = process.env[name]?.trim();
@@ -105,8 +109,6 @@ async function main(): Promise<void> {
           }
         : undefined,
   });
-  const tools = createExampleTools(notesDir);
-
   const profile = (process.env.BOT_PROFILE?.trim() || "personal").toLowerCase();
   const templatesDir = fileURLToPath(new URL("../templates", import.meta.url));
   const workspaceDir = join(dataDir, "workspace");
@@ -116,16 +118,75 @@ async function main(): Promise<void> {
   const maxBackgroundCostUsd = process.env.MAX_BACKGROUND_COST_USD?.trim()
     ? Number(process.env.MAX_BACKGROUND_COST_USD.trim())
     : undefined;
+
+  const speech = createSpeechClientFromEnv();
+  const defaultVoiceReplyMode = parseVoiceReplyMode(process.env.VOICE_REPLIES, "off");
+  const imageProcessor = await createNodePhotonImages().catch((err) => {
+    console.warn("[media] Photon image processor unavailable; large images will be skipped:", err instanceof Error ? err.message : String(err));
+    return undefined;
+  });
+
+  const tools: RegisteredBotTool[] = [...createExampleTools(notesDir)];
+  const enableLocalTools = (process.env.ENABLE_LOCAL_TOOLS?.trim().toLowerCase() ?? "true") !== "false";
+  if (enableLocalTools) {
+    const absWorkspaceDir = resolve(workspaceDir);
+    mkdirSync(absWorkspaceDir, { recursive: true });
+    const bashRisk =
+      process.env.BASH_TOOL_RISK?.trim().toLowerCase() === "confirm" ? "confirm" : "read";
+    const safeShellEnv: Record<string, string> = {
+      PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+      ...(process.env.HOME ? { HOME: process.env.HOME } : {}),
+      ...(process.env.USER ? { USER: process.env.USER } : {}),
+      ...(process.env.LANG ? { LANG: process.env.LANG } : {}),
+      ...(process.env.LC_ALL ? { LC_ALL: process.env.LC_ALL } : {}),
+      ...(process.env.TERM ? { TERM: process.env.TERM } : {}),
+      ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}),
+      ...(timeZone ? { TZ: timeZone } : {}),
+    };
+    tools.push(
+      {
+        tool: createReadTool({ images: imageProcessor }),
+        policy: { risk: "read" },
+      },
+      {
+        tool: createBashTool({
+          prepare: (exec) => {
+            exec.cwd = absWorkspaceDir;
+            exec.inheritEnv = false;
+            exec.env = { ...safeShellEnv };
+          },
+        }),
+        policy: {
+          risk: bashRisk,
+          approvalTitle: "Run shell command",
+          formatApproval: (args) => ({
+            prompt: "Run shell command?",
+            details: String(args.command ?? ""),
+          }),
+        },
+      },
+    );
+  }
+
+  let getVoiceReplyMode = async () => defaultVoiceReplyMode;
   if (profile === "personal") {
     ensureWorkspaceSeeded(templatesDir, workspaceDir);
     modules.push(
       createIdentityModule(workspaceDir),
       createMemoryModule(workspaceDir),
       createSkillsModule([join(workspaceDir, "skills")]),
-      createChatMediaModule(dc),
+      createChatMediaModule(dc, { workspaceDir }),
       createRoutinesModule(workspaceDir, { timeZone }),
       createMcpModule(workspaceDir, {
         configPath: process.env.MCP_CONFIG_PATH?.trim() || undefined,
+      }),
+    );
+  }
+  if (speech && defaultVoiceReplyMode !== "off") {
+    modules.push(
+      createVoiceModule(dc, {
+        speech,
+        getMode: () => getVoiceReplyMode(),
       }),
     );
   }
@@ -140,7 +201,7 @@ async function main(): Promise<void> {
     tools,
     modules,
     workspaceDir: profile === "personal" ? workspaceDir : undefined,
-    botName: (await dc.getDisplayName())?.trim() || process.env.DC_BOT_NAME?.trim() || "Bot",
+    botName: (await dc.getDisplayName())?.trim() || process.env.DC_BOT_NAME?.trim() || "Minai",
     rulesPath: fileURLToPath(new URL("../rules.md", import.meta.url)),
     askTimeoutMs: Number(process.env.ASK_TIMEOUT_SECONDS ?? "3600") * 1000,
     maxReplyChars: Number(process.env.MAX_REPLY_CHARS ?? "900"),
@@ -148,14 +209,18 @@ async function main(): Promise<void> {
     maxDailyCostUsd,
     maxBackgroundCostUsd,
     timeZone,
+    speech,
+    defaultVoiceReplyMode,
+    imageProcessor,
   });
+  getVoiceReplyMode = () => agent.getVoiceReplyMode();
 
   // Startup order: sync Delta Chat and deliver pending card signals BEFORE resuming pi-durable
   // so approvals clicked while the bot was offline do not falsely expire.
   const openCards = await agent.getOpenCards();
   await dc.startIoAndCatchUp(
     {
-      onTextMessage: (msg) => agent.handleIncomingText(msg.chatId, msg.msgId, msg.text),
+      onMessage: (msg) => agent.handleIncomingMessage(msg),
       onWebxdcUpdate: async (u) => {
         await agent.handleWebxdcUpdate(u.chatId, u.msgId, u.serial, u.payload);
       },

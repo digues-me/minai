@@ -12,9 +12,12 @@ import {
 import {
   AskBotAgent,
   classifyRunFailure,
+  computeModelCooldown,
   createConfiguredModels,
   parseFallbackModels,
   parseModelPresets,
+  parseRetryAfterMs,
+  selectEffectiveModel,
 } from "../src/agent.ts";
 import { snapshotToWirePayload, validateSnapshot, type AskSnapshot } from "../src/ask.ts";
 import type { BotMessenger } from "../src/deltachat.ts";
@@ -670,6 +673,295 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
 
         await agent.handleIncomingText(80, 2, "/model");
         assert.match(messenger.texts.at(-1)!.text, /Active model: backup/);
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("parses retry-after, ISO timestamps, and relative durations with bounds and backoff", () => {
+    const now = Date.UTC(2026, 11, 28, 12, 0, 0);
+
+    assert.equal(parseRetryAfterMs("429 Too Many Requests; Retry-After: 90", now), 90_000);
+    assert.equal(
+      parseRetryAfterMs("Usage limit resets at 2026-12-28T13:15:00Z.", now),
+      75 * 60_000,
+    );
+    assert.equal(
+      parseRetryAfterMs("You hit your limit. Try again in 1h 15m.", now),
+      75 * 60_000,
+    );
+    assert.equal(parseRetryAfterMs("Rate limit reached; wait 5s", now), 30_000);
+    assert.equal(parseRetryAfterMs("Quota resets in 48 hours", now), 24 * 60 * 60_000);
+    assert.equal(parseRetryAfterMs("Subscription Sharing usage limit reached.", now), null);
+
+    const strike1 = computeModelCooldown("quota", "usage limit reached", now);
+    assert.equal(strike1.strikes, 1);
+    assert.equal(strike1.scope, "provider");
+    assert.equal(strike1.until - now, 30 * 60_000);
+
+    const strike2 = computeModelCooldown("quota", "usage limit reached", now + 31 * 60_000, strike1);
+    assert.equal(strike2.strikes, 2);
+    assert.equal(strike2.until - (now + 31 * 60_000), 60 * 60_000);
+  });
+
+  it("falls back across multiple hops and recovers preferred model in order after cooldown and restart", async () => {
+    const env = makeTempEnv();
+    try {
+      let nowMs = Date.UTC(2026, 11, 28, 12, 0, 0);
+      const primary = fauxProvider({ provider: "primary" });
+      const secondary = fauxProvider({ provider: "secondary" });
+      const local = fauxProvider({ provider: "local" });
+      const models = createModels();
+      models.setProvider(primary.provider);
+      models.setProvider(secondary.provider);
+      models.setProvider(local.provider);
+
+      const primaryModel = primary.getModel();
+      const secondaryModel = secondary.getModel();
+      const localModel = local.getModel();
+      const presets = [
+        { alias: "primary", provider: primaryModel.provider, modelId: primaryModel.id },
+        { alias: "secondary", provider: secondaryModel.provider, modelId: secondaryModel.id },
+        { alias: "local", provider: localModel.provider, modelId: localModel.id },
+      ];
+      const fallbacks = [
+        { provider: secondaryModel.provider, modelId: secondaryModel.id },
+        { provider: localModel.provider, modelId: localModel.id },
+      ];
+
+      primary.setResponses([
+        fauxAssistantMessage("quota", {
+          stopReason: "error",
+          errorMessage: "Usage limit reached. Try again in 10 minutes.",
+        }),
+        fauxAssistantMessage("Primary is back online."),
+      ]);
+      secondary.setResponses([
+        fauxAssistantMessage("quota", {
+          stopReason: "error",
+          errorMessage: "Quota exceeded. Try again in 2 minutes.",
+        }),
+      ]);
+      local.setResponses([
+        fauxAssistantMessage("Handled by local after two hops."),
+        fauxAssistantMessage("Still on local after restart while cooling down."),
+      ]);
+
+      const messenger = new FakeMessenger();
+      const openAgent = () =>
+        AskBotAgent.open({
+          sqlitePath: env.sqlitePath,
+          models,
+          model: { provider: primaryModel.provider, modelId: primaryModel.id },
+          modelPresets: presets,
+          fallbackModels: fallbacks,
+          messenger,
+          tools: createExampleTools(env.notesDir),
+          timeZone: "UTC",
+          now: () => nowMs,
+        });
+
+      const agent1 = await openAgent();
+      try {
+        // primary fails (10m) -> secondary fails (2m) -> local succeeds in the same turn.
+        await agent1.handleIncomingText(90, 1, "First message");
+        await waitFor(() =>
+          messenger.texts.some((t) => t.text === "Handled by local after two hops."),
+        );
+
+        await agent1.handleIncomingText(90, 2, "/model");
+        const statusText = messenger.texts.at(-1)!.text;
+        assert.match(statusText, /Active model: local/);
+        assert.match(statusText, /Preferred model: primary/);
+        assert.match(statusText, /usage limit, retry after 12:10/);
+      } finally {
+        await agent1.close();
+      }
+
+      // Restart process while cooldowns are still active (only 1m elapsed).
+      nowMs += 60_000;
+      const agent2 = await openAgent();
+      try {
+        await agent2.handleIncomingText(90, 3, "Still during cooldown");
+        await waitFor(() =>
+          messenger.texts.some(
+            (t) => t.text === "Still on local after restart while cooling down.",
+          ),
+        );
+
+        // Advance past primary's 10m cooldown -> silently recovers back to primary!
+        nowMs += 10 * 60_000;
+        await agent2.handleIncomingText(90, 4, "Should be back on primary");
+        await waitFor(() =>
+          messenger.texts.some((t) => t.text === "Primary is back online."),
+        );
+
+        await agent2.handleIncomingText(90, 5, "/model");
+        const recoveredStatus = messenger.texts.at(-1)!.text;
+        assert.match(recoveredStatus, /Active model: primary/);
+        assert.doesNotMatch(recoveredStatus, /Preferred model:/);
+      } finally {
+        await agent2.close();
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("scopes quota cooldowns by provider, backs off quietly on repeat strikes, and clears on manual /model", async () => {
+    const env = makeTempEnv();
+    try {
+      let nowMs = Date.UTC(2026, 11, 28, 12, 0, 0);
+      const sharedCloud = fauxProvider({
+        provider: "cloud",
+        models: [
+          { id: "cloud-pro", name: "cloud-pro" },
+          { id: "cloud-mini", name: "cloud-mini" },
+        ],
+      });
+      const local = fauxProvider({ provider: "local" });
+      const models = createModels();
+      models.setProvider(sharedCloud.provider);
+      models.setProvider(local.provider);
+
+      const localModel = local.getModel();
+      const presets = [
+        { alias: "pro", provider: "cloud", modelId: "cloud-pro" },
+        { alias: "mini", provider: "cloud", modelId: "cloud-mini" },
+        { alias: "local", provider: localModel.provider, modelId: localModel.id },
+      ];
+      const fallbacks = [
+        { provider: "cloud", modelId: "cloud-mini" },
+        { provider: localModel.provider, modelId: localModel.id },
+      ];
+
+      // cloud-pro fails twice (strike 1 -> 30m, strike 2 -> 60m), then succeeds after manual /model pro.
+      sharedCloud.setResponses([
+        fauxAssistantMessage("quota", {
+          stopReason: "error",
+          errorMessage: "Subscription Sharing usage limit exceeded.",
+        }),
+        fauxAssistantMessage("quota again", {
+          stopReason: "error",
+          errorMessage: "Subscription Sharing usage limit exceeded.",
+        }),
+        fauxAssistantMessage("Manual retry succeeded on pro."),
+      ]);
+      local.setResponses([
+        fauxAssistantMessage("Local handled strike 1."),
+        fauxAssistantMessage("Local handled strike 2."),
+      ]);
+
+      const messenger = new FakeMessenger();
+      const agent = await AskBotAgent.open({
+        sqlitePath: env.sqlitePath,
+        models,
+        model: { provider: "cloud", modelId: "cloud-pro" },
+        modelPresets: presets,
+        fallbackModels: fallbacks,
+        messenger,
+        tools: createExampleTools(env.notesDir),
+        timeZone: "UTC",
+        now: () => nowMs,
+      });
+
+      try {
+        // Strike 1: cloud-pro quota -> skips cloud-mini (same provider!) -> local. Sends 1 switch notice.
+        await agent.handleIncomingText(91, 1, "Try 1");
+        await waitFor(() => messenger.texts.some((t) => t.text === "Local handled strike 1."));
+        const switchNoticesAfter1 = messenger.texts.filter((t) => /^Switched to local/.test(t.text));
+        assert.equal(switchNoticesAfter1.length, 1);
+
+        // Advance 31m -> retries pro -> fails again (strike 2, 60m backoff) -> local, WITHOUT duplicate switch notice.
+        nowMs += 31 * 60_000;
+        await agent.handleIncomingText(91, 2, "Try 2");
+        await waitFor(() => messenger.texts.some((t) => t.text === "Local handled strike 2."));
+        const switchNoticesAfter2 = messenger.texts.filter((t) => /^Switched to local/.test(t.text));
+        assert.equal(switchNoticesAfter2.length, 1);
+
+        // Manual /model pro clears cooldown immediately even though 60m backoff hasn't elapsed.
+        await agent.handleIncomingText(91, 3, "/model pro");
+        await agent.handleIncomingText(91, 4, "Try 3 after manual override");
+        await waitFor(() =>
+          messenger.texts.some((t) => t.text === "Manual retry succeeded on pro."),
+        );
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("records cooldowns from background routines and respects disabled fallbackModels", async () => {
+    const env = makeTempEnv();
+    try {
+      const nowMs = Date.UTC(2026, 11, 28, 12, 0, 0);
+      const primary = fauxProvider({ provider: "primary" });
+      const backup = fauxProvider({ provider: "backup" });
+      const models = createModels();
+      models.setProvider(primary.provider);
+      models.setProvider(backup.provider);
+      const primaryModel = primary.getModel();
+      const backupModel = backup.getModel();
+
+      // Verify selectEffectiveModel respects empty fallbackModels (AI_AUTO_FALLBACK=false).
+      const disabledPick = selectEffectiveModel({
+        preferred: { provider: primaryModel.provider, modelId: primaryModel.id },
+        fallbackModels: [],
+        models,
+        cooldowns: {
+          [`provider:${primaryModel.provider}`]: {
+            until: nowMs + 60_000,
+            category: "quota",
+            failedAt: nowMs,
+            strikes: 1,
+            scope: "provider",
+          },
+        },
+        nowMs,
+        allowAllCoolingFallback: true,
+      });
+      assert.equal(disabledPick.model?.provider, primaryModel.provider);
+
+      primary.setResponses([
+        fauxAssistantMessage("quota", {
+          stopReason: "error",
+          errorMessage: "Subscription Sharing usage limit exceeded.",
+        }),
+      ]);
+      backup.setResponses([fauxAssistantMessage("Interactive chat skipped cooled primary.")]);
+
+      const messenger = new FakeMessenger();
+      const agent = await AskBotAgent.open({
+        sqlitePath: env.sqlitePath,
+        models,
+        model: { provider: primaryModel.provider, modelId: primaryModel.id },
+        modelPresets: [
+          { alias: "primary", provider: primaryModel.provider, modelId: primaryModel.id },
+          { alias: "backup", provider: backupModel.provider, modelId: backupModel.id },
+        ],
+        fallbackModels: [{ provider: backupModel.provider, modelId: backupModel.id }],
+        messenger,
+        tools: createExampleTools(env.notesDir),
+        primaryChatId: 92,
+        now: () => nowMs,
+      });
+
+      try {
+        // Routine hits quota quietly (no chat message) and puts primary on cooldown.
+        await agent.runRoutine({ routineId: "r-cool", slotKey: "s1", prompt: "Check", maxTurns: 2 });
+        await new Promise((r) => setTimeout(r, 120));
+        assert.equal(messenger.texts.length, 0);
+
+        // Next interactive chat message goes straight to backup without hitting primary again.
+        await agent.handleIncomingText(92, 1, "Hi after routine quota");
+        await waitFor(() =>
+          messenger.texts.some((t) => t.text === "Interactive chat skipped cooled primary."),
+        );
       } finally {
         await agent.close();
       }

@@ -1,14 +1,17 @@
 import { randomBytes } from "node:crypto";
-import { unlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { existsSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, extname, isAbsolute, join, resolve } from "node:path";
 import { defineExtension, defineTool, section } from "@earendil-works/pi-durable";
-import { obj, opt, str } from "@earendil-works/pi-schema";
+import { bool, obj, opt, str } from "@earendil-works/pi-schema";
 import type { BotMessenger } from "../deltachat.ts";
+import { detectSupportedImageMimeType, MAX_INCOMING_MEDIA_BYTES } from "../media.ts";
 import type { BotModule, BotModuleRuntime } from "./types.ts";
 
 const MAX_GIF_BYTES = 6 * 1024 * 1024;
+const MAX_OUTGOING_FILE_BYTES = MAX_INCOMING_MEDIA_BYTES;
 const MAX_REDIRECTS = 3;
+const MAX_FILE_REDIRECTS = 5;
 const ALLOWED_MEDIA_HOST_RE = /(^|\.)(giphy\.com|klipy\.com|klipy\.co)$/i;
 const EMOJI_CHAR_RE = /\p{Extended_Pictographic}/u;
 const GRAPHEME_SEGMENTER = new Intl.Segmenter("en", { granularity: "grapheme" });
@@ -22,6 +25,8 @@ interface GifCandidate {
 export interface ChatMediaOptions {
   readonly giphyApiKey?: string;
   readonly klipyApiKey?: string;
+  readonly workspaceDir?: string;
+  readonly maxOutgoingFileBytes?: number;
   readonly resolveChatId?: (conversationId: number) => Promise<number | undefined> | number | undefined;
   readonly fetchImpl?: typeof fetch;
 }
@@ -278,12 +283,165 @@ async function findAndDownloadGif(
   );
 }
 
+function extensionForMime(mime: string | undefined): string {
+  const clean = mime?.split(";")[0]?.trim().toLowerCase();
+  switch (clean) {
+    case "image/png":
+      return ".png";
+    case "image/jpeg":
+    case "image/jpg":
+      return ".jpg";
+    case "image/gif":
+      return ".gif";
+    case "image/webp":
+      return ".webp";
+    case "application/pdf":
+      return ".pdf";
+    case "video/mp4":
+      return ".mp4";
+    case "video/webm":
+      return ".webm";
+    case "audio/mpeg":
+      return ".mp3";
+    case "audio/ogg":
+      return ".ogg";
+    case "audio/wav":
+      return ".wav";
+    case "text/plain":
+      return ".txt";
+    case "application/json":
+      return ".json";
+    case "text/csv":
+      return ".csv";
+    default:
+      return "";
+  }
+}
+
+function sanitizeOutgoingFilename(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const base = basename(raw.trim()).replace(/[\r\n\0/\\]+/g, "_").replace(/^\.+/, "").slice(0, 120);
+  return base || undefined;
+}
+
+function filenameFromContentDisposition(header: string | null): string | undefined {
+  if (!header) return undefined;
+  const utf8Match = header.match(/filename\*\s*=\s*UTF-8''([^;\r\n]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      return sanitizeOutgoingFilename(decodeURIComponent(utf8Match[1].trim()));
+    } catch {
+      // fall through
+    }
+  }
+  const plainMatch = header.match(/filename\s*=\s*"?([^";\r\n]+)"?/i);
+  if (plainMatch?.[1]) {
+    return sanitizeOutgoingFilename(plainMatch[1]);
+  }
+  return undefined;
+}
+
+async function downloadFileFromUrl(
+  rawUrl: string,
+  maxBytes: number,
+  fetchImpl: typeof fetch,
+): Promise<{ buf: Buffer; filename?: string; contentType?: string }> {
+  let current: URL;
+  try {
+    current = new URL(rawUrl);
+  } catch {
+    throw new Error("Invalid file URL");
+  }
+  if (current.protocol !== "http:" && current.protocol !== "https:") {
+    throw new Error("Only http:// and https:// URLs are supported");
+  }
+
+  for (let hop = 0; hop <= MAX_FILE_REDIRECTS; hop++) {
+    const res = await fetchImpl(current, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(30_000),
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      try {
+        await res.body?.cancel();
+      } catch {
+        // ignore cancel errors
+      }
+      if (!location || hop === MAX_FILE_REDIRECTS) {
+        throw new Error("Too many redirects while downloading file");
+      }
+      const next = new URL(location, current);
+      if (next.protocol !== "http:" && next.protocol !== "https:") {
+        throw new Error("Disallowed redirect protocol");
+      }
+      current = next;
+      continue;
+    }
+
+    if (!res.ok) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        // ignore cancel errors
+      }
+      throw new Error(`Failed to download file (HTTP ${res.status})`);
+    }
+
+    const buf = await readStreamWithLimit(res, maxBytes);
+    if (!buf) {
+      throw new Error(`Downloaded file is empty or exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`);
+    }
+
+    const headerName = filenameFromContentDisposition(res.headers.get("content-disposition"));
+    const pathName = sanitizeOutgoingFilename(
+      current.pathname && current.pathname !== "/" ? decodeURIComponent(basename(current.pathname)) : undefined,
+    );
+    return {
+      buf,
+      filename: headerName ?? pathName,
+      contentType: res.headers.get("content-type") ?? undefined,
+    };
+  }
+
+  throw new Error("Failed to download file");
+}
+
+function decodeBase64Input(raw: string): { buf: Buffer; dataUriMime?: string } {
+  const trimmed = raw.trim();
+  const dataUri = trimmed.match(/^data:([^;,]+);base64,(.+)$/s);
+  const dataUriMime = dataUri?.[1]?.trim();
+  const b64 = (dataUri?.[2] ?? trimmed).replace(/\s+/g, "");
+  if (!b64) {
+    throw new Error("Base64 payload is empty");
+  }
+  const buf = Buffer.from(b64, "base64");
+  if (buf.length === 0) {
+    throw new Error("Decoded base64 payload is empty");
+  }
+  return { buf, dataUriMime };
+}
+
+function resolveLocalFilePath(rawPath: string, workspaceDir?: string): string {
+  const trimmed = rawPath.trim();
+  if (trimmed.startsWith("~/")) {
+    return join(homedir(), trimmed.slice(2));
+  }
+  if (isAbsolute(trimmed)) {
+    return trimmed;
+  }
+  return resolve(workspaceDir ?? process.cwd(), trimmed);
+}
+
 export function createChatMediaModule(
-  messenger: Pick<BotMessenger, "sendReaction" | "sendGif" | "getLatestUserMsgId">,
+  messenger: Pick<BotMessenger, "sendReaction" | "sendGif" | "sendFile" | "getLatestUserMsgId">,
   opts?: ChatMediaOptions,
 ): BotModule {
   const giphyKey = opts?.giphyApiKey?.trim() || process.env.GIPHY_API_KEY?.trim() || undefined;
   const klipyKey = opts?.klipyApiKey?.trim() || process.env.KLIPY_API_KEY?.trim() || undefined;
+  const workspaceDir = opts?.workspaceDir;
+  const maxOutgoingFileBytes = opts?.maxOutgoingFileBytes ?? MAX_OUTGOING_FILE_BYTES;
   const fetchImpl = opts?.fetchImpl ?? fetch;
   let runtimeRef: BotModuleRuntime | undefined;
 
@@ -422,13 +580,193 @@ export function createChatMediaModule(
     },
   });
 
+  const sendFileTool = defineTool({
+    name: "send_file",
+    description:
+      "Send an image, video, audio, or any file attachment directly in the current Delta Chat conversation. Provide exactly one source: a local file `path`, an `http(s)://` `url` to download, or `base64` content (raw or data URI). Images are displayed inline automatically unless `as_document` is true. If the attachment and optional caption are the complete reply, finish with exact `NO_REPLY`.",
+    parameters: obj({
+      path: opt(
+        str({
+          description:
+            "Local path to the file (absolute, ~/..., or relative to workspace, e.g. outbox/image.png).",
+        }),
+      ),
+      url: opt(
+        str({
+          description: "http:// or https:// URL to download and send as a native chat attachment.",
+        }),
+      ),
+      base64: opt(
+        str({
+          description: "Base64-encoded file bytes (or a data:...;base64,... URI) to send as an attachment.",
+        }),
+      ),
+      caption: opt(str({ description: "Optional short caption sent with the attachment." })),
+      filename: opt(
+        str({
+          description: "Optional display filename (e.g. wolf-and-fox.png or report.pdf).",
+        }),
+      ),
+      mime_type: opt(
+        str({
+          description: "Optional MIME type hint when sending base64 without a filename extension.",
+        }),
+      ),
+      as_document: opt(
+        bool({
+          description: "Set true to send as a generic file attachment instead of an inline photo/media preview.",
+        }),
+      ),
+    }),
+    async execute(args, api) {
+      if (!messenger.sendFile) {
+        return {
+          output: [{ type: "text", text: "Sending files is not supported on this transport." }],
+          isError: true,
+        };
+      }
+
+      const providedSources = [
+        args.path?.trim() ? "path" : null,
+        args.url?.trim() ? "url" : null,
+        args.base64?.trim() ? "base64" : null,
+      ].filter(Boolean);
+      if (providedSources.length !== 1) {
+        return {
+          output: [
+            {
+              type: "text",
+              text: "Provide exactly one of `path`, `url`, or `base64`.",
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      const chatId = await resolveChatId(api.conversationId);
+      if (chatId === undefined) {
+        return {
+          output: [{ type: "text", text: "No active chat found for this conversation." }],
+          isError: true,
+        };
+      }
+
+      const caption = args.caption?.trim() || undefined;
+      const viewtype = args.as_document ? ("File" as const) : undefined;
+      let tmpPath: string | undefined;
+
+      try {
+        let sendPath: string;
+        let displayFilename = sanitizeOutgoingFilename(args.filename);
+        let bytes: number;
+
+        if (args.path?.trim()) {
+          const resolved = resolveLocalFilePath(args.path, workspaceDir);
+          if (!existsSync(resolved)) {
+            throw new Error(`File not found: ${resolved}`);
+          }
+          const st = statSync(resolved);
+          if (!st.isFile()) {
+            throw new Error(`Not a regular file: ${resolved}`);
+          }
+          if (st.size === 0) {
+            throw new Error("File is empty (0 bytes)");
+          }
+          if (st.size > maxOutgoingFileBytes) {
+            throw new Error(
+              `File exceeds ${Math.round(maxOutgoingFileBytes / (1024 * 1024))} MB limit`,
+            );
+          }
+          sendPath = resolved;
+          displayFilename = displayFilename ?? sanitizeOutgoingFilename(basename(resolved));
+          bytes = st.size;
+        } else if (args.url?.trim()) {
+          const downloaded = await downloadFileFromUrl(
+            args.url.trim(),
+            maxOutgoingFileBytes,
+            fetchImpl,
+          );
+          const detectedMime = detectSupportedImageMimeType(downloaded.buf);
+          const inferredExt =
+            extensionForMime(detectedMime) || extensionForMime(downloaded.contentType);
+          displayFilename =
+            displayFilename ??
+            downloaded.filename ??
+            `attachment${inferredExt || ".bin"}`;
+          if (!extname(displayFilename) && inferredExt) {
+            displayFilename += inferredExt;
+          }
+          const ext = extname(displayFilename) || inferredExt || ".bin";
+          tmpPath = join(tmpdir(), `minai-file-${Date.now()}-${randomBytes(6).toString("hex")}${ext}`);
+          writeFileSync(tmpPath, downloaded.buf, { flag: "wx", mode: 0o600 });
+          sendPath = tmpPath;
+          bytes = downloaded.buf.length;
+        } else {
+          const decoded = decodeBase64Input(args.base64!);
+          if (decoded.buf.length > maxOutgoingFileBytes) {
+            throw new Error(
+              `File exceeds ${Math.round(maxOutgoingFileBytes / (1024 * 1024))} MB limit`,
+            );
+          }
+          const detectedMime = detectSupportedImageMimeType(decoded.buf);
+          const inferredExt =
+            extensionForMime(detectedMime) ||
+            extensionForMime(decoded.dataUriMime) ||
+            extensionForMime(args.mime_type);
+          displayFilename = displayFilename ?? `attachment${inferredExt || ".bin"}`;
+          if (!extname(displayFilename) && inferredExt) {
+            displayFilename += inferredExt;
+          }
+          const ext = extname(displayFilename) || inferredExt || ".bin";
+          tmpPath = join(tmpdir(), `minai-file-${Date.now()}-${randomBytes(6).toString("hex")}${ext}`);
+          writeFileSync(tmpPath, decoded.buf, { flag: "wx", mode: 0o600 });
+          sendPath = tmpPath;
+          bytes = decoded.buf.length;
+        }
+
+        const msgId = await messenger.sendFile(chatId, sendPath, {
+          caption,
+          filename: displayFilename,
+          viewtype,
+        });
+        return {
+          output: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: true,
+                msgId,
+                filename: displayFilename,
+                bytes,
+              }),
+            },
+          ],
+        };
+      } catch (err) {
+        return {
+          output: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
+          isError: true,
+        };
+      } finally {
+        if (tmpPath) {
+          try {
+            unlinkSync(tmpPath);
+          } catch {
+            // ignore cleanup errors
+          }
+        }
+      }
+    },
+  });
+
   const extension = defineExtension({
     name: "chat-media",
-    tools: [reactTool, sendGifTool],
+    tools: [reactTool, sendGifTool, sendFileTool],
     sections: [
       section("chat-media", () =>
         [
-          "Expressive chat tools:",
+          "Chat media and file delivery tools:",
+          "- `send_file`: attach and send any image, video, audio, or file directly in this Delta Chat conversation from a local `path` (e.g. `outbox/...` or an absolute path), an `http(s)://` `url`, or `base64`. ALWAYS use `send_file` when the user asks for an image, chart, document, or generated artifact—even if you produced it with bash or an MCP tool (like T3 Code / Codex). Never just paste a link to another app and make the user fetch the file themselves. If the attachment + optional caption already answers the user, output exact `NO_REPLY`.",
           "- `react_to_message`: react to the owner's latest message with a varied, fitting emoji (e.g. 🫡, 🔥, 👀, 😂, 🤯, 👏, 💀, 🫶, ⚡, 🎉, 😅) when it naturally fits. Do NOT react to every message; keep it occasional and natural. If a reaction alone is the whole reply, output exact `NO_REPLY`.",
           "- `send_gif`: send an animated GIF from GIPHY/KLIPY when the owner asks for one or when a GIF genuinely lands a funny/celebratory moment. Keep it occasional and never spam GIFs on routine or serious replies. If the GIF alone is enough, output exact `NO_REPLY`.",
         ].join("\n"),
@@ -442,6 +780,7 @@ export function createChatMediaModule(
     policies: {
       react_to_message: { risk: "read" },
       send_gif: { risk: "read" },
+      send_file: { risk: "read" },
     },
     start: async (runtime) => {
       runtimeRef = runtime;

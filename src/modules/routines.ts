@@ -3,6 +3,7 @@ import { bool, lit, map, num, obj, opt, str, union, unknown, type Static } from 
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { formatApprovalArgs } from "../ask.ts";
 import type { BotModule, BotModuleRuntime } from "./types.ts";
 
 export const ROUTINE_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
@@ -1596,11 +1597,21 @@ export function createRoutinesModule(
         allowAlways: false,
         approvalTitle: "Create watch",
         resolveRisk: (args) => resolveWatchRisk(args),
-        formatApproval: (args) => ({
-          title: `Watch: ${String(args.tool ?? "probe")}`,
-          prompt: `Create watch polling "${String(args.tool ?? "")}" every ${args.everySeconds ?? WATCH_DEFAULT_SECONDS}s?`,
-          details: `Tool: ${String(args.tool ?? "")}\nArgs: ${JSON.stringify(args.args ?? {})}\nCondition: ${String(args.op ?? "")} ${String(args.value ?? "")}\nNotify: ${String(args.notify ?? "")}${args.agentPrompt ? `\nAgent prompt: ${String(args.agentPrompt)}` : ""}`,
-        }),
+        formatApproval: (args) => {
+          const formattedArgs = formatApprovalArgs(args.args);
+          const argsSection =
+            formattedArgs === "(no arguments)"
+              ? "Args: (no arguments)"
+              : `Args:\n${formattedArgs
+                  .split("\n")
+                  .map((line) => `  ${line}`)
+                  .join("\n")}`;
+          return {
+            title: `Watch: ${String(args.tool ?? "probe")}`,
+            prompt: `Create watch polling "${String(args.tool ?? "")}" every ${args.everySeconds ?? WATCH_DEFAULT_SECONDS}s?`,
+            details: `Tool: ${String(args.tool ?? "")}\n${argsSection}\nCondition: ${String(args.op ?? "")} ${String(args.value ?? "")}\nNotify: ${String(args.notify ?? "")}${args.agentPrompt ? `\nAgent prompt: ${String(args.agentPrompt)}` : ""}`,
+          };
+        },
       },
     },
     start: async (runtime: BotModuleRuntime) => {

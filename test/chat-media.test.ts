@@ -1,9 +1,16 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
+import { inferOutgoingViewtype, type SendFileOptions } from "../src/deltachat.ts";
 import { createChatMediaModule, isValidSingleEmoji } from "../src/modules/chat-media.ts";
 
 const VALID_GIF = Buffer.from("GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;", "binary");
+const VALID_PNG = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+  0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+]);
 
 function getTool(mod: ReturnType<typeof createChatMediaModule>, name: string) {
   const tool = mod.extension.tools?.find((t) => t.name === name);
@@ -144,5 +151,121 @@ describe("chat-media module (reactions and GIFs)", () => {
     assert.equal(isErr(res), true);
     const text = firstText(res);
     assert.equal(text.includes("super-secret-giphy-token"), false);
+  });
+
+  it("infers Delta Chat outgoing viewtypes from magic bytes and file extensions", () => {
+    const dir = mkdtempSync(join(tmpdir(), "minai-viewtype-"));
+    try {
+      const pngPath = join(dir, "opaque-no-ext");
+      writeFileSync(pngPath, VALID_PNG);
+      assert.equal(inferOutgoingViewtype(pngPath), "Image");
+
+      const gifPath = join(dir, "anim-no-ext");
+      writeFileSync(gifPath, VALID_GIF);
+      assert.equal(inferOutgoingViewtype(gifPath), "Gif");
+
+      const mp4Path = join(dir, "clip.mp4");
+      writeFileSync(mp4Path, Buffer.from("not-an-image"));
+      assert.equal(inferOutgoingViewtype(mp4Path), "Video");
+
+      const pdfPath = join(dir, "report.pdf");
+      writeFileSync(pdfPath, Buffer.from("%PDF-1.7"));
+      assert.equal(inferOutgoingViewtype(pdfPath), "File");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("sends files from local workspace path, HTTP(S) URL, and base64 data URI with cleanup and validation", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "minai-send-file-"));
+    try {
+      const localPng = join(dir, "wolf-fox.png");
+      writeFileSync(localPng, VALID_PNG);
+
+      const sent: Array<{ chatId: number; filePath: string; opts?: SendFileOptions; bytes: number }> = [];
+      const fetchMock: typeof fetch = async (input) => {
+        const url = String(input);
+        if (url === "http://127.0.0.1:9999/files/petonet.png") {
+          return new Response(VALID_PNG, {
+            status: 200,
+            headers: { "content-type": "image/png" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      };
+
+      const mod = createChatMediaModule(
+        {
+          getLatestUserMsgId: () => 1,
+          sendReaction: async () => 1,
+          sendGif: async () => 1,
+          sendFile: async (chatId, filePath, opts) => {
+            assert.equal(existsSync(filePath), true);
+            sent.push({ chatId, filePath, opts, bytes: readFileSync(filePath).length });
+            return 300 + sent.length;
+          },
+        },
+        {
+          workspaceDir: dir,
+          resolveChatId: () => 10,
+          fetchImpl: fetchMock,
+        },
+      );
+
+      assert.equal(mod.policies?.send_file?.risk, "read");
+      const sendFile = getTool(mod, "send_file");
+
+      // 1. Validation: reject missing or ambiguous sources
+      const emptyRes = await sendFile.execute({} as never, { conversationId: 1 } as never, {} as never);
+      assert.equal(isErr(emptyRes), true);
+      const multiRes = await sendFile.execute(
+        { path: "wolf-fox.png", url: "http://127.0.0.1:9999/files/petonet.png" } as never,
+        { conversationId: 1 } as never,
+        {} as never,
+      );
+      assert.equal(isErr(multiRes), true);
+
+      // 2. Relative workspace path
+      const localRes = await sendFile.execute(
+        { path: "wolf-fox.png", caption: "Aquí tens!" } as never,
+        { conversationId: 1 } as never,
+        {} as never,
+      );
+      assert.equal(isErr(localRes), false);
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0]!.filePath, localPng);
+      assert.equal(sent[0]!.opts?.caption, "Aquí tens!");
+      assert.equal(sent[0]!.opts?.filename, "wolf-fox.png");
+      assert.equal(existsSync(localPng), true, "local workspace file must not be deleted");
+
+      // 3. URL download (including LAN http://) + temp cleanup
+      const urlRes = await sendFile.execute(
+        { url: "http://127.0.0.1:9999/files/petonet.png" } as never,
+        { conversationId: 1 } as never,
+        {} as never,
+      );
+      assert.equal(isErr(urlRes), false);
+      assert.equal(sent.length, 2);
+      assert.equal(sent[1]!.opts?.filename, "petonet.png");
+      assert.equal(existsSync(sent[1]!.filePath), false, "temp downloaded file must be cleaned up");
+
+      // 4. Base64 data URI with as_document=true
+      const b64Res = await sendFile.execute(
+        {
+          base64: `data:image/png;base64,${VALID_PNG.toString("base64")}`,
+          filename: "kiss",
+          as_document: true,
+        } as never,
+        { conversationId: 1 } as never,
+        {} as never,
+      );
+      assert.equal(isErr(b64Res), false);
+      assert.equal(sent.length, 3);
+      assert.equal(sent[2]!.opts?.filename, "kiss.png");
+      assert.equal(sent[2]!.opts?.viewtype, "File");
+      assert.equal(existsSync(sent[2]!.filePath), false, "temp base64 file must be cleaned up");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

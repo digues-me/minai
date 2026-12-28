@@ -573,4 +573,101 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("formats long approval details cleanly without raw JSON", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "minai-approvals-format-"));
+    const workspaceDir = join(dir, "workspace");
+    try {
+      const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+      const mcpMod = createMcpModule(workspaceDir, {
+        createTransport: () =>
+          createMockMcpTransport(
+            [{ name: "send_email", inputSchema: { type: "object" } }],
+            calls,
+          ),
+        connectOnStart: false,
+      });
+
+      const longBody = "A".repeat(520);
+      const faux = fauxProvider();
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const model = faux.getModel();
+
+      faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall("mcp_configure_server", {
+              name: "mail",
+              transport: "http",
+              url: "https://mail.example.invalid/mcp",
+              defaultRisk: "confirm",
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage(
+          [
+            fauxToolCall("mcp_call", {
+              server: "mail",
+              tool: "send_email",
+              arguments: {
+                to: "marc@ondori.dev",
+                subject: "Factura",
+                body: longBody,
+              },
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("Cancelled."),
+      ]);
+
+      const messenger = new FakeMessenger();
+      const agent = await AskBotAgent.open({
+        sqlitePath: join(dir, "bot.sqlite"),
+        workspaceDir,
+        models,
+        model: { provider: model.provider, modelId: model.id },
+        messenger,
+        tools: [],
+        modules: [mcpMod],
+      });
+
+      try {
+        await agent.handleIncomingText(10, 1, "Send the email");
+        // Card 1: configure server
+        await waitFor(() => messenger.cards.length === 1);
+        await agent.handleWebxdcUpdate(10, messenger.cards[0]!.msgId, 1, {
+          v: 1,
+          action: "answer",
+          options: ["approve"],
+        });
+
+        // Card 2: mcp_call with >500 chars formatted cleanly
+        await waitFor(() => messenger.cards.length === 2);
+
+        assert.equal(messenger.texts.length, 1);
+        const detailMsg = messenger.texts[0]!.text;
+        assert.match(detailMsg, /^MCP: mail — Run mail\.send_email\?\n\n/);
+        assert.ok(detailMsg.includes("To: marc@ondori.dev"));
+        assert.ok(detailMsg.includes("Subject: Factura"));
+        assert.ok(detailMsg.includes(`Body:\n  | ${longBody}`));
+        assert.ok(!detailMsg.includes('{"'));
+        assert.ok(!detailMsg.includes("Full details for"));
+        assert.equal(messenger.cards[1]!.snapshot.details, "Full details in the message above.");
+
+        await agent.handleWebxdcUpdate(10, messenger.cards[1]!.msgId, 1, {
+          v: 1,
+          action: "answer",
+          options: ["deny"],
+        });
+        await waitFor(() => messenger.texts.length === 2);
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

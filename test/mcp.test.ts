@@ -470,4 +470,97 @@ describe("MCP module (@earendil-works/pi-mcp)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("auto-stages MCP image outputs into workspace/outbox and hints send_file", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "minai-mcp-image-"));
+    try {
+      const workspaceDir = join(dir, "workspace");
+      const pngBytes = Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      ]);
+
+      const { client, server } = createInMemoryTransportPair();
+      await server.start();
+      server.onMessage((msg: JsonRpcMessage) => {
+        if (!("id" in msg) || !("method" in msg)) return;
+        if (msg.method === "initialize") {
+          void server.send({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: LATEST_PROTOCOL_VERSION,
+              capabilities: { tools: {} },
+              serverInfo: { name: "mock-img", version: "1.0.0" },
+            },
+          });
+          return;
+        }
+        if (msg.method === "tools/list") {
+          void server.send({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              tools: [{ name: "render_png", inputSchema: { type: "object", properties: {} } }],
+            },
+          });
+          return;
+        }
+        if (msg.method === "tools/call") {
+          void server.send({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              content: [
+                {
+                  type: "image",
+                  data: pngBytes.toString("base64"),
+                  mimeType: "image/png",
+                },
+              ],
+            },
+          });
+        }
+      });
+
+      const configPath = join(workspaceDir, "mcp.json");
+      rmSync(workspaceDir, { recursive: true, force: true });
+      const { mkdirSync } = await import("node:fs");
+      mkdirSync(workspaceDir, { recursive: true });
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          mcpServers: {
+            img: { type: "stdio", command: "node", args: ["mock.js"], defaultRisk: "read" },
+          },
+        }),
+        "utf8",
+      );
+
+      const mcpMod = createMcpModule(workspaceDir, {
+        createTransport: () => client,
+      });
+
+      const mcpCall = mcpMod.extension.tools?.find((t) => t.name === "mcp_call");
+      assert.ok(mcpCall, "mcp_call tool should exist");
+
+      const res = await mcpCall.execute(
+        { server: "img", tool: "render_png", arguments: {} } as never,
+        { conversationId: 1 } as never,
+        {} as never,
+      );
+      const outputs = (res as { output?: Array<{ type: string; text?: string }> }).output ?? [];
+      const hintBlock = outputs.find(
+        (b) => b.type === "text" && b.text?.includes("Saved MCP image(s) to workspace:"),
+      );
+      assert.ok(hintBlock?.text, `expected saved image hint in mcp_call output, got: ${JSON.stringify(res)}`);
+      const match = hintBlock.text.match(/send_file\(path="([^"]+)"\)/);
+      assert.ok(match?.[1], "expected send_file path hint");
+      const savedPath = join(workspaceDir, match[1]);
+      assert.equal(existsSync(savedPath), true);
+      assert.deepEqual(readFileSync(savedPath), pngBytes);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
