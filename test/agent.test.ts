@@ -16,6 +16,7 @@ import {
   createConfiguredModels,
   parseFallbackModels,
   parseModelPresets,
+  parseModelRef,
   parseRetryAfterMs,
   selectEffectiveModel,
 } from "../src/agent.ts";
@@ -480,19 +481,96 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
     });
     assert.ok(models.getModel("openai", "gpt-6.2-sol"));
     assert.ok(models.getModel("opencode-go", "claude-haiku-5-5"));
+    assert.ok(models.getModel("opencode-go", "deepseek-v4.1-flash"));
+    assert.ok(models.getModel("opencode-go", "muse-ember-1.1"));
+    assert.ok(models.getModel("opencode-go", "kimi-k3.2-flash"));
+    assert.ok(models.getModel("opencode-go", "subq-savant-1.5"));
+    assert.ok(models.getModel("opencode-go", "minimax-m4"));
+    // Non-vision opencode-go models are hidden/excluded from the catalog.
+    assert.equal(models.getModel("opencode-go", "deepseek-v4-pro"), undefined);
+    assert.equal(models.getModel("opencode-go", "glm-5.3"), undefined);
+    assert.equal(models.getModel("opencode-go", "glm-5.3-fast"), undefined);
+    assert.equal(models.getModel("opencode-go", "beam-contributor"), undefined);
     assert.ok(models.getModel("local-ai", "Muse-Glimmer-1.5-30B-Uncensored-MLX-oQ6e"));
 
     const presets = parseModelPresets(
-      "gpt=openai/gpt-6.2-sol,glimmer=local-ai/Muse-Glimmer-1.5-30B-Uncensored-MLX-oQ6e,haiku=opencode-go/claude-haiku-5-5",
+      "gpt=openai/gpt-6.2-sol,ds=opencode-go/deepseek-v4.1-flash,ember=opencode-go/muse-ember-1.1,glimmer=local-ai/Muse-Glimmer-1.5-30B-Uncensored-MLX-oQ6e",
       { provider: "openai", modelId: "gpt-6.2-sol" },
     );
     assert.deepEqual(
       presets.map((p) => p.alias),
-      ["gpt", "glimmer", "haiku"],
+      ["gpt", "ds", "ember", "glimmer"],
     );
-    const fallbacks = parseFallbackModels("glimmer,haiku", presets, { provider: "openai", modelId: "gpt-6.2-sol" });
-    assert.equal(fallbacks.length, 2);
-    assert.equal(fallbacks[0]!.provider, "local-ai");
+    const fallbacks = parseFallbackModels("ds,ember,glimmer", presets, { provider: "openai", modelId: "gpt-6.2-sol" });
+    assert.equal(fallbacks.length, 3);
+    assert.equal(fallbacks[0]!.modelId, "deepseek-v4.1-flash");
+    assert.equal(fallbacks[2]!.provider, "local-ai");
+
+    assert.deepEqual(parseModelRef("ember", presets), {
+      provider: "opencode-go",
+      modelId: "muse-ember-1.1",
+    });
+    assert.deepEqual(parseModelRef("opencode-go/subq-savant-1.5", presets), {
+      provider: "opencode-go",
+      modelId: "subq-savant-1.5",
+    });
+    assert.equal(parseModelRef("   ", presets), undefined);
+  });
+
+  it("uses configured routineModel for background routines while preserving per-routine overrides", async () => {
+    const env = makeTempEnv();
+    try {
+      const chatProv = fauxProvider({ provider: "chat-prov" });
+      const routineProv = fauxProvider({ provider: "routine-prov" });
+      const overrideProv = fauxProvider({ provider: "override-prov" });
+      const models = createModels();
+      models.setProvider(chatProv.provider);
+      models.setProvider(routineProv.provider);
+      models.setProvider(overrideProv.provider);
+
+      const chatModel = chatProv.getModel();
+      const routineModel = routineProv.getModel();
+      const overrideModel = overrideProv.getModel();
+
+      routineProv.setResponses([fauxAssistantMessage("Routine ran on cheap model.")]);
+      overrideProv.setResponses([fauxAssistantMessage("Routine ran on explicit override.")]);
+
+      const messenger = new FakeMessenger();
+      const agent = await AskBotAgent.open({
+        sqlitePath: env.sqlitePath,
+        models,
+        model: { provider: chatModel.provider, modelId: chatModel.id },
+        routineModel: { provider: routineModel.provider, modelId: routineModel.id },
+        messenger,
+        tools: createExampleTools(env.notesDir),
+        primaryChatId: 71,
+      });
+
+      try {
+        const res1 = await agent.runRoutine({
+          routineId: "r-default",
+          slotKey: "s1",
+          prompt: "Check inbox",
+          maxTurns: 2,
+        });
+        assert.equal(res1.failed, undefined);
+        assert.equal(res1.text, "Routine ran on cheap model.");
+
+        const res2 = await agent.runRoutine({
+          routineId: "r-override",
+          slotKey: "s2",
+          prompt: "Deep check",
+          maxTurns: 2,
+          model: { provider: overrideModel.provider, modelId: overrideModel.id },
+        });
+        assert.equal(res2.failed, undefined);
+        assert.equal(res2.text, "Routine ran on explicit override.");
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      env.cleanup();
+    }
   });
 
   it("classifies quota, auth, turn_limit, and context overflow errors cleanly", () => {

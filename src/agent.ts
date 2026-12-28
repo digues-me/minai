@@ -610,6 +610,19 @@ export function parseFallbackModels(
   return out;
 }
 
+export function parseModelRef(
+  raw: string | undefined,
+  presets: readonly ModelPreset[],
+): ModelRef | undefined {
+  const token = raw?.trim();
+  if (!token) return undefined;
+  const byAlias = presets.find((p) => p.alias.toLowerCase() === token.toLowerCase());
+  if (byAlias) {
+    return { provider: byAlias.provider, modelId: byAlias.modelId };
+  }
+  return parseProviderModelSpec(token) ?? undefined;
+}
+
 function sameModel(a: ModelRef | undefined, b: ModelRef | undefined): boolean {
   if (!a || !b) return false;
   return a.provider === b.provider && a.modelId === b.modelId;
@@ -922,10 +935,27 @@ function createOpenAICompatibleProvider(cfg: {
   });
 }
 
+function createVisionOnlyOpenCodeGoProvider() {
+  const base = opencodeGoProvider();
+  const hasImageInput = (m: { readonly input?: readonly string[] }): boolean =>
+    Array.isArray(m.input) && m.input.includes("image");
+  return {
+    ...base,
+    getModels: () => base.getModels().filter(hasImageInput),
+    ...(base.getAllModels
+      ? {
+          getAllModels: () =>
+            base.getAllModels!().filter((m) => !("input" in m) || hasImageInput(m)),
+        }
+      : {}),
+  };
+}
+
 /**
  * Configures pi-ai with cloud providers (Anthropic, OpenAI, Google, OpenRouter,
- * OpenCode Go), optional file-backed OAuth credentials (data/oauth.json), and an
- * optional OpenAI-compatible local-ai provider (e.g. oMLX / Ollama / LM Studio).
+ * OpenCode Go vision-capable models), optional file-backed OAuth credentials
+ * (data/oauth.json), and an optional OpenAI-compatible local-ai provider
+ * (e.g. oMLX / Ollama / LM Studio).
  */
 export function createConfiguredModels(cfg: ProviderConfig): MutableModels {
   const credentials = cfg.credentialsPath ? new FileCredentialStore(cfg.credentialsPath) : undefined;
@@ -935,7 +965,7 @@ export function createConfiguredModels(cfg: ProviderConfig): MutableModels {
   models.setProvider(openaiProvider());
   models.setProvider(googleProvider());
   models.setProvider(openrouterProvider());
-  models.setProvider(opencodeGoProvider());
+  models.setProvider(createVisionOnlyOpenCodeGoProvider());
 
   if (cfg.localAi && cfg.localAi.baseUrl && cfg.localAi.modelIds.length > 0) {
     models.setProvider(
@@ -972,6 +1002,7 @@ export interface AskBotOptions {
   readonly model: ModelRef;
   readonly modelPresets?: readonly ModelPreset[];
   readonly fallbackModels?: readonly ModelRef[];
+  readonly routineModel?: ModelRef;
   readonly messenger: BotMessenger;
   readonly tools: readonly RegisteredBotTool[];
   readonly modules?: readonly BotModule[];
@@ -1002,6 +1033,7 @@ export class AskBotAgent {
   readonly #model: ModelRef;
   readonly #modelPresets: readonly ModelPreset[];
   readonly #fallbackModels: readonly ModelRef[];
+  readonly #routineModel?: ModelRef;
   readonly #maxTurns: number;
   readonly #maxDailyCostUsd: number;
   readonly #maxBackgroundCostUsd: number;
@@ -1063,6 +1095,7 @@ export class AskBotAgent {
     mediaBurstMs = 1500,
     getSharedVoiceMode: () => VoiceReplyMode = () => defaultVoiceReplyMode,
     setSharedVoiceMode: (mode: VoiceReplyMode) => void = () => {},
+    routineModel?: ModelRef,
   ) {
     this.#harness = harness;
     this.#models = models;
@@ -1070,6 +1103,7 @@ export class AskBotAgent {
     this.#model = model;
     this.#modelPresets = modelPresets;
     this.#fallbackModels = fallbackModels;
+    this.#routineModel = routineModel;
     this.#maxTurns = maxTurns;
     this.#maxDailyCostUsd = maxDailyCostUsd;
     this.#maxBackgroundCostUsd = maxBackgroundCostUsd;
@@ -1631,6 +1665,15 @@ export class AskBotAgent {
                   provider: m.provider,
                   modelId: m.modelId,
                 })),
+                ...(options.routineModel
+                  ? {
+                      routine: {
+                        alias: formatModelLabel(options.routineModel),
+                        provider: options.routineModel.provider,
+                        modelId: options.routineModel.modelId,
+                      },
+                    }
+                  : {}),
               }),
             },
           ],
@@ -1641,7 +1684,7 @@ export class AskBotAgent {
     const SetModelParams = obj({
       model: str({
         description:
-          "Model alias from list_models (e.g. 'qwen4', 'argon', 'glimmer') or 'provider/modelId'",
+          "Model alias from list_models (e.g. 'ds', 'ember', 'savant', 'glimmer') or 'provider/modelId'",
       }),
     });
     const setModelTool = defineTool({
@@ -2454,6 +2497,7 @@ export class AskBotAgent {
       (mode) => {
         sharedVoiceReplyMode = mode;
       },
+      options.routineModel,
     );
   }
 
@@ -2735,7 +2779,7 @@ export class AskBotAgent {
 
     this.#activeBackgroundRuns += 1;
     try {
-      const preferredModel = state?.activeModel ?? this.#model;
+      const preferredModel = this.#routineModel ?? state?.activeModel ?? this.#model;
       const desiredModel =
         params.model ??
         selectEffectiveModel({

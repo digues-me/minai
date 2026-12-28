@@ -8,6 +8,7 @@ import {
   createConfiguredModels,
   parseFallbackModels,
   parseModelPresets,
+  parseModelRef,
 } from "./agent.ts";
 import { DeltaChatTransport } from "./deltachat.ts";
 import { createChatMediaModule } from "./modules/chat-media.ts";
@@ -60,6 +61,7 @@ async function main(): Promise<void> {
     defaultModel,
     autoFallback,
   );
+  const routineModel = parseModelRef(process.env.AI_ROUTINE_MODEL, modelPresets);
 
   const localAiBaseUrl = process.env.LOCAL_AI_BASE_URL?.trim() || undefined;
   const localAiModelIds = Array.from(
@@ -71,6 +73,7 @@ async function main(): Promise<void> {
         .filter(Boolean),
       ...modelPresets.filter((p) => p.provider === "local-ai").map((p) => p.modelId),
       ...fallbackModels.filter((m) => m.provider === "local-ai").map((m) => m.modelId),
+      ...(routineModel?.provider === "local-ai" ? [routineModel.modelId] : []),
       ...(provider === "local-ai" ? [modelId] : []),
     ]),
   );
@@ -197,6 +200,7 @@ async function main(): Promise<void> {
     model: defaultModel,
     modelPresets,
     fallbackModels,
+    routineModel,
     messenger: dc,
     tools,
     modules,
