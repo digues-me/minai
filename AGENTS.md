@@ -11,3 +11,8 @@
 
 ## `webxdc-native` ecosystem parity
 - Whenever you add or update `webxdc-native` protocol behavior (`ask`, `presence`, `bot-avatar`, `bot-config`, `/sync` anchor recovery, or vendored `.xdc` fallbacks) in `minai`, always check and keep `/Volumes/development/projects/webxdc-native` and `/Volumes/development/projects/webxdc-native-bridge` in sync too. Do not update `minai` and `digues` while leaving `webxdc-native-bridge` behind.
+
+## Live deployment (Lima VM `minai`)
+- The live bot runs inside the `minai` Lima VM at `/home/marc.guest/minai` under `systemctl --user` (`minai.service`), not directly from this git checkout. Committing and pushing to `origin/main` does not update the running bot.
+- Whenever you fix a bug or change bot behavior in this repo, always treat deploying to the `minai` Lima VM and restarting `minai.service` as an explicit pending step in the final report (and ask Marc for confirmation before deploying/restarting unless he already approved it).
+- If a change touches `templates/RULES.md`, `templates/SOUL.md`, or `templates/MEMORY.md`, remember `ensureWorkspaceSeeded` does not overwrite existing files in `/home/marc.guest/minai/data/workspace/`. Always inspect the live workspace file on the VM and include updating it in the deploy step.
