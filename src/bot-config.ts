@@ -58,7 +58,7 @@ const ALLOWED_DOCS: ReadonlyArray<{ readonly id: string; readonly name: string; 
 const ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
 const BIDI_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 const CTRL_SINGLE_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/g;
-const CTRL_MULTI_RE = /[\u0000-\u0009\u000B-\u001F\u007F-\u009F\u2028\u2029]/g;
+const CTRL_MULTI_RE = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u2028\u2029]/g;
 
 let cachedBotConfigXdc: Buffer | null = null;
 
@@ -140,8 +140,9 @@ export function buildWorkspaceConfigSnapshot(
     };
   }
 
+  const seenRoutineIds = new Set<string>();
   const routines: BotConfigRoutine[] = loadRoutines(join(workspaceDir, "routines"))
-    .filter((r) => ID_RE.test(r.id))
+    .filter((r) => ID_RE.test(r.id) && !seenRoutineIds.has(r.id) && (seenRoutineIds.add(r.id), true))
     .slice(0, 12)
     .map((r) => ({
       id: r.id,
@@ -158,8 +159,10 @@ export function buildWorkspaceConfigSnapshot(
     const raw = existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
     const normalized = raw.replace(/\r\n?/g, "\n").replace(CTRL_MULTI_RE, "").replace(BIDI_RE, "");
     const cps = Array.from(normalized);
-    const fitsLimit = cps.length <= MAX_DOC_CONTENT_CODE_POINTS;
-    const content = fitsLimit ? normalized : cps.slice(0, MAX_DOC_CONTENT_CODE_POINTS).join("");
+    const fitsLimit = cps.length <= MAX_DOC_CONTENT_CODE_POINTS && normalized === raw.replace(/\r\n?/g, "\n");
+    const content = cps.length <= MAX_DOC_CONTENT_CODE_POINTS
+      ? normalized
+      : cps.slice(0, MAX_DOC_CONTENT_CODE_POINTS).join("");
     rawDocs.push({
       id: spec.id,
       name: spec.name,
@@ -169,9 +172,9 @@ export function buildWorkspaceConfigSnapshot(
     });
   }
 
-  // Ensure serialized envelope stays <= 8,192 bytes by truncating longest docs read-only if needed.
+  // Ensure serialized envelope stays <= 8,192 UTF-8 bytes by trimming largest docs (by UTF-8 bytes) read-only.
   const documents: BotConfigDocument[] = [...rawDocs];
-  for (let guard = 0; guard < 12; guard += 1) {
+  for (let guard = 0; guard < 24; guard += 1) {
     const candidate: BotConfigSnapshot = {
       v: 1,
       seq: opts.seq,
@@ -182,26 +185,30 @@ export function buildWorkspaceConfigSnapshot(
       routines,
       settings: [],
     };
-    const bytes = Buffer.byteLength(JSON.stringify(buildBotConfigEnvelope(candidate, { isOpening: opts.seq === 1 })), "utf8");
+    const bytes = Buffer.byteLength(
+      JSON.stringify(buildBotConfigEnvelope(candidate, { isOpening: opts.seq === 1 })),
+      "utf8",
+    );
     if (bytes <= MAX_BOT_CONFIG_UPDATE_BYTES) {
       return candidate;
     }
-    // Trim the largest document and mark it read-only so the user never saves a truncated copy.
-    let largestIdx = 0;
-    let largestLen = -1;
+    let largestIdx = -1;
+    let largestBytes = 0;
     for (let i = 0; i < documents.length; i += 1) {
-      if (documents[i]!.content.length > largestLen) {
-        largestLen = documents[i]!.content.length;
+      const docBytes = Buffer.byteLength(documents[i]!.content, "utf8");
+      if (docBytes > largestBytes) {
+        largestBytes = docBytes;
         largestIdx = i;
       }
     }
-    const target = documents[largestIdx];
-    if (!target || target.content.length === 0) break;
-    const nextLen = Math.max(0, Math.floor(target.content.length * 0.6) - 64);
+    if (largestIdx === -1) break;
+    const target = documents[largestIdx]!;
+    const cps = Array.from(target.content);
+    const nextCount = Math.max(0, Math.floor(cps.length * 0.5) - 32);
     documents[largestIdx] = {
       ...target,
       editable: false,
-      content: Array.from(target.content).slice(0, nextLen).join(""),
+      content: cps.slice(0, nextCount).join(""),
     };
   }
 
@@ -267,11 +274,11 @@ function updateRoutineEnabledOnDisk(routinesDir: string, routineId: string, enab
     const match = raw.match(/^(---\r?\n)([\s\S]*?)(\r?\n---\r?\n[\s\S]*)$/);
     if (!match) continue;
     const fm = match[2]!;
-    const id = fm.match(/^id:\s*(.+)$/m)?.[1]?.trim() || file.replace(/\.md$/, "");
+    const id = fm.match(/^id:[ \t]*([^\r\n]+)$/m)?.[1]?.trim() || file.replace(/\.md$/, "");
     if (id !== routineId) continue;
 
-    const updatedFm = /^enabled:\s*.+$/m.test(fm)
-      ? fm.replace(/^enabled:\s*.+$/m, `enabled: ${enabled ? "true" : "false"}`)
+    const updatedFm = /^enabled:[ \t]*[^\r\n]*$/m.test(fm)
+      ? fm.replace(/^enabled:[ \t]*[^\r\n]*$/m, `enabled: ${enabled ? "true" : "false"}`)
       : `${fm}\nenabled: ${enabled ? "true" : "false"}`;
     writeFileSync(fullPath, `${match[1]}${updatedFm}${match[3]}`, "utf8");
     return true;

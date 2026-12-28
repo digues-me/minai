@@ -1071,6 +1071,21 @@ export class AskBotAgent {
       this.#workspaceDir &&
       this.#messenger.sendBotConfigCard
     ) {
+      // Close previous open config cards in this chat so BotStateDoc stays bounded.
+      const priorSnap = await this.#harness.snapshot(BotStateDoc, context);
+      const priorOpen = Object.values(priorSnap?.configCardsByMsgId ?? {}).filter(
+        (c) => c.chatId === chatId && c.snapshot.state === "open",
+      );
+      for (const old of priorOpen) {
+        if (this.#messenger.sendBotConfigUpdate) {
+          const closed = buildWorkspaceConfigSnapshot(this.#workspaceDir, {
+            seq: old.snapshot.seq + 1,
+            title: old.snapshot.title,
+            state: "closed",
+          });
+          await this.#messenger.sendBotConfigUpdate(chatId, old.msgId, closed).catch(() => {});
+        }
+      }
       const snap = buildWorkspaceConfigSnapshot(this.#workspaceDir, {
         seq: 1,
         title: `${this.#botName} settings`,
@@ -1079,6 +1094,9 @@ export class AskBotAgent {
       await this.#harness.commit(async (tx) => {
         const doc = await tx.doc(BotStateDoc);
         if (!doc.configCardsByMsgId) doc.configCardsByMsgId = {};
+        for (const old of priorOpen) {
+          delete doc.configCardsByMsgId[String(old.msgId)];
+        }
         doc.configCardsByMsgId[String(cfgMsgId)] = { chatId, msgId: cfgMsgId, snapshot: snap };
       }, context);
       return;

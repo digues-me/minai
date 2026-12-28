@@ -209,6 +209,10 @@ export class DeltaChatTransport implements BotMessenger {
     return this.#dc.rpc.getChatSecurejoinQrCode(this.#accountId, null);
   }
 
+  async getDisplayName(): Promise<string | null> {
+    return this.#dc.rpc.getConfig(this.#accountId, "displayname");
+  }
+
   async getAddress(): Promise<string | null> {
     return this.#dc.rpc.getConfig(this.#accountId, "addr");
   }
