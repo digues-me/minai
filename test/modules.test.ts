@@ -203,4 +203,62 @@ describe("Personal agent modules (identity, memory, skills, routines)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("lets the agent create and toggle routines with guardrails via routine tools", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ask-bot-routine-tools-"));
+    try {
+      const workspaceDir = join(dir, "workspace");
+      const faux = fauxProvider();
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const model = faux.getModel();
+
+      faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall("upsert_routine", {
+              id: "morning-brief",
+              prompt: "Summarize weather and calendar.",
+              intervalMinutes: 5,
+              maxTurns: 50,
+              enabled: true,
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage(
+          [fauxToolCall("toggle_routine", { id: "morning-brief", enabled: false })],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("Created and paused morning-brief."),
+      ]);
+
+      const messenger = new FakeMessenger();
+      const agent = await AskBotAgent.open({
+        sqlitePath: join(dir, "bot.sqlite"),
+        models,
+        model: { provider: model.provider, modelId: model.id },
+        messenger,
+        tools: createExampleTools(join(dir, "notes"), { saveNoteRisk: "read" }),
+        modules: [createRoutinesModule(workspaceDir)],
+        workspaceDir,
+      });
+
+      try {
+        await agent.handleIncomingText(88, 1, "Create morning-brief routine then pause it");
+        await waitFor(() => messenger.texts.length === 1);
+        assert.equal(messenger.texts[0]!.text, "Created and paused morning-brief.");
+        const loaded = loadRoutines(join(workspaceDir, "routines"));
+        assert.equal(loaded.length, 1);
+        assert.equal(loaded[0]!.id, "morning-brief");
+        assert.equal(loaded[0]!.intervalMinutes, 15);
+        assert.equal(loaded[0]!.maxTurns, 16);
+        assert.equal(loaded[0]!.enabled, false);
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

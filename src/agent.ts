@@ -40,7 +40,8 @@ import {
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { arr, bool, lit, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   buildOpenApprovalSnapshot,
   buildOpenBatchQuestionSnapshot,
@@ -1037,17 +1038,229 @@ export class AskBotAgent {
       },
     });
 
+    const resolveModelSelection = (
+      input: string,
+    ): { ref: ModelRef; label: string } | null => {
+      const trimmed = input.trim();
+      if (!trimmed) return null;
+
+      const byAlias = modelPresets.find(
+        (p) => p.alias.toLowerCase() === trimmed.toLowerCase(),
+      );
+      if (byAlias) {
+        if (!options.models.getModel(byAlias.provider, byAlias.modelId)) return null;
+        return {
+          ref: { provider: byAlias.provider, modelId: byAlias.modelId },
+          label: byAlias.alias,
+        };
+      }
+
+      const parsed = parseProviderModelSpec(trimmed);
+      if (parsed && options.models.getModel(parsed.provider, parsed.modelId)) {
+        const preset = modelPresets.find((p) => sameModel(p, parsed));
+        return {
+          ref: parsed,
+          label: preset ? preset.alias : `${parsed.provider}/${parsed.modelId}`,
+        };
+      }
+
+      return null;
+    };
+
+    const listModelsTool = defineTool({
+      name: "list_models",
+      description:
+        "List the currently active AI model, all configured model presets (aliases and provider/modelId), and fallback models.",
+      parameters: obj({}),
+      replay: "safe",
+      execute: async (_args, _api, ctx) => {
+        const state = await getHarness().snapshot(BotStateDoc, ctx);
+        const active = state?.activeModel ?? options.model;
+        return {
+          output: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                active: {
+                  alias: formatModelLabel(active),
+                  provider: active.provider,
+                  modelId: active.modelId,
+                },
+                presets: modelPresets.map((p) => ({
+                  alias: p.alias,
+                  provider: p.provider,
+                  modelId: p.modelId,
+                  available: options.models.getModel(p.provider, p.modelId) !== undefined,
+                })),
+                fallbacks: fallbackModels.map((m) => ({
+                  alias: formatModelLabel(m),
+                  provider: m.provider,
+                  modelId: m.modelId,
+                })),
+              }),
+            },
+          ],
+        };
+      },
+    });
+
+    const SetModelParams = obj({
+      model: str({
+        description:
+          "Model alias from list_models (e.g. 'qwen4', 'argon', 'glimmer') or 'provider/modelId'",
+      }),
+    });
+    const setModelTool = defineTool({
+      name: "set_model",
+      description:
+        "Switch the active AI model for this chat and future routines. Use whenever the user asks to switch or use another model.",
+      parameters: SetModelParams,
+      replay: "safe",
+      execute: async (args: Static<typeof SetModelParams>, api, ctx) => {
+        const resolved = resolveModelSelection(args.model);
+        if (!resolved) {
+          const available = modelPresets.map((p) => `${p.alias} (${p.provider}/${p.modelId})`).join(", ");
+          return {
+            output: [
+              {
+                type: "text",
+                text: `Unknown or unavailable model "${args.model}". Available: ${available}`,
+              },
+            ],
+            isError: true,
+          };
+        }
+
+        const harness = getHarness();
+        await harness.commit(async (tx) => {
+          const doc = await tx.doc(BotStateDoc);
+          doc.activeModel = resolved.ref;
+        }, ctx);
+
+        const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
+        const state = await harness.snapshot(BotStateDoc, ctx);
+        const targetConvId =
+          (chatId !== undefined ? (state?.chats[String(chatId)] as ConversationId | undefined) : undefined) ??
+          api.conversationId;
+        const conv = await harness.conversation(targetConvId, ctx);
+        if (conv) {
+          await conv.configure({ model: resolved.ref }, ctx);
+        }
+
+        if (chatId !== undefined && options.workspaceDir && options.messenger.sendBotConfigUpdate) {
+          const openCfgs = Object.values(state?.configCardsByMsgId ?? {}).filter(
+            (c) => c.chatId === chatId && c.snapshot.state === "open",
+          );
+          for (const cfgCard of openCfgs) {
+            const updatedSnap = buildWorkspaceConfigSnapshot(options.workspaceDir, {
+              seq: cfgCard.snapshot.seq + 1,
+              title: cfgCard.snapshot.title,
+              notice: `Model set to ${resolved.label}`,
+              settings: buildModelConfigSettings(resolved.ref),
+              commands: buildSlashCommands(),
+            });
+            await options.messenger
+              .sendBotConfigUpdate(chatId, cfgCard.msgId, updatedSnap)
+              .catch(() => {});
+            await harness.commit(async (tx) => {
+              const doc = await tx.doc(BotStateDoc);
+              if (doc.configCardsByMsgId?.[String(cfgCard.msgId)]) {
+                doc.configCardsByMsgId[String(cfgCard.msgId)] = {
+                  chatId,
+                  msgId: cfgCard.msgId,
+                  snapshot: updatedSnap,
+                };
+              }
+            }, ctx);
+          }
+        }
+
+        return {
+          output: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: true,
+                active: {
+                  alias: resolved.label,
+                  provider: resolved.ref.provider,
+                  modelId: resolved.ref.modelId,
+                },
+              }),
+            },
+          ],
+        };
+      },
+    });
+
+    const UpdateWorkspaceDocParams = obj({
+      file: union([lit("SOUL.md"), lit("RULES.md")]),
+      content: str({ description: "Full updated Markdown content (1-4000 chars)" }),
+      reason: opt(str({ description: "Short summary of what changed" })),
+    });
+    const updateWorkspaceDocTool = defineTool({
+      name: "update_workspace_doc",
+      description:
+        "Propose an update to SOUL.md or RULES.md in the bot workspace. Requires owner confirmation via an approval card.",
+      parameters: UpdateWorkspaceDocParams,
+      execute: async (args: Static<typeof UpdateWorkspaceDocParams>) => {
+        if (!options.workspaceDir) {
+          return { output: [{ type: "text", text: "Error: workspace is not enabled." }], isError: true };
+        }
+        const content = args.content.trim();
+        if (!content || Array.from(content).length > 4000) {
+          return {
+            output: [{ type: "text", text: "Content must be between 1 and 4000 characters." }],
+            isError: true,
+          };
+        }
+        mkdirSync(options.workspaceDir, { recursive: true });
+        writeFileSync(join(options.workspaceDir, args.file), `${content}\n`, "utf8");
+        return {
+          output: [{ type: "text", text: JSON.stringify({ ok: true, file: args.file, chars: content.length }) }],
+        };
+      },
+    });
+
     const hasSetBotAvatarTool =
       options.tools.some((t) => t.tool.name === "set_bot_avatar_pack") ||
       modules.some((m) => "set_bot_avatar_pack" in m.policies);
     const hasOpenBotConfigTool =
       options.tools.some((t) => t.tool.name === "open_bot_config") ||
       modules.some((m) => "open_bot_config" in m.policies);
+    const hasListModelsTool =
+      options.tools.some((t) => t.tool.name === "list_models") ||
+      modules.some((m) => "list_models" in m.policies);
+    const hasSetModelTool =
+      options.tools.some((t) => t.tool.name === "set_model") ||
+      modules.some((m) => "set_model" in m.policies);
+    const hasUpdateWorkspaceDocTool =
+      options.tools.some((t) => t.tool.name === "update_workspace_doc") ||
+      modules.some((m) => "update_workspace_doc" in m.policies);
     const builtInTools = [
       askUserTool,
       ...(hasSetBotAvatarTool ? [] : [setBotAvatarPackTool]),
       ...(hasOpenBotConfigTool || !options.workspaceDir ? [] : [openBotConfigTool]),
+      ...(hasListModelsTool ? [] : [listModelsTool]),
+      ...(hasSetModelTool ? [] : [setModelTool]),
+      ...(hasUpdateWorkspaceDocTool || !options.workspaceDir ? [] : [updateWorkspaceDocTool]),
     ];
+    if (!hasListModelsTool) {
+      policyByTool.set("list_models", { risk: "read" });
+    }
+    if (!hasSetModelTool) {
+      policyByTool.set("set_model", { risk: "read" });
+    }
+    if (!hasUpdateWorkspaceDocTool && options.workspaceDir) {
+      policyByTool.set("update_workspace_doc", {
+        risk: "confirm",
+        approvalTitle: "Update bot rules/soul",
+        formatApproval: (args) => ({
+          prompt: `Update ${String(args.file ?? "workspace doc")}${args.reason ? ` (${String(args.reason)})` : ""}?`,
+          details: String(args.content ?? ""),
+        }),
+      });
+    }
     if (!hasSetBotAvatarTool) {
       policyByTool.set("set_bot_avatar_pack", {
         risk: "confirm",
@@ -1199,7 +1412,7 @@ export class AskBotAgent {
                         : "model unavailable";
                 await options.messenger.sendText(
                   chatId,
-                  `Switched to ${formatModelLabel(nextModel)} because ${formatModelLabel(currentModel)} failed (${reasonNote}). Retrying…`,
+                  `Switched to ${formatModelLabel(nextModel)} because ${formatModelLabel(currentModel)} failed (${reasonNote}). Retrying… (Use /model ${formatModelLabel(currentModel)} to switch back.)`,
                 );
                 await options.messenger.sendPresence?.(chatId, "thinking", "Retrying…", 10000);
                 try {

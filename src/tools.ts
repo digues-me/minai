@@ -45,8 +45,12 @@ const SaveNoteParams = obj({
  *
  * No generic shell or arbitrary filesystem tool is included in the starter.
  */
-export function createExampleTools(notesDir: string): RegisteredBotTool[] {
+export function createExampleTools(
+  notesDir: string,
+  opts?: { saveNoteRisk?: ToolRisk },
+): RegisteredBotTool[] {
   mkdirSync(notesDir, { recursive: true });
+  const saveNoteRisk: ToolRisk = opts?.saveNoteRisk ?? "confirm";
 
   const readNote = defineTool({
     name: "read_note",
@@ -86,7 +90,7 @@ export function createExampleTools(notesDir: string): RegisteredBotTool[] {
     {
       tool: saveNote,
       policy: {
-        risk: "confirm",
+        risk: saveNoteRisk,
         approvalTitle: "Save note",
         formatApproval: (args) => ({
           prompt: `Save note "${String(args.name ?? "")}"?`,

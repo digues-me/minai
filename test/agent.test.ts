@@ -629,4 +629,55 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
       env.cleanup();
     }
   });
+
+  it("allows the agent itself to list and switch models via list_models and set_model tools", async () => {
+    const env = makeTempEnv();
+    try {
+      const primary = fauxProvider({ provider: "primary" });
+      const backup = fauxProvider({ provider: "backup" });
+      const models = createModels();
+      models.setProvider(primary.provider);
+      models.setProvider(backup.provider);
+
+      const primaryModel = primary.getModel();
+      const backupModel = backup.getModel();
+      const presets = [
+        { alias: "primary", provider: primaryModel.provider, modelId: primaryModel.id },
+        { alias: "backup", provider: backupModel.provider, modelId: backupModel.id },
+      ];
+
+      primary.setResponses([
+        fauxAssistantMessage(
+          [fauxToolCall("set_model", { model: "backup" })],
+          { stopReason: "toolUse" },
+        ),
+      ]);
+      backup.setResponses([
+        fauxAssistantMessage("Switched to backup and answering from it."),
+      ]);
+
+      const messenger = new FakeMessenger();
+      const agent = await AskBotAgent.open({
+        sqlitePath: env.sqlitePath,
+        models,
+        model: { provider: primaryModel.provider, modelId: primaryModel.id },
+        modelPresets: presets,
+        messenger,
+        tools: createExampleTools(env.notesDir),
+      });
+
+      try {
+        await agent.handleIncomingText(80, 1, "Switch to backup now");
+        await waitFor(() => messenger.texts.length === 1);
+        assert.equal(messenger.texts[0]!.text, "Switched to backup and answering from it.");
+
+        await agent.handleIncomingText(80, 2, "/model");
+        assert.match(messenger.texts.at(-1)!.text, /Active model: backup/);
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
 });
