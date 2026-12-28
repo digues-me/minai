@@ -47,6 +47,13 @@ import {
   type AskSnapshot,
   type TerminalOutcome,
 } from "./ask.ts";
+import {
+  applyBotConfigAction,
+  buildWorkspaceConfigSnapshot,
+  parseIncomingBotConfigAction,
+  type BotConfigSnapshot,
+} from "./bot-config.ts";
+import { loadRoutines } from "./modules/routines.ts";
 import type { BotMessenger } from "./deltachat.ts";
 import type { BotModule, BotModuleRuntime } from "./modules/types.ts";
 import type { RegisteredBotTool, ToolPolicyMeta } from "./tools.ts";
@@ -66,11 +73,18 @@ export type StoredCard = {
   readonly closed: boolean;
 };
 
+export type StoredConfigCard = {
+  readonly chatId: number;
+  readonly msgId: number;
+  readonly snapshot: BotConfigSnapshot;
+};
+
 export type BotState = {
   chats: Record<string, number>;
   chatByConversation: Record<string, number>;
   cards: Record<string, StoredCard>;
   cardByMsgId: Record<string, string>;
+  configCardsByMsgId: Record<string, StoredConfigCard>;
   lastSerialByMsgId: Record<string, number>;
   deliveredAnswers: Record<string, boolean>;
   dailySpendBaseline: Record<string, number>;
@@ -85,6 +99,7 @@ export const BotStateDoc = defineDoc<BotState>({
     chatByConversation: {},
     cards: {},
     cardByMsgId: {},
+    configCardsByMsgId: {},
     lastSerialByMsgId: {},
     deliveredAnswers: {},
     dailySpendBaseline: {},
@@ -261,6 +276,8 @@ export interface AskBotOptions {
   readonly messenger: BotMessenger;
   readonly tools: readonly RegisteredBotTool[];
   readonly modules?: readonly BotModule[];
+  readonly workspaceDir?: string;
+  readonly botName?: string;
   readonly primaryChatId?: number;
   readonly rulesPath?: string;
   readonly rulesText?: string;
@@ -280,6 +297,8 @@ export class AskBotAgent {
   readonly #maxDailyCostUsd: number;
   readonly #now: () => number;
   readonly #modules: readonly BotModule[];
+  readonly #workspaceDir?: string;
+  readonly #botName: string;
   readonly #primaryChatId?: number;
   readonly #stopCallbacks: Array<() => Promise<void>> = [];
 
@@ -292,6 +311,8 @@ export class AskBotAgent {
     now: () => number,
     modules: readonly BotModule[],
     primaryChatId?: number,
+    workspaceDir?: string,
+    botName = "Minai",
   ) {
     this.#harness = harness;
     this.#messenger = messenger;
@@ -301,6 +322,8 @@ export class AskBotAgent {
     this.#now = now;
     this.#modules = modules;
     this.#primaryChatId = primaryChatId;
+    this.#workspaceDir = workspaceDir;
+    this.#botName = botName;
   }
 
   static async open(options: AskBotOptions, context: Context = BACKGROUND_CONTEXT): Promise<AskBotAgent> {
@@ -571,12 +594,45 @@ export class AskBotAgent {
       },
     });
 
+    const openBotConfigTool = defineTool({
+      name: "open_bot_config",
+      description:
+        "Send a live interactive webxdc-native bot-config v1 card so the owner can view and edit SOUL.md, RULES.md, MEMORY.md, and routines.",
+      parameters: obj({}),
+      replay: "safe",
+      execute: async (_args, api, ctx) => {
+        if (!options.workspaceDir || !options.messenger.sendBotConfigCard) {
+          return { output: [{ type: "text", text: "Error: bot-config is not enabled for this agent." }], isError: true };
+        }
+        const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
+        if (chatId === undefined) {
+          return { output: [{ type: "text", text: "Error: no Delta Chat room bound to this conversation." }], isError: true };
+        }
+        const snap = buildWorkspaceConfigSnapshot(options.workspaceDir, {
+          seq: 1,
+          title: `${options.botName ?? "Minai"} settings`,
+        });
+        const msgId = await options.messenger.sendBotConfigCard(chatId, snap);
+        await getHarness().commit(async (tx) => {
+          const doc = await tx.doc(BotStateDoc);
+          if (!doc.configCardsByMsgId) doc.configCardsByMsgId = {};
+          doc.configCardsByMsgId[String(msgId)] = { chatId, msgId, snapshot: snap };
+        }, ctx);
+        return { output: [{ type: "text", text: JSON.stringify({ ok: true, msgId }) }] };
+      },
+    });
+
     const hasSetBotAvatarTool =
       options.tools.some((t) => t.tool.name === "set_bot_avatar_pack") ||
       modules.some((m) => "set_bot_avatar_pack" in m.policies);
-    const builtInTools = hasSetBotAvatarTool
-      ? [askUserTool]
-      : [askUserTool, setBotAvatarPackTool];
+    const hasOpenBotConfigTool =
+      options.tools.some((t) => t.tool.name === "open_bot_config") ||
+      modules.some((m) => "open_bot_config" in m.policies);
+    const builtInTools = [
+      askUserTool,
+      ...(hasSetBotAvatarTool ? [] : [setBotAvatarPackTool]),
+      ...(hasOpenBotConfigTool || !options.workspaceDir ? [] : [openBotConfigTool]),
+    ];
     if (!hasSetBotAvatarTool) {
       policyByTool.set("set_bot_avatar_pack", {
         risk: "confirm",
@@ -586,6 +642,9 @@ export class AskBotAgent {
           details: String(args.filePath ?? ""),
         }),
       });
+    }
+    if (!hasOpenBotConfigTool && options.workspaceDir) {
+      policyByTool.set("open_bot_config", { risk: "read" });
     }
 
     const hasIdentityModule = modules.some((m) => m.name === "identity");
@@ -825,6 +884,8 @@ export class AskBotAgent {
       nowFn,
       modules,
       options.primaryChatId,
+      options.workspaceDir,
+      options.botName ?? "Minai",
     );
   }
 
@@ -922,6 +983,14 @@ export class AskBotAgent {
         lastSerial: state.lastSerialByMsgId[String(card.msgId)] ?? 0,
       });
     }
+    for (const cfg of Object.values(state.configCardsByMsgId ?? {})) {
+      if (cfg.snapshot.state === "closed") continue;
+      out.push({
+        msgId: cfg.msgId,
+        chatId: cfg.chatId,
+        lastSerial: state.lastSerialByMsgId[String(cfg.msgId)] ?? 0,
+      });
+    }
     return out;
   }
 
@@ -996,6 +1065,25 @@ export class AskBotAgent {
     text: string,
     context: Context = BACKGROUND_CONTEXT,
   ): Promise<void> {
+    const trimmedCmd = text.trim().toLowerCase();
+    if (
+      (trimmedCmd === "/config" || trimmedCmd === "/settings") &&
+      this.#workspaceDir &&
+      this.#messenger.sendBotConfigCard
+    ) {
+      const snap = buildWorkspaceConfigSnapshot(this.#workspaceDir, {
+        seq: 1,
+        title: `${this.#botName} settings`,
+      });
+      const cfgMsgId = await this.#messenger.sendBotConfigCard(chatId, snap);
+      await this.#harness.commit(async (tx) => {
+        const doc = await tx.doc(BotStateDoc);
+        if (!doc.configCardsByMsgId) doc.configCardsByMsgId = {};
+        doc.configCardsByMsgId[String(cfgMsgId)] = { chatId, msgId: cfgMsgId, snapshot: snap };
+      }, context);
+      return;
+    }
+
     const conversationId = await this.#getOrCreateConversation(chatId, context);
 
     const usage = await this.#harness.snapshot(UsageDoc, conversationId, context);
@@ -1044,6 +1132,47 @@ export class AskBotAgent {
   ): Promise<"delivered" | "ignored" | "duplicate" | "closed"> {
     const state = await this.#harness.snapshot(BotStateDoc, context);
     if (!state) return "ignored";
+
+    const configCard = state.configCardsByMsgId?.[String(msgId)];
+    if (configCard && configCard.chatId === chatId && configCard.snapshot.state === "open") {
+      const prevSerial = state.lastSerialByMsgId[String(msgId)] ?? 0;
+      if (serial <= prevSerial) return "ignored";
+
+      const action = parseIncomingBotConfigAction(payload, configCard.snapshot);
+      if (!action || !this.#workspaceDir || !this.#messenger.sendBotConfigUpdate) {
+        await this.#harness.commit(async (tx) => {
+          const doc = await tx.doc(BotStateDoc);
+          if ((doc.lastSerialByMsgId[String(msgId)] ?? 0) < serial) {
+            doc.lastSerialByMsgId[String(msgId)] = serial;
+          }
+        }, context);
+        return "ignored";
+      }
+
+      const workspaceDir = this.#workspaceDir;
+      const nextSnap = await applyBotConfigAction(workspaceDir, configCard.snapshot, action, {
+        onRunRoutine: async (routineId) => {
+          const r = loadRoutines(`${workspaceDir}/routines`).find((item) => item.id === routineId);
+          if (!r) return;
+          void this.runRoutine({
+            routineId: r.id,
+            slotKey: `routine:${r.id}:manual:${this.#now()}`,
+            prompt: r.prompt,
+            maxTurns: r.maxTurns,
+          }).catch(() => {});
+        },
+      });
+      await this.#messenger.sendBotConfigUpdate(chatId, msgId, nextSnap);
+      await this.#harness.commit(async (tx) => {
+        const doc = await tx.doc(BotStateDoc);
+        if (!doc.configCardsByMsgId) doc.configCardsByMsgId = {};
+        doc.configCardsByMsgId[String(msgId)] = { chatId, msgId, snapshot: nextSnap };
+        if ((doc.lastSerialByMsgId[String(msgId)] ?? 0) < serial) {
+          doc.lastSerialByMsgId[String(msgId)] = serial;
+        }
+      }, context);
+      return "delivered";
+    }
 
     const cardId = state.cardByMsgId[String(msgId)];
     if (!cardId) return "ignored";

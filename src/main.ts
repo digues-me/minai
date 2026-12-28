@@ -86,6 +86,8 @@ async function main(): Promise<void> {
     messenger: dc,
     tools,
     modules,
+    workspaceDir,
+    botName: process.env.DC_BOT_NAME?.trim() || "Minai",
     rulesPath: fileURLToPath(new URL("../rules.md", import.meta.url)),
     askTimeoutMs: Number(process.env.ASK_TIMEOUT_SECONDS ?? "3600") * 1000,
     maxReplyChars: Number(process.env.MAX_REPLY_CHARS ?? "900"),

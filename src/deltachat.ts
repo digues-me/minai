@@ -9,6 +9,11 @@ import {
   type AskSnapshot,
 } from "./ask.ts";
 import {
+  buildBotConfigEnvelope,
+  getBotConfigXdcBuffer,
+  type BotConfigSnapshot,
+} from "./bot-config.ts";
+import {
   buildPresenceEvent,
   encodeControlFrame,
   getPresenceXdcBuffer,
@@ -40,6 +45,8 @@ export interface BotMessenger {
   fetchWebxdcUpdates(msgId: number, lastKnownSerial: number): Promise<Array<{ serial: number; payload: unknown }>>;
   sendPresence?(chatId: number, kind: PresenceKind, label?: string, ttlMs?: number): Promise<void>;
   sendBotAvatarPack?(chatId: number, filePath: string): Promise<number | null>;
+  sendBotConfigCard?(chatId: number, snapshot: BotConfigSnapshot): Promise<number>;
+  sendBotConfigUpdate?(chatId: number, msgId: number, snapshot: BotConfigSnapshot): Promise<void>;
 }
 
 export interface DeltaChatConfig {
@@ -325,6 +332,36 @@ export class DeltaChatTransport implements BotMessenger {
     isOpening: boolean,
   ): Promise<void> {
     const envelope = buildStatusUpdateEnvelope(snapshot, { isOpening });
+    const serialized = JSON.stringify(envelope);
+    const key = `${msgId}:${JSON.stringify(envelope.payload)}`;
+    this.#selfUpdatePayloads.set(key, (this.#selfUpdatePayloads.get(key) ?? 0) + 1);
+    await this.#dc.rpc.sendWebxdcStatusUpdate(
+      this.#accountId,
+      msgId,
+      serialized,
+      envelope.summary,
+    );
+  }
+
+  async sendBotConfigCard(chatId: number, snapshot: BotConfigSnapshot): Promise<number> {
+    const xdcPath = join(this.#xdcDir, "settings.config.xdc");
+    writeFileSync(xdcPath, getBotConfigXdcBuffer());
+    const msgId = await this.#dc.rpc.sendMsg(this.#accountId, chatId, {
+      ...this.#emptyMessageData(),
+      file: xdcPath,
+      filename: "settings.config.xdc",
+    });
+    await this.sendBotConfigUpdate(chatId, msgId, snapshot, true);
+    return msgId;
+  }
+
+  async sendBotConfigUpdate(
+    _chatId: number,
+    msgId: number,
+    snapshot: BotConfigSnapshot,
+    isOpening = false,
+  ): Promise<void> {
+    const envelope = buildBotConfigEnvelope(snapshot, { isOpening });
     const serialized = JSON.stringify(envelope);
     const key = `${msgId}:${JSON.stringify(envelope.payload)}`;
     this.#selfUpdatePayloads.set(key, (this.#selfUpdatePayloads.get(key) ?? 0) + 1);
