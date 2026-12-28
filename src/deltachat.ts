@@ -1,7 +1,19 @@
 import { C, type T } from "@deltachat/jsonrpc-client";
 import { startDeltaChat, type DeltaChatOverJsonRpcServer } from "@deltachat/stdio-rpc-server";
 import { randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  copyFileSync,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
 import { detectSupportedImageMimeType } from "./media.ts";
 import {
@@ -121,18 +133,41 @@ export interface EnsureAccountRpc {
 const VIDEO_EXTENSIONS = new Set([".mp4", ".mov", ".webm", ".m4v", ".mkv", ".avi", ".3gp"]);
 const AUDIO_EXTENSIONS = new Set([".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".aac", ".oga"]);
 const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".heic", ".heif", ".bmp"]);
+const PRESERVE_ALPHA_MAX_BYTES = 5 * 1024 * 1024;
+
+function readFileHeaderAndSize(filePath: string, maxBytes = 64): { head: Buffer; size: number } {
+  const fd = openSync(filePath, "r");
+  try {
+    const size = fstatSync(fd).size;
+    const buf = Buffer.allocUnsafe(Math.min(maxBytes, size));
+    const bytesRead = buf.length > 0 ? readSync(fd, buf, 0, buf.length, 0) : 0;
+    return { head: buf.subarray(0, bytesRead), size };
+  } finally {
+    closeSync(fd);
+  }
+}
 
 export function inferOutgoingViewtype(filePath: string, filename?: string): OutgoingFileViewtype {
+  const ext = extname((filename && filename.trim()) || filePath).toLowerCase();
+
   try {
-    const head = readFileSync(filePath).subarray(0, 64);
+    const { head, size } = readFileHeaderAndSize(filePath, 64);
     const mime = detectSupportedImageMimeType(head);
     if (mime === "image/gif") return "Gif";
+    // chatmail/core's check_or_recode_image skips JPEG re-encoding (which drops PNG/WebP
+    // alpha without compositing) when viewtype is "File" and promotes matching .png/.webp
+    // files back to Image automatically.
+    if (
+      size <= PRESERVE_ALPHA_MAX_BYTES &&
+      ((mime === "image/png" && ext === ".png") || (mime === "image/webp" && ext === ".webp"))
+    ) {
+      return "File";
+    }
     if (mime) return "Image";
   } catch {
     // Fall back to extension-based detection if header cannot be read.
   }
 
-  const ext = extname((filename && filename.trim()) || filePath).toLowerCase();
   if (ext === ".gif") return "Gif";
   if (IMAGE_EXTENSIONS.has(ext)) return "Image";
   if (VIDEO_EXTENSIONS.has(ext)) return "Video";

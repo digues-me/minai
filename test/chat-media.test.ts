@@ -156,9 +156,26 @@ describe("chat-media module (reactions and GIFs)", () => {
   it("infers Delta Chat outgoing viewtypes from magic bytes and file extensions", () => {
     const dir = mkdtempSync(join(tmpdir(), "minai-viewtype-"));
     try {
-      const pngPath = join(dir, "opaque-no-ext");
-      writeFileSync(pngPath, VALID_PNG);
-      assert.equal(inferOutgoingViewtype(pngPath), "Image");
+      const pngNoExtPath = join(dir, "opaque-no-ext");
+      writeFileSync(pngNoExtPath, VALID_PNG);
+      assert.equal(inferOutgoingViewtype(pngNoExtPath), "Image");
+      assert.equal(inferOutgoingViewtype(pngNoExtPath, "named.png"), "File");
+
+      const pngExtPath = join(dir, "transparent.png");
+      writeFileSync(pngExtPath, VALID_PNG);
+      assert.equal(inferOutgoingViewtype(pngExtPath), "File");
+
+      const largePngPath = join(dir, "large.png");
+      writeFileSync(largePngPath, Buffer.concat([VALID_PNG, Buffer.alloc(5 * 1024 * 1024)]));
+      assert.equal(inferOutgoingViewtype(largePngPath), "Image");
+
+      const webpExtPath = join(dir, "sticker.webp");
+      writeFileSync(webpExtPath, Buffer.from("RIFF\x10\x00\x00\x00WEBPVP8 "));
+      assert.equal(inferOutgoingViewtype(webpExtPath), "File");
+
+      const jpgPath = join(dir, "photo.jpg");
+      writeFileSync(jpgPath, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]));
+      assert.equal(inferOutgoingViewtype(jpgPath), "Image");
 
       const gifPath = join(dir, "anim-no-ext");
       writeFileSync(gifPath, VALID_GIF);
