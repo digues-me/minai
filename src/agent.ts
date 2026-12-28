@@ -315,6 +315,11 @@ export class AskBotAgent {
 
     const policyByTool = new Map<string, ToolPolicyMeta>();
     for (const item of options.tools) {
+      if (!item.policy) {
+        throw new Error(
+          `Tool "${item.tool.name}" registered without an explicit risk policy`,
+        );
+      }
       policyByTool.set(item.tool.name, item.policy);
     }
 
@@ -572,6 +577,16 @@ export class AskBotAgent {
     const builtInTools = hasSetBotAvatarTool
       ? [askUserTool]
       : [askUserTool, setBotAvatarPackTool];
+    if (!hasSetBotAvatarTool) {
+      policyByTool.set("set_bot_avatar_pack", {
+        risk: "confirm",
+        approvalTitle: "Update bot avatar",
+        formatApproval: (args) => ({
+          prompt: "Publish animated avatar pack and sync profile photo?",
+          details: String(args.filePath ?? ""),
+        }),
+      });
+    }
 
     const hasIdentityModule = modules.some((m) => m.name === "identity");
     const coreExtension = defineExtension({
@@ -625,7 +640,7 @@ export class AskBotAgent {
       hooks: [
         hook(ToolTask, {
           beforeTool: async (call, api, ctx) => {
-            if (call.name === "ask_user" || call.name === "set_bot_avatar_pack") return undefined;
+            if (call.name === "ask_user") return undefined;
 
             const activeChatId = await resolveChatIdForConversation(api.conversationId, ctx);
 
@@ -1112,24 +1127,20 @@ export class AskBotAgent {
       return "duplicate";
     }
 
-    // Task already closed/expired: echo terminal expired snapshot so client UI closes cleanly.
-    let cardToEcho: StoredCard | null = null;
+    // Task already closed/expired: echo terminal expired snapshot BEFORE marking closed so a send failure can retry.
+    const terminal = buildTerminalSnapshot(card.snapshot, { state: "expired" });
+    await this.#messenger.sendAskUpdate(card.chatId, card.msgId, terminal, false);
     await this.#harness.commit(async (tx) => {
       const doc = await tx.doc(BotStateDoc);
       const current = doc.cards[cardId];
       if (current && !current.closed) {
-        cardToEcho = JSON.parse(JSON.stringify(current)) as StoredCard;
-        doc.cards[cardId] = { ...cardToEcho, closed: true };
+        const cloned = JSON.parse(JSON.stringify(current)) as StoredCard;
+        doc.cards[cardId] = { ...cloned, closed: true };
       }
       if ((doc.lastSerialByMsgId[String(msgId)] ?? 0) < serial) {
         doc.lastSerialByMsgId[String(msgId)] = serial;
       }
     }, context);
-    if (cardToEcho) {
-      const closedCard = cardToEcho as StoredCard;
-      const terminal = buildTerminalSnapshot(closedCard.snapshot, { state: "expired" });
-      await this.#messenger.sendAskUpdate(closedCard.chatId, closedCard.msgId, terminal, false);
-    }
     return "closed";
   }
 }

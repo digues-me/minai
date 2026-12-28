@@ -129,7 +129,6 @@ function checkWorstCaseEnvelopeBytes(openSnapshot: AskSnapshot): { ok: true } | 
     return { ok: false, bytes: openBytes };
   }
 
-  let worstTerminal: AskSnapshot;
   if (Array.isArray(openSnapshot.questions)) {
     const worstEmoji = "😀".repeat(MAX_BATCH_TEXT_CODE_POINTS);
     const answers: AskBatchAnswer[] = openSnapshot.questions.map((q) => ({
@@ -137,20 +136,32 @@ function checkWorstCaseEnvelopeBytes(openSnapshot: AskSnapshot): { ok: true } | 
       options: q.selection === "multiple" ? q.options.map((o) => o.id) : [longestOptionId(q.options)],
       ...(q.allowFreeText ? { text: worstEmoji } : {}),
     }));
-    worstTerminal = buildTerminalSnapshot(openSnapshot, { state: "answered", answers });
-  } else {
-    const worstEmoji = "😀".repeat(500);
-    const opts = openSnapshot.options ?? [];
-    worstTerminal = buildTerminalSnapshot(openSnapshot, {
-      state: "answered",
-      options: openSnapshot.selection === "multiple" ? opts.map((o) => o.id) : [longestOptionId(opts)],
-      ...(openSnapshot.allowFreeText ? { text: worstEmoji } : {}),
-    });
+    const worstTerminal = buildTerminalSnapshot(openSnapshot, { state: "answered", answers });
+    const echoBytes = utf8ByteLength(buildStatusUpdateEnvelope(worstTerminal, { isOpening: false }));
+    if (echoBytes > MAX_UPDATE_BYTES) {
+      return { ok: false, bytes: echoBytes };
+    }
+    return { ok: true };
   }
 
-  const echoBytes = utf8ByteLength(buildStatusUpdateEnvelope(worstTerminal, { isOpening: false }));
-  if (echoBytes > MAX_UPDATE_BYTES) {
-    return { ok: false, bytes: echoBytes };
+  const worstEmoji = "😀".repeat(500);
+  const opts = openSnapshot.options ?? [];
+  const candidates: string[][] =
+    openSnapshot.selection === "multiple"
+      ? [opts.map((o) => o.id)]
+      : opts.map((o) => [o.id]);
+  let maxEchoBytes = 0;
+  for (const chosen of candidates) {
+    const terminal = buildTerminalSnapshot(openSnapshot, {
+      state: "answered",
+      options: chosen,
+      ...(openSnapshot.allowFreeText ? { text: worstEmoji } : {}),
+    });
+    const echoBytes = utf8ByteLength(buildStatusUpdateEnvelope(terminal, { isOpening: false }));
+    if (echoBytes > maxEchoBytes) maxEchoBytes = echoBytes;
+  }
+  if (maxEchoBytes > MAX_UPDATE_BYTES) {
+    return { ok: false, bytes: maxEchoBytes };
   }
   return { ok: true };
 }
@@ -451,7 +462,7 @@ export function buildStatusUpdateEnvelope(
 
   const envelope: StatusUpdateEnvelope = {
     payload: snapshotToWirePayload(snapshot),
-    summary: summary.slice(0, 140),
+    summary: Array.from(summary).slice(0, 140).join(""),
   };
   if (snapshot.title !== undefined) {
     envelope.document = snapshot.title;

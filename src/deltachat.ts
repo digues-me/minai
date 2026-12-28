@@ -70,6 +70,7 @@ export class DeltaChatTransport implements BotMessenger {
   readonly #lastPresenceByChat = new Map<number, number>();
   readonly #lastPresenceKeyByChat = new Map<number, string>();
   readonly #presenceGenByChat = new Map<number, number>();
+  readonly #webxdcQueueByMsg = new Map<number, Promise<void>>();
   readonly #activePresenceByChat = new Map<
     number,
     {
@@ -217,7 +218,7 @@ export class DeltaChatTransport implements BotMessenger {
       void this.#handleIncomingMsgId(ev.chatId, ev.msgId, handlers);
     });
     events.on("WebxdcStatusUpdate", (ev) => {
-      void this.#handleWebxdcEvent(ev.msgId, ev.statusUpdateSerial, handlers);
+      this.#enqueueWebxdcEvent(ev.msgId, ev.statusUpdateSerial, handlers);
     });
     events.on("WebxdcRealtimeAdvertisementReceived", (ev) => {
       for (const [chatId, anchorMsgId] of this.#realtimeAnchorByChat) {
@@ -233,20 +234,10 @@ export class DeltaChatTransport implements BotMessenger {
     this.#loadPersistedAnchors();
     void this.#warmUpPersistedAnchors();
 
-    // Process any fresh messages that arrived while the bot was offline.
-    const freshIds = await this.#dc.rpc.getFreshMsgs(this.#accountId);
-    for (const msgId of freshIds) {
-      try {
-        const msg = await this.#dc.rpc.getMessage(this.#accountId, msgId);
-        await this.#handleIncomingMsg(msg, handlers);
-      } catch {
-        // Ignore messages deleted before catch-up read.
-      }
-    }
-
-    // Re-read status updates for all open cards before resuming pi-durable,
-    // so approvals clicked while the bot was offline are delivered before expiry.
+    // Re-read status updates for all open cards BEFORE processing fresh text messages
+    // and before resuming pi-durable, so offline answers are not cancelled by later texts.
     for (const card of openCards) {
+      if (!(await this.#isAuthorizedSingleChat(card.chatId))) continue;
       const updates = await this.fetchWebxdcUpdates(card.msgId, card.lastSerial);
       for (const update of updates) {
         await handlers.onWebxdcUpdate({
@@ -256,6 +247,17 @@ export class DeltaChatTransport implements BotMessenger {
           serial: update.serial,
           payload: update.payload,
         });
+      }
+    }
+
+    // Process any fresh messages that arrived while the bot was offline.
+    const freshIds = await this.#dc.rpc.getFreshMsgs(this.#accountId);
+    for (const msgId of freshIds) {
+      try {
+        const msg = await this.#dc.rpc.getMessage(this.#accountId, msgId);
+        await this.#handleIncomingMsg(msg, handlers);
+      } catch {
+        // Ignore messages deleted before catch-up read.
       }
     }
   }
@@ -525,10 +527,7 @@ export class DeltaChatTransport implements BotMessenger {
     if (this.#presenceGenByChat.get(chatId) !== gen) return;
     this.#scheduleRetransmitBurst(chatId, frame, gen, false);
 
-    const intervalMs =
-      built.event.ttlMs < 3_500
-        ? Math.max(1_000, Math.floor(built.event.ttlMs * 0.5))
-        : Math.max(3_500, Math.floor(built.event.ttlMs * 0.5));
+    const intervalMs = Math.max(3_000, Math.floor(built.event.ttlMs * 0.5));
     const startedAt = Date.now();
     const timer = setInterval(() => {
       if (this.#presenceGenByChat.get(chatId) !== gen) {
@@ -614,6 +613,36 @@ export class DeltaChatTransport implements BotMessenger {
     });
   }
 
+  async #isAuthorizedSingleChat(chatId: number): Promise<boolean> {
+    const chat = await this.#dc.rpc.getBasicChatInfo(this.#accountId, chatId);
+    if (chat.chatType !== "Single") return false;
+    const contactIds = await this.#dc.rpc.getChatContacts(this.#accountId, chatId);
+    for (const contactId of contactIds) {
+      if (contactId === C.DC_CONTACT_ID_SELF) continue;
+      const contact = await this.#dc.rpc.getContact(this.#accountId, contactId);
+      const addr = contact.address.trim().toLowerCase();
+      if (this.#config.allowedContacts.has(addr)) return true;
+    }
+    return false;
+  }
+
+  #enqueueWebxdcEvent(
+    msgId: number,
+    serial: number,
+    handlers: DeltaChatHandlers,
+  ): void {
+    const prev = this.#webxdcQueueByMsg.get(msgId) ?? Promise.resolve();
+    const next = prev
+      .then(() => this.#handleWebxdcEvent(msgId, serial, handlers))
+      .catch(() => {})
+      .finally(() => {
+        if (this.#webxdcQueueByMsg.get(msgId) === next) {
+          this.#webxdcQueueByMsg.delete(msgId);
+        }
+      });
+    this.#webxdcQueueByMsg.set(msgId, next);
+  }
+
   async #handleWebxdcEvent(
     msgId: number,
     serial: number,
@@ -621,8 +650,7 @@ export class DeltaChatTransport implements BotMessenger {
   ): Promise<void> {
     try {
       const msg = await this.#dc.rpc.getMessage(this.#accountId, msgId);
-      const chat = await this.#dc.rpc.getBasicChatInfo(this.#accountId, msg.chatId);
-      if (chat.chatType !== "Single") return;
+      if (!(await this.#isAuthorizedSingleChat(msg.chatId))) return;
 
       const updates = await this.fetchWebxdcUpdates(msgId, Math.max(0, serial - 1));
       for (const update of updates) {
