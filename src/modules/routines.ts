@@ -16,6 +16,7 @@ export const WATCH_MAX_DURATION_SECONDS = 24 * 3600;
 export const MAX_ACTIVE_WATCHES = 5;
 export const MAX_ACTIVE_REMINDERS = 20;
 export const MAX_WATCH_FAILURES = 5;
+export const MAX_ROUTINE_FAILURES = 5;
 const MAX_TIMER_SLEEP_MS = 60_000;
 const MIN_TIMER_SLEEP_MS = 1_000;
 const REMINDER_MIN_DELAY_MS = 15_000;
@@ -363,6 +364,7 @@ const PROBE_BLOCKED_TOOLS = new Set([
   "ask_user",
   "set_model",
   "set_bot_avatar_pack",
+  "set_bot_name",
 ]);
 
 function assertSingleLine(field: string, value: string): string {
@@ -372,9 +374,28 @@ function assertSingleLine(field: string, value: string): string {
   return value.trim();
 }
 
+function findRoutineFilePath(routinesDir: string, routineId: string): string | null {
+  if (!ROUTINE_ID_RE.test(routineId) || !existsSync(routinesDir)) return null;
+  for (const file of readdirSync(routinesDir).filter((f) => f.endsWith(".md")).sort()) {
+    const filePath = join(routinesDir, file);
+    let raw: string;
+    try {
+      raw = readFileSync(filePath, "utf8");
+    } catch {
+      continue;
+    }
+    const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
+    if (!match || !match[2]!.trim()) continue;
+    const rawId = match[1]!.match(/^id:[ \t]*([^\r\n]+)$/m)?.[1]?.trim() || file.replace(/\.md$/, "");
+    if (rawId === routineId) return filePath;
+  }
+  return null;
+}
+
 export function writeRoutineFile(
   routinesDir: string,
   def: Omit<RoutineDefinition, "contentHash">,
+  targetFilePath?: string,
 ): void {
   if (!ROUTINE_ID_RE.test(def.id)) {
     throw new Error(`Invalid routine id "${def.id}"`);
@@ -404,21 +425,21 @@ export function writeRoutineFile(
     for (const extra of def.extraFrontmatter) lines.push(assertSingleLine("extra", extra));
   }
   lines.push("---", def.prompt.trim(), "");
-  atomicWriteFile(join(routinesDir, `${def.id}.md`), lines.join("\n"));
+  atomicWriteFile(targetFilePath ?? join(routinesDir, `${def.id}.md`), lines.join("\n"));
 }
 
 export function setRoutineEnabled(routinesDir: string, routineId: string, enabled: boolean): boolean {
   if (!ROUTINE_ID_RE.test(routineId)) return false;
   const existing = loadRoutines(routinesDir).find((r) => r.id === routineId);
   if (!existing) return false;
-  writeRoutineFile(routinesDir, { ...existing, enabled });
+  const targetFilePath = findRoutineFilePath(routinesDir, routineId) ?? join(routinesDir, `${routineId}.md`);
+  writeRoutineFile(routinesDir, { ...existing, enabled }, targetFilePath);
   return true;
 }
 
 export function deleteRoutineFile(routinesDir: string, routineId: string): boolean {
-  if (!ROUTINE_ID_RE.test(routineId)) return false;
-  const target = join(routinesDir, `${routineId}.md`);
-  if (!existsSync(target)) return false;
+  const target = findRoutineFilePath(routinesDir, routineId);
+  if (!target || !existsSync(target)) return false;
   unlinkSync(target);
   return true;
 }
@@ -839,9 +860,50 @@ export function createRoutinesModule(
         }
 
         inFlight.add(`routine:${r.id}`);
+        const activeRuntime = runtimeRef;
         const modelRef = r.model?.includes("/")
           ? { provider: r.model.slice(0, r.model.indexOf("/")), modelId: r.model.slice(r.model.indexOf("/") + 1) }
           : undefined;
+        const recordFailure = async (errorMsg: string): Promise<void> => {
+          let shouldAutoDisable = false;
+          await mutateState((draft) => {
+            const cur = draft.routines[r.id];
+            if (!cur || cur.contentHash !== r.contentHash) return;
+            cur.lastAt = now;
+            cur.lastStatus = "error";
+            cur.failStreak += 1;
+            cur.lastError = errorMsg;
+            if (cur.failStreak >= MAX_ROUTINE_FAILURES) {
+              shouldAutoDisable = true;
+              cur.failStreak = 0;
+            }
+          }).catch(() => {});
+
+          if (!shouldAutoDisable) return;
+          const currentOnDisk = loadRoutines(routinesDir, {
+            defaultTz,
+            maxGlobalTurns: activeRuntime.maxTurns,
+          }).find((item) => item.id === r.id);
+          if (!currentOnDisk || !currentOnDisk.enabled || currentOnDisk.contentHash !== r.contentHash) {
+            return;
+          }
+          if (!setRoutineEnabled(routinesDir, r.id, false)) return;
+          await activeRuntime.refreshOpenConfigCards?.(`Paused ${r.id} after ${MAX_ROUTINE_FAILURES} failures`).catch(() => {});
+          const targetChatId =
+            r.ownerChatId ?? rt.ownerChatId ?? (await activeRuntime.getDefaultChatId?.().catch(() => undefined));
+          if (targetChatId !== undefined) {
+            try {
+              await activeRuntime.sendDirectMessage?.(
+                targetChatId,
+                `[Routine ${r.id}] Paused after ${MAX_ROUTINE_FAILURES} consecutive failures: ${errorMsg.slice(0, 160)}`,
+                `routine:${r.id}`,
+              );
+            } catch {
+              // Isolate notification failures from scheduler state.
+            }
+          }
+        };
+
         void runtimeRef
           .runRoutine({
             routineId: r.id,
@@ -852,9 +914,13 @@ export function createRoutinesModule(
             model: modelRef,
           })
           .then(async (res) => {
+            if (res.failed) {
+              await recordFailure(res.error || "routine_failed");
+              return;
+            }
             await mutateState((draft) => {
               const cur = draft.routines[r.id];
-              if (!cur) return;
+              if (!cur || cur.contentHash !== r.contentHash) return;
               cur.lastAt = now;
               if (res.skippedReason) {
                 cur.lastStatus = res.skippedReason === "budget" ? "skipped_budget" : cur.lastStatus;
@@ -868,14 +934,7 @@ export function createRoutinesModule(
           })
           .catch(async (err) => {
             logError(`routine ${r.id} failed`, err);
-            await mutateState((draft) => {
-              const cur = draft.routines[r.id];
-              if (!cur) return;
-              cur.lastAt = now;
-              cur.lastStatus = "error";
-              cur.failStreak += 1;
-              cur.lastError = err instanceof Error ? err.message : String(err);
-            }).catch(() => {});
+            await recordFailure(err instanceof Error ? err.message : String(err));
           })
           .finally(() => {
             inFlight.delete(`routine:${r.id}`);
@@ -1081,7 +1140,8 @@ export function createRoutinesModule(
         prompt,
         extraFrontmatter: existing?.extraFrontmatter,
       };
-      writeRoutineFile(routinesDir, def);
+      const existingPath = findRoutineFilePath(routinesDir, id) ?? undefined;
+      writeRoutineFile(routinesDir, def, existingPath);
 
       const now = nowFn();
       const nextAt = computeNextRoutineAt(schedule, now);
@@ -1130,7 +1190,8 @@ export function createRoutinesModule(
         };
       }
       const updated: Omit<RoutineDefinition, "contentHash"> = { ...existing, enabled: args.enabled };
-      writeRoutineFile(routinesDir, updated);
+      const existingPath = findRoutineFilePath(routinesDir, id) ?? undefined;
+      writeRoutineFile(routinesDir, updated, existingPath);
       if (args.enabled) {
         const nextAt = computeNextRoutineAt(existing.schedule, nowFn());
         await mutateState((draft) => {
@@ -1169,6 +1230,8 @@ export function createRoutinesModule(
       await mutateState((draft) => {
         delete draft.routines[id];
       });
+      await runtimeRef?.cleanupRoutineConversation?.(id).catch(() => {});
+      await runtimeRef?.refreshOpenConfigCards?.(`Deleted ${id}`).catch(() => {});
       safeArmTimer();
       return {
         output: [{ type: "text", text: JSON.stringify({ ok: true, deleted: id }) }],

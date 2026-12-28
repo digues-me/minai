@@ -1996,6 +1996,8 @@ export class AskBotAgent {
   async startModules(): Promise<void> {
     const runtime: BotModuleRuntime = {
       runRoutine: (params) => this.runRoutine(params),
+      cleanupRoutineConversation: (routineId) => this.#cleanupRoutineConversation(routineId, BACKGROUND_CONTEXT),
+      refreshOpenConfigCards: (notice) => this.#refreshAllOpenConfigCards(BACKGROUND_CONTEXT, { notice }),
       sendDirectMessage: (chatId, text, source) => this.#sendDirectMessage(chatId, text, source),
       getDefaultChatId: async () => {
         if (this.#primaryChatId !== undefined) return this.#primaryChatId;
@@ -2106,6 +2108,22 @@ export class AskBotAgent {
     await this.#harness.close(context);
   }
 
+  async #cleanupRoutineConversation(
+    routineId: string,
+    context: Context = BACKGROUND_CONTEXT,
+  ): Promise<void> {
+    await this.#harness.commit(async (tx) => {
+      const doc = await tx.doc(BotStateDoc);
+      const convId = doc.routineConversations?.[routineId];
+      if (doc.routineConversations) {
+        delete doc.routineConversations[routineId];
+      }
+      if (convId !== undefined) {
+        delete doc.chatByConversation[convId];
+      }
+    }, context);
+  }
+
   async runRoutine(
     params: {
       routineId: string;
@@ -2116,7 +2134,7 @@ export class AskBotAgent {
       model?: ModelRef;
     },
     context: Context = BACKGROUND_CONTEXT,
-  ): Promise<{ delivered: boolean; text: string; skippedReason?: string }> {
+  ): Promise<{ delivered: boolean; text: string; skippedReason?: string; failed?: boolean; error?: string }> {
     const state = await this.#harness.snapshot(BotStateDoc, context);
     const chatId =
       params.chatId ??
@@ -2203,7 +2221,21 @@ export class AskBotAgent {
       }
 
       if (settled.status !== "done" || settled.type !== "input") {
-        return { delivered: false, text: "" };
+        const reason = "reason" in settled ? String(settled.reason) : settled.status;
+        const detail =
+          "detail" in settled && typeof settled.detail === "string" ? settled.detail : undefined;
+        const isNonFailure =
+          reason === "aborted" ||
+          reason === "reset" ||
+          reason === "interrupted" ||
+          reason === "orphaned";
+        return {
+          delivered: false,
+          text: "",
+          ...(isNonFailure
+            ? { skippedReason: reason }
+            : { failed: true, error: detail ? `${reason}: ${detail}` : reason }),
+        };
       }
       const entry = await conv.commit((tx) => tx.entry(AssistantEntry, settled.answer), context);
       const modelMsg = entry?.model?.[0];
@@ -2744,6 +2776,17 @@ export class AskBotAgent {
       const nextSnap = await applyBotConfigAction(workspaceDir, configCard.snapshot, action, {
         getSettings: () => this.#buildConfigSettings(currentActiveModel),
         getCommands: () => this.#buildSlashCommands(),
+        onToggleRoutine: async (routineId, enabled) => {
+          if (!enabled) return;
+          await this.#harness.commit(async (tx) => {
+            const sched = await tx.doc(SchedulesDoc);
+            const cur = sched.routines[routineId];
+            if (cur) {
+              cur.failStreak = 0;
+              cur.lastError = undefined;
+            }
+          }, context);
+        },
         onRunRoutine: async (routineId) => {
           const r = loadRoutines(`${workspaceDir}/routines`).find((item) => item.id === routineId);
           if (!r) return;
@@ -2752,6 +2795,25 @@ export class AskBotAgent {
             slotKey: `routine:${r.id}:manual:${this.#now()}`,
             prompt: r.prompt,
             maxTurns: r.maxTurns,
+          }).catch(() => {});
+        },
+        onDeleteRoutine: async (routineId) => {
+          await this.#harness.commit(async (tx) => {
+            const sched = await tx.doc(SchedulesDoc);
+            delete sched.routines[routineId];
+            const doc = await tx.doc(BotStateDoc);
+            const convId = doc.routineConversations?.[routineId];
+            if (doc.routineConversations) {
+              delete doc.routineConversations[routineId];
+            }
+            if (convId !== undefined) {
+              delete doc.chatByConversation[convId];
+            }
+          }, context);
+          const label = configCard.snapshot.routines.find((r) => r.id === routineId)?.label ?? routineId;
+          await this.#refreshAllOpenConfigCards(context, {
+            notice: `Deleted ${label}`,
+            excludeMsgId: msgId,
           }).catch(() => {});
         },
         onSetSetting: async (id, value) => {

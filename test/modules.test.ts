@@ -530,4 +530,58 @@ describe("Personal agent modules (identity, memory, skills, routines)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("auto-disables a routine after 5 consecutive failures, notifies once, and resolves frontmatter id != filename", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ask-bot-autofail-"));
+    try {
+      const workspaceDir = join(dir, "workspace");
+      const routinesDir = join(workspaceDir, "routines");
+      mkdirSync(routinesDir, { recursive: true });
+      writeFileSync(
+        join(routinesDir, "custom-file.md"),
+        "---\nid: broken_job\nenabled: true\nintervalMinutes: 15\nmaxTurns: 2\nownerChatId: 42\n---\nCheck broken API.\n",
+        "utf8",
+      );
+
+      let fakeNow = Date.parse("2026-12-28T12:00:00Z");
+      const schedulesState = { routines: {} as Record<string, any>, reminders: {}, watches: {} };
+      const notices: Array<{ chatId: number; text: string }> = [];
+      let runs = 0;
+
+      const mod = createRoutinesModule(workspaceDir, { tickMs: 25, now: () => fakeNow });
+      const stop = await mod.start!({
+        runRoutine: async () => {
+          runs += 1;
+          return { delivered: false, text: "", failed: true, error: "model_error: 503" };
+        },
+        sendDirectMessage: async (chatId, text) => {
+          notices.push({ chatId, text });
+          return true;
+        },
+        getDefaultChatId: async () => 42,
+        getSchedulesState: async () => schedulesState as any,
+        updateSchedulesState: async (mutator) => {
+          mutator(schedulesState as any);
+        },
+      });
+
+      try {
+        await waitFor(() => Boolean(schedulesState.routines.broken_job));
+        for (let i = 1; i <= 5; i += 1) {
+          fakeNow += 15 * 60_000 + 1_000;
+          await waitFor(() => runs >= i);
+        }
+        await waitFor(() => notices.length === 1);
+        assert.equal(notices[0]!.chatId, 42);
+        assert.match(notices[0]!.text, /Paused after 5 consecutive failures: model_error: 503/);
+        const updatedRaw = readFileSync(join(routinesDir, "custom-file.md"), "utf8");
+        assert.match(updatedRaw, /enabled: false/);
+        assert.equal(schedulesState.routines.broken_job.failStreak, 0);
+      } finally {
+        await stop();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -11,7 +11,9 @@ export interface BotModuleRuntime {
     maxTurns: number;
     chatId?: number;
     model?: { provider: string; modelId: string };
-  }): Promise<{ delivered: boolean; text: string; skippedReason?: string }>;
+  }): Promise<{ delivered: boolean; text: string; skippedReason?: string; failed?: boolean; error?: string }>;
+  cleanupRoutineConversation?(routineId: string): Promise<void>;
+  refreshOpenConfigCards?(notice?: string): Promise<void>;
   sendDirectMessage?(chatId: number, text: string, source: string): Promise<boolean>;
   getDefaultChatId?(): Promise<number | undefined>;
   resolveChatIdForConversation?(conversationId: number): Promise<number | undefined>;

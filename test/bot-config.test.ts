@@ -151,6 +151,30 @@ describe("minai bot-config v1", () => {
         "utf8",
       );
       assert.ok(fittedBytes <= MAX_BOT_CONFIG_UPDATE_BYTES, `expected <= 8192 bytes, got ${fittedBytes}`);
+
+      // delete_routine is advertised via canDelete, rejects unknown IDs, deletes the file, and fires onDeleteRoutine.
+      assert.equal(snapWithCmds.routines[0]?.canDelete, true);
+      assert.equal(
+        parseIncomingBotConfigAction(
+          { v: 1, seq: 1, action: "delete_routine", id: "nonexistent" },
+          snapWithCmds,
+        ),
+        null,
+      );
+      const delAction = parseIncomingBotConfigAction(
+        { v: 1, seq: 1, action: "delete_routine", id: "daily-checkin" },
+        snapWithCmds,
+      );
+      assert.ok(delAction);
+      const deletedIds: string[] = [];
+      const snapAfterDelete = await applyBotConfigAction(dir, snapWithCmds, delAction, {
+        onDeleteRoutine: async (id) => {
+          deletedIds.push(id);
+        },
+      });
+      assert.deepEqual(deletedIds, ["daily-checkin"]);
+      assert.equal(snapAfterDelete.routines.length, 0);
+      assert.equal(snapAfterDelete.notice, "Deleted Daily Checkin");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

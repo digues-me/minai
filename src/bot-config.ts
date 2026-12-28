@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { formatRoutineSchedule, loadRoutines, setRoutineEnabled } from "./modules/routines.ts";
+import { deleteRoutineFile, formatRoutineSchedule, loadRoutines, setRoutineEnabled } from "./modules/routines.ts";
 
 export const MAX_BOT_CONFIG_UPDATE_BYTES = 8_192;
 export const MAX_DOC_CONTENT_CODE_POINTS = 4_000;
@@ -23,6 +23,7 @@ export type BotConfigRoutine = {
   readonly schedule?: string;
   readonly enabled: boolean;
   readonly canRunNow: boolean;
+  readonly canDelete?: boolean;
 };
 
 export type BotConfigSetting = {
@@ -56,6 +57,7 @@ export type BotConfigAction =
   | { readonly action: "update_document"; readonly seq: number; readonly id: string; readonly baseRev: string; readonly content: string }
   | { readonly action: "toggle_routine"; readonly seq: number; readonly id: string; readonly enabled: boolean }
   | { readonly action: "run_routine"; readonly seq: number; readonly id: string }
+  | { readonly action: "delete_routine"; readonly seq: number; readonly id: string }
   | { readonly action: "set_setting"; readonly seq: number; readonly id: string; readonly value: boolean | string }
   | { readonly action: "close"; readonly seq: number };
 
@@ -243,6 +245,7 @@ export function buildWorkspaceConfigSnapshot(
       schedule: formatRoutineSchedule(r),
       enabled: r.enabled,
       canRunNow: true,
+      canDelete: true,
     }));
 
   const commands = sanitizeBotConfigCommands(opts.commands);
@@ -374,6 +377,11 @@ export function parseIncomingBotConfigAction(
     if (!r || !r.canRunNow) return null;
     return { action: "run_routine", seq: snapshot.seq, id: raw.id };
   }
+  if (raw.action === "delete_routine") {
+    const r = snapshot.routines.find((item) => item.id === raw.id);
+    if (!r || !r.canDelete) return null;
+    return { action: "delete_routine", seq: snapshot.seq, id: raw.id };
+  }
   if (raw.action === "set_setting") {
     const s = snapshot.settings.find((item) => item.id === raw.id);
     if (!s) return null;
@@ -392,7 +400,9 @@ export async function applyBotConfigAction(
   current: BotConfigSnapshot,
   action: BotConfigAction,
   opts?: {
+    onToggleRoutine?: (routineId: string, enabled: boolean) => Promise<void>;
     onRunRoutine?: (routineId: string) => Promise<void>;
+    onDeleteRoutine?: (routineId: string) => Promise<void>;
     onSetSetting?: (
       id: string,
       value: boolean | string,
@@ -449,6 +459,9 @@ export async function applyBotConfigAction(
 
   if (action.action === "toggle_routine") {
     const ok = setRoutineEnabled(join(workspaceDir, "routines"), action.id, action.enabled);
+    if (ok && opts?.onToggleRoutine) {
+      await opts.onToggleRoutine(action.id, action.enabled);
+    }
     const label = current.routines.find((r) => r.id === action.id)?.label ?? action.id;
     return buildWorkspaceConfigSnapshot(workspaceDir, {
       seq: nextSeq,
@@ -456,6 +469,21 @@ export async function applyBotConfigAction(
       notice: ok
         ? `${action.enabled ? "Enabled" : "Paused"} ${label}`
         : `Routine ${label} not found.`,
+      settings: currentSettings(),
+      commands: currentCommands(),
+    });
+  }
+
+  if (action.action === "delete_routine") {
+    const ok = deleteRoutineFile(join(workspaceDir, "routines"), action.id);
+    if (ok && opts?.onDeleteRoutine) {
+      await opts.onDeleteRoutine(action.id);
+    }
+    const label = current.routines.find((r) => r.id === action.id)?.label ?? action.id;
+    return buildWorkspaceConfigSnapshot(workspaceDir, {
+      seq: nextSeq,
+      title: current.title,
+      notice: ok ? `Deleted ${label}` : `Routine ${label} not found.`,
       settings: currentSettings(),
       commands: currentCommands(),
     });
