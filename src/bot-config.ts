@@ -6,6 +6,8 @@ import { loadRoutines } from "./modules/routines.ts";
 
 export const MAX_BOT_CONFIG_UPDATE_BYTES = 8_192;
 export const MAX_DOC_CONTENT_CODE_POINTS = 4_000;
+export const MAX_BOT_CONFIG_COMMANDS = 20;
+export const MAX_BOT_CONFIG_COMMAND_OPTIONS = 16;
 
 export type BotConfigDocument = {
   readonly id: string;
@@ -31,6 +33,13 @@ export type BotConfigSetting = {
   readonly options?: string[];
 };
 
+export type BotConfigCommand = {
+  readonly name: string;
+  readonly description?: string;
+  readonly args?: string;
+  readonly options?: string[];
+};
+
 export type BotConfigSnapshot = {
   readonly v: 1;
   readonly seq: number;
@@ -40,6 +49,7 @@ export type BotConfigSnapshot = {
   readonly documents: BotConfigDocument[];
   readonly routines: BotConfigRoutine[];
   readonly settings: BotConfigSetting[];
+  readonly commands?: BotConfigCommand[];
 };
 
 export type BotConfigAction =
@@ -119,9 +129,71 @@ export function buildBotConfigEnvelope(
   return env;
 }
 
+export function formatCommandsForStatus(commands: readonly BotConfigCommand[]): string {
+  const lines: string[] = [];
+  for (const cmd of commands) {
+    if (!ID_RE.test(cmd.name)) continue;
+    const desc = cmd.description ? sanitizeText(cmd.description, { min: 0, max: 100 }) : "";
+    lines.push(desc ? `/${cmd.name} - ${desc}` : `/${cmd.name}`);
+  }
+  return lines.join("\n");
+}
+
+export function sanitizeBotConfigCommands(rawCommands?: readonly BotConfigCommand[]): BotConfigCommand[] {
+  const commands: BotConfigCommand[] = [];
+  const seenNames = new Set<string>();
+  for (const raw of rawCommands ?? []) {
+    if (typeof raw.name !== "string" || !ID_RE.test(raw.name)) continue;
+    const lower = raw.name.toLowerCase();
+    if (seenNames.has(lower)) continue;
+    seenNames.add(lower);
+
+    const description =
+      raw.description !== undefined
+        ? sanitizeText(raw.description, { min: 0, max: 100 }) ?? undefined
+        : undefined;
+    const args =
+      raw.args !== undefined
+        ? sanitizeText(raw.args, { min: 1, max: 60 }) ?? undefined
+        : undefined;
+
+    let options: string[] | undefined;
+    if (Array.isArray(raw.options)) {
+      const seenOpt = new Set<string>();
+      const cleaned: string[] = [];
+      for (const opt of raw.options) {
+        const s = sanitizeText(opt, { min: 1, max: 40 });
+        if (!s) continue;
+        const optLower = s.toLowerCase();
+        if (seenOpt.has(optLower)) continue;
+        seenOpt.add(optLower);
+        cleaned.push(s);
+        if (cleaned.length >= MAX_BOT_CONFIG_COMMAND_OPTIONS) break;
+      }
+      if (cleaned.length > 0) options = cleaned;
+    }
+
+    commands.push({
+      name: raw.name,
+      ...(description ? { description } : {}),
+      ...(args ? { args } : {}),
+      ...(options ? { options } : {}),
+    });
+    if (commands.length >= MAX_BOT_CONFIG_COMMANDS) break;
+  }
+  return commands;
+}
+
 export function buildWorkspaceConfigSnapshot(
   workspaceDir: string,
-  opts: { seq: number; title?: string; state?: "open" | "closed"; notice?: string },
+  opts: {
+    seq: number;
+    title?: string;
+    state?: "open" | "closed";
+    notice?: string;
+    settings?: readonly BotConfigSetting[];
+    commands?: readonly BotConfigCommand[];
+  },
 ): BotConfigSnapshot {
   const title = sanitizeText(opts.title ?? "Bot settings", { min: 1, max: 80 }) ?? "Bot settings";
   const notice = opts.notice ? sanitizeText(opts.notice, { min: 1, max: 200 }) ?? undefined : undefined;
@@ -140,6 +212,34 @@ export function buildWorkspaceConfigSnapshot(
     };
   }
 
+  const seenSettingIds = new Set<string>();
+  const settings: BotConfigSetting[] = [];
+  for (const rawSetting of opts.settings ?? []) {
+    if (!ID_RE.test(rawSetting.id) || seenSettingIds.has(rawSetting.id)) continue;
+    const label = sanitizeText(rawSetting.label, { min: 1, max: 60 });
+    if (!label) continue;
+    if (rawSetting.kind === "toggle" && typeof rawSetting.value === "boolean") {
+      seenSettingIds.add(rawSetting.id);
+      settings.push({ id: rawSetting.id, label, kind: "toggle", value: rawSetting.value });
+    } else if (rawSetting.kind === "select" && Array.isArray(rawSetting.options)) {
+      const options = Array.from(
+        new Set(
+          rawSetting.options
+            .map((o) => sanitizeText(o, { min: 1, max: 40 }))
+            .filter((o): o is string => o !== null),
+        ),
+      ).slice(0, 8);
+      if (options.length < 2) continue;
+      const value =
+        typeof rawSetting.value === "string" && options.includes(rawSetting.value)
+          ? rawSetting.value
+          : options[0]!;
+      seenSettingIds.add(rawSetting.id);
+      settings.push({ id: rawSetting.id, label, kind: "select", value, options });
+    }
+    if (settings.length >= 8) break;
+  }
+
   const seenRoutineIds = new Set<string>();
   const routines: BotConfigRoutine[] = loadRoutines(join(workspaceDir, "routines"))
     .filter((r) => ID_RE.test(r.id) && !seenRoutineIds.has(r.id) && (seenRoutineIds.add(r.id), true))
@@ -151,6 +251,8 @@ export function buildWorkspaceConfigSnapshot(
       enabled: r.enabled,
       canRunNow: true,
     }));
+
+  const commands = sanitizeBotConfigCommands(opts.commands);
 
   // Load allowlisted docs and fit within the 8,192 UTF-8 byte update limit.
   const rawDocs: BotConfigDocument[] = [];
@@ -172,9 +274,13 @@ export function buildWorkspaceConfigSnapshot(
     });
   }
 
-  // Ensure serialized envelope stays <= 8,192 UTF-8 bytes by trimming largest docs (by UTF-8 bytes) read-only.
+  // Ensure serialized envelope stays <= 8,192 UTF-8 bytes by trimming largest docs first, then commands if needed.
   const documents: BotConfigDocument[] = [...rawDocs];
-  for (let guard = 0; guard < 24; guard += 1) {
+  const fittedCommands: BotConfigCommand[] = commands.map((c) => ({
+    ...c,
+    ...(c.options ? { options: [...c.options] } : {}),
+  }));
+  for (let guard = 0; guard < 48; guard += 1) {
     const candidate: BotConfigSnapshot = {
       v: 1,
       seq: opts.seq,
@@ -183,7 +289,8 @@ export function buildWorkspaceConfigSnapshot(
       ...(notice ? { notice } : {}),
       documents,
       routines,
-      settings: [],
+      settings,
+      ...(fittedCommands.length > 0 ? { commands: fittedCommands } : {}),
     };
     const bytes = Buffer.byteLength(
       JSON.stringify(buildBotConfigEnvelope(candidate, { isOpening: opts.seq === 1 })),
@@ -201,15 +308,35 @@ export function buildWorkspaceConfigSnapshot(
         largestIdx = i;
       }
     }
-    if (largestIdx === -1) break;
-    const target = documents[largestIdx]!;
-    const cps = Array.from(target.content);
-    const nextCount = Math.max(0, Math.floor(cps.length * 0.5) - 32);
-    documents[largestIdx] = {
-      ...target,
-      editable: false,
-      content: cps.slice(0, nextCount).join(""),
-    };
+    if (largestIdx !== -1) {
+      const target = documents[largestIdx]!;
+      const cps = Array.from(target.content);
+      const nextCount = Math.max(0, Math.floor(cps.length * 0.5) - 32);
+      documents[largestIdx] = {
+        ...target,
+        editable: false,
+        content: cps.slice(0, nextCount).join(""),
+      };
+      continue;
+    }
+    // Documents are already empty; trim commands (options -> description/args -> drop tail) to guarantee <= 8,192 B.
+    const withOptionsIdx = fittedCommands.findIndex((c) => c.options && c.options.length > 0);
+    if (withOptionsIdx !== -1) {
+      const cmd = fittedCommands[withOptionsIdx]!;
+      const { options: _dropped, ...rest } = cmd;
+      fittedCommands[withOptionsIdx] = rest;
+      continue;
+    }
+    const withMetaIdx = fittedCommands.findIndex((c) => c.description || c.args);
+    if (withMetaIdx !== -1) {
+      fittedCommands[withMetaIdx] = { name: fittedCommands[withMetaIdx]!.name };
+      continue;
+    }
+    if (fittedCommands.length > 0) {
+      fittedCommands.pop();
+      continue;
+    }
+    break;
   }
 
   return {
@@ -220,7 +347,8 @@ export function buildWorkspaceConfigSnapshot(
     ...(notice ? { notice } : {}),
     documents,
     routines,
-    settings: [],
+    settings,
+    ...(fittedCommands.length > 0 ? { commands: fittedCommands } : {}),
   };
 }
 
@@ -290,9 +418,19 @@ export async function applyBotConfigAction(
   workspaceDir: string,
   current: BotConfigSnapshot,
   action: BotConfigAction,
-  opts?: { onRunRoutine?: (routineId: string) => Promise<void> },
+  opts?: {
+    onRunRoutine?: (routineId: string) => Promise<void>;
+    onSetSetting?: (
+      id: string,
+      value: boolean | string,
+    ) => Promise<{ notice?: string; settings?: readonly BotConfigSetting[] } | void>;
+    getSettings?: () => readonly BotConfigSetting[];
+    getCommands?: () => readonly BotConfigCommand[];
+  },
 ): Promise<BotConfigSnapshot> {
   const nextSeq = current.seq + 1;
+  const currentSettings = () => opts?.getSettings?.() ?? current.settings;
+  const currentCommands = () => opts?.getCommands?.() ?? current.commands;
 
   if (action.action === "close") {
     return buildWorkspaceConfigSnapshot(workspaceDir, {
@@ -309,6 +447,8 @@ export async function applyBotConfigAction(
         seq: nextSeq,
         title: current.title,
         notice: "Unknown document.",
+        settings: currentSettings(),
+        commands: currentCommands(),
       });
     }
     const filePath = join(workspaceDir, spec.file);
@@ -319,6 +459,8 @@ export async function applyBotConfigAction(
         seq: nextSeq,
         title: current.title,
         notice: `Conflict: ${spec.name} changed on disk. Reloaded latest version.`,
+        settings: currentSettings(),
+        commands: currentCommands(),
       });
     }
     mkdirSync(workspaceDir, { recursive: true });
@@ -327,6 +469,8 @@ export async function applyBotConfigAction(
       seq: nextSeq,
       title: current.title,
       notice: `Saved ${spec.name}`,
+      settings: currentSettings(),
+      commands: currentCommands(),
     });
   }
 
@@ -339,6 +483,8 @@ export async function applyBotConfigAction(
       notice: ok
         ? `${action.enabled ? "Enabled" : "Paused"} ${label}`
         : `Routine ${label} not found.`,
+      settings: currentSettings(),
+      commands: currentCommands(),
     });
   }
 
@@ -351,11 +497,29 @@ export async function applyBotConfigAction(
       seq: nextSeq,
       title: current.title,
       notice: `Started ${label}`,
+      settings: currentSettings(),
+      commands: currentCommands(),
+    });
+  }
+
+  if (action.action === "set_setting") {
+    const setting = current.settings.find((s) => s.id === action.id);
+    const result = opts?.onSetSetting
+      ? await opts.onSetSetting(action.id, action.value)
+      : undefined;
+    return buildWorkspaceConfigSnapshot(workspaceDir, {
+      seq: nextSeq,
+      title: current.title,
+      notice: result?.notice ?? `Updated ${setting?.label ?? action.id}`,
+      settings: result?.settings ?? currentSettings(),
+      commands: currentCommands(),
     });
   }
 
   return buildWorkspaceConfigSnapshot(workspaceDir, {
     seq: nextSeq,
     title: current.title,
+    settings: currentSettings(),
+    commands: currentCommands(),
   });
 }

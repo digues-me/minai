@@ -9,7 +9,13 @@ import {
   fauxProvider,
   fauxToolCall,
 } from "@earendil-works/pi-ai/providers/faux";
-import { AskBotAgent } from "../src/agent.ts";
+import {
+  AskBotAgent,
+  classifyRunFailure,
+  createConfiguredModels,
+  parseFallbackModels,
+  parseModelPresets,
+} from "../src/agent.ts";
 import { snapshotToWirePayload, validateSnapshot, type AskSnapshot } from "../src/ask.ts";
 import type { BotMessenger } from "../src/deltachat.ts";
 import { createExampleTools } from "../src/tools.ts";
@@ -452,6 +458,170 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
         assert.equal(terminal.snapshot.state, "answered");
         assert.equal(terminal.snapshot.answers?.length, 2);
         assert.notEqual(validateSnapshot(snapshotToWirePayload(terminal.snapshot)), null);
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("registers opencode-go and local-ai alongside cloud providers without overwriting openai", () => {
+    const models = createConfiguredModels({
+      provider: "openai",
+      modelId: "gpt-6.2-sol",
+      localAi: {
+        baseUrl: "http://host.lima.internal:8000/v1",
+        modelIds: ["Muse-Glimmer-1.5-30B-Uncensored-MLX-oQ6e"],
+      },
+    });
+    assert.ok(models.getModel("openai", "gpt-6.2-sol"));
+    assert.ok(models.getModel("opencode-go", "claude-haiku-5-5"));
+    assert.ok(models.getModel("local-ai", "Muse-Glimmer-1.5-30B-Uncensored-MLX-oQ6e"));
+
+    const presets = parseModelPresets(
+      "gpt=openai/gpt-6.2-sol,glimmer=local-ai/Muse-Glimmer-1.5-30B-Uncensored-MLX-oQ6e,haiku=opencode-go/claude-haiku-5-5",
+      { provider: "openai", modelId: "gpt-6.2-sol" },
+    );
+    assert.deepEqual(
+      presets.map((p) => p.alias),
+      ["gpt", "glimmer", "haiku"],
+    );
+    const fallbacks = parseFallbackModels("glimmer,haiku", presets, { provider: "openai", modelId: "gpt-6.2-sol" });
+    assert.equal(fallbacks.length, 2);
+    assert.equal(fallbacks[0]!.provider, "local-ai");
+  });
+
+  it("classifies quota, auth, turn_limit, and context overflow errors cleanly", () => {
+    const quota = classifyRunFailure(
+      "model_error",
+      "The ChatGPT user has reached their Subscription Sharing usage limit.",
+    );
+    assert.equal(quota.category, "quota");
+    assert.equal(quota.fallbackEligible, true);
+
+    const auth = classifyRunFailure("model_error", "401 Unauthorized: invalid_grant");
+    assert.equal(auth.category, "auth");
+    assert.equal(auth.fallbackEligible, true);
+
+    const turnLimit = classifyRunFailure("turn_limit", "8 turns");
+    assert.equal(turnLimit.category, "turn_limit");
+    assert.equal(turnLimit.fallbackEligible, false);
+
+    const overflow = classifyRunFailure(
+      "model_error",
+      "This model's maximum context length is 32768 tokens; request exceeds the context window.",
+    );
+    assert.equal(overflow.category, "context_overflow");
+    assert.equal(overflow.fallbackEligible, false);
+  });
+
+  it("switches models via /model and falls back once on quota model_error", async () => {
+    const env = makeTempEnv();
+    try {
+      const primary = fauxProvider({ provider: "primary" });
+      const backup = fauxProvider({ provider: "backup" });
+      const models = createModels();
+      models.setProvider(primary.provider);
+      models.setProvider(backup.provider);
+
+      const primaryModel = primary.getModel();
+      const backupModel = backup.getModel();
+      const presets = [
+        { alias: "primary", provider: primaryModel.provider, modelId: primaryModel.id },
+        { alias: "backup", provider: backupModel.provider, modelId: backupModel.id },
+      ];
+
+      primary.setResponses([
+        fauxAssistantMessage("usage limit", {
+          stopReason: "error",
+          errorMessage: "The ChatGPT user has reached their Subscription Sharing usage limit.",
+        }),
+      ]);
+      backup.setResponses([
+        fauxAssistantMessage("Recovered on backup model."),
+        fauxAssistantMessage("Second reply on backup."),
+      ]);
+
+      const messenger = new FakeMessenger();
+      const agent = await AskBotAgent.open({
+        sqlitePath: env.sqlitePath,
+        models,
+        model: { provider: primaryModel.provider, modelId: primaryModel.id },
+        modelPresets: presets,
+        fallbackModels: [{ provider: backupModel.provider, modelId: backupModel.id }],
+        messenger,
+        tools: createExampleTools(env.notesDir),
+      });
+
+      try {
+        // Trigger quota error -> automatic 1-hop fallback to backup + retry.
+        await agent.handleIncomingText(60, 1, "Hello");
+        await waitFor(() => messenger.texts.some((t) => t.text === "Recovered on backup model."));
+        assert.ok(
+          messenger.texts.some((t) => /Switched to backup.*usage limit reached/i.test(t.text)),
+        );
+
+        // /model lists active model (now backup) and lets user switch explicitly.
+        await agent.handleIncomingText(60, 2, "/model");
+        assert.match(messenger.texts.at(-1)!.text, /Active model: backup/);
+
+        await agent.handleIncomingText(60, 3, "/model primary");
+        assert.match(messenger.texts.at(-1)!.text, /Active model set to primary/);
+
+        await agent.handleIncomingText(60, 4, "/model backup");
+        assert.match(messenger.texts.at(-1)!.text, /Active model set to backup/);
+
+        await agent.handleIncomingText(60, 5, "Ping again");
+        await waitFor(() => messenger.texts.some((t) => t.text === "Second reply on backup."));
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("deduplicates routine error notices per category per UTC day", async () => {
+    const env = makeTempEnv();
+    try {
+      const faux = fauxProvider();
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const model = faux.getModel();
+
+      faux.setResponses([
+        fauxAssistantMessage("quota", {
+          stopReason: "error",
+          errorMessage: "Subscription Sharing usage limit exceeded.",
+        }),
+        fauxAssistantMessage("quota", {
+          stopReason: "error",
+          errorMessage: "Subscription Sharing usage limit exceeded.",
+        }),
+      ]);
+
+      const messenger = new FakeMessenger();
+      const fixedNow = Date.UTC(2026, 11, 28, 10, 0, 0);
+      const agent = await AskBotAgent.open({
+        sqlitePath: env.sqlitePath,
+        models,
+        model: { provider: model.provider, modelId: model.id },
+        messenger,
+        tools: createExampleTools(env.notesDir),
+        primaryChatId: 70,
+        now: () => fixedNow,
+      });
+
+      try {
+        await agent.runRoutine({ routineId: "r1", slotKey: "s1", prompt: "Check", maxTurns: 2 });
+        await waitFor(() => messenger.texts.length === 1);
+        assert.match(messenger.texts[0]!.text, /^\[Routine\] Provider usage limit reached:/);
+
+        // Second routine failure with same category on same day must not spam chat.
+        await agent.runRoutine({ routineId: "r1", slotKey: "s2", prompt: "Check", maxTurns: 2 });
+        await new Promise((r) => setTimeout(r, 150));
+        assert.equal(messenger.texts.length, 1);
       } finally {
         await agent.close();
       }

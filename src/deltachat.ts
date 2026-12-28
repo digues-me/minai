@@ -47,6 +47,7 @@ export interface BotMessenger {
   sendBotAvatarPack?(chatId: number, filePath: string): Promise<number | null>;
   sendBotConfigCard?(chatId: number, snapshot: BotConfigSnapshot): Promise<number>;
   sendBotConfigUpdate?(chatId: number, msgId: number, snapshot: BotConfigSnapshot): Promise<void>;
+  setStatus?(status: string): Promise<void>;
 }
 
 export interface DeltaChatConfig {
@@ -211,6 +212,11 @@ export class DeltaChatTransport implements BotMessenger {
 
   async getDisplayName(): Promise<string | null> {
     return this.#dc.rpc.getConfig(this.#accountId, "displayname");
+  }
+
+  async setStatus(status: string): Promise<void> {
+    if (!this.#accountId) return;
+    await this.#dc.rpc.setConfig(this.#accountId, "selfstatus", status);
   }
 
   async getAddress(): Promise<string | null> {

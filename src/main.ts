@@ -1,9 +1,15 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { AskBotAgent, createConfiguredModels } from "./agent.ts";
+import {
+  AskBotAgent,
+  createConfiguredModels,
+  parseFallbackModels,
+  parseModelPresets,
+} from "./agent.ts";
 import { DeltaChatTransport } from "./deltachat.ts";
 import { createIdentityModule } from "./modules/identity.ts";
+import { createMcpModule } from "./modules/mcp.ts";
 import { createMemoryModule } from "./modules/memory.ts";
 import { createRoutinesModule } from "./modules/routines.ts";
 import { createSkillsModule } from "./modules/skills.ts";
@@ -40,6 +46,31 @@ async function main(): Promise<void> {
   const modelId = process.env.AI_MODEL?.trim() || "claude-sonnet-5-6";
   const baseUrl = process.env.AI_BASE_URL?.trim() || undefined;
   const apiKey = process.env.AI_API_KEY?.trim() || undefined;
+  const defaultModel = { provider, modelId };
+  const modelPresets = parseModelPresets(process.env.AI_MODELS, defaultModel);
+  const autoFallback = (process.env.AI_AUTO_FALLBACK?.trim().toLowerCase() ?? "true") !== "false";
+  const fallbackModels = parseFallbackModels(
+    process.env.AI_FALLBACK_MODELS,
+    modelPresets,
+    defaultModel,
+    autoFallback,
+  );
+
+  const localAiBaseUrl = process.env.LOCAL_AI_BASE_URL?.trim() || undefined;
+  const localAiModelIds = Array.from(
+    new Set([
+      ...(process.env.LOCAL_AI_MODEL?.trim() ? [process.env.LOCAL_AI_MODEL.trim()] : []),
+      ...(process.env.LOCAL_AI_MODELS ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+      ...modelPresets.filter((p) => p.provider === "local-ai").map((p) => p.modelId),
+      ...fallbackModels.filter((m) => m.provider === "local-ai").map((m) => m.modelId),
+      ...(provider === "local-ai" ? [modelId] : []),
+    ]),
+  );
+  const localAiContextWindow = Number(process.env.LOCAL_AI_CONTEXT_WINDOW ?? "131072");
+  const localAiMaxTokens = Number(process.env.LOCAL_AI_MAX_TOKENS ?? "8192");
 
   const defaultAvatarPack = fileURLToPath(new URL("../assets/minai.avatar.xdc", import.meta.url));
   const avatarPackPath =
@@ -62,6 +93,16 @@ async function main(): Promise<void> {
     baseUrl,
     apiKey,
     credentialsPath: join(dataDir, "oauth.json"),
+    localAi:
+      localAiBaseUrl && localAiModelIds.length > 0
+        ? {
+            baseUrl: localAiBaseUrl,
+            modelIds: localAiModelIds,
+            apiKey: process.env.LOCAL_AI_API_KEY?.trim() || undefined,
+            contextWindow: Number.isFinite(localAiContextWindow) && localAiContextWindow > 0 ? localAiContextWindow : 131_072,
+            maxTokens: Number.isFinite(localAiMaxTokens) && localAiMaxTokens > 0 ? localAiMaxTokens : 8_192,
+          }
+        : undefined,
   });
   const tools = createExampleTools(notesDir);
 
@@ -76,13 +117,18 @@ async function main(): Promise<void> {
       createMemoryModule(workspaceDir),
       createSkillsModule([join(workspaceDir, "skills")]),
       createRoutinesModule(workspaceDir),
+      createMcpModule(workspaceDir, {
+        configPath: process.env.MCP_CONFIG_PATH?.trim() || undefined,
+      }),
     );
   }
 
   const agent = await AskBotAgent.open({
     sqlitePath: join(dataDir, "bot.sqlite"),
     models,
-    model: { provider, modelId },
+    model: defaultModel,
+    modelPresets,
+    fallbackModels,
     messenger: dc,
     tools,
     modules,

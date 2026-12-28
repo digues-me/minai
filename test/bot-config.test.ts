@@ -5,8 +5,11 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
   applyBotConfigAction,
+  buildBotConfigEnvelope,
   buildWorkspaceConfigSnapshot,
+  formatCommandsForStatus,
   getBotConfigXdcBuffer,
+  MAX_BOT_CONFIG_UPDATE_BYTES,
   parseIncomingBotConfigAction,
 } from "../src/bot-config.ts";
 
@@ -62,6 +65,92 @@ describe("minai bot-config v1", () => {
       const snap4 = await applyBotConfigAction(dir, snap3, toggle);
       assert.equal(snap4.routines[0]!.enabled, true);
       assert.match(readFileSync(join(dir, "routines", "daily-checkin.md"), "utf8"), /enabled: true/);
+
+      // Select setting support (e.g. model switcher) with set_setting callback.
+      const snapWithSetting = buildWorkspaceConfigSnapshot(dir, {
+        seq: 1,
+        title: "Minai settings",
+        settings: [
+          { id: "model", label: "Model", kind: "select", value: "gpt", options: ["gpt", "glimmer"] },
+        ],
+      });
+      assert.equal(snapWithSetting.settings.length, 1);
+      assert.equal(snapWithSetting.settings[0]!.value, "gpt");
+
+      const setAction = parseIncomingBotConfigAction(
+        { v: 1, seq: 1, action: "set_setting", id: "model", value: "glimmer" },
+        snapWithSetting,
+      );
+      assert.ok(setAction);
+      let selectedValue = "";
+      const snapAfterSet = await applyBotConfigAction(dir, snapWithSetting, setAction, {
+        onSetSetting: async (_id, val) => {
+          selectedValue = String(val);
+          return {
+            notice: `Model set to ${val}`,
+            settings: [
+              { id: "model", label: "Model", kind: "select", value: String(val), options: ["gpt", "glimmer"] },
+            ],
+          };
+        },
+      });
+      assert.equal(selectedValue, "glimmer");
+      assert.equal(snapAfterSet.notice, "Model set to glimmer");
+      assert.equal(snapAfterSet.settings[0]!.value, "glimmer");
+
+      // Slash commands with dynamic options are sanitized, preserved across actions, and formatted for selfstatus.
+      const snapWithCmds = buildWorkspaceConfigSnapshot(dir, {
+        seq: 1,
+        title: "Minai settings",
+        commands: [
+          {
+            name: "model",
+            description: "Switch active AI model",
+            args: "<alias|provider/model>",
+            options: ["gpt", "glimmer", "GPT"],
+          },
+          { name: "/invalid", description: "Should be dropped" },
+          { name: "config", description: "Open bot settings" },
+          { name: "CONFIG", description: "Duplicate name dropped" },
+        ],
+      });
+      assert.equal(snapWithCmds.commands?.length, 2);
+      assert.deepEqual(snapWithCmds.commands?.[0], {
+        name: "model",
+        description: "Switch active AI model",
+        args: "<alias|provider/model>",
+        options: ["gpt", "glimmer"],
+      });
+      assert.equal(
+        formatCommandsForStatus(snapWithCmds.commands ?? []),
+        "/model - Switch active AI model\n/config - Open bot settings",
+      );
+
+      const toggleWithCmds = parseIncomingBotConfigAction(
+        { v: 1, seq: 1, action: "toggle_routine", id: "daily-checkin", enabled: false },
+        snapWithCmds,
+      );
+      assert.ok(toggleWithCmds);
+      const snapAfterToggleWithCmds = await applyBotConfigAction(dir, snapWithCmds, toggleWithCmds);
+      assert.deepEqual(snapAfterToggleWithCmds.commands, snapWithCmds.commands);
+
+      // Oversized commands are trimmed so the serialized envelope never exceeds 8,192 bytes.
+      const hugeCommands = Array.from({ length: 20 }, (_, i) => ({
+        name: `cmd_${i}`,
+        description: "D".repeat(100),
+        args: "A".repeat(60),
+        options: Array.from({ length: 16 }, (_, j) => `opt_${i}_${j}_${"x".repeat(25)}`),
+      }));
+      const fittedSnap = buildWorkspaceConfigSnapshot(dir, {
+        seq: 1,
+        title: "Minai settings",
+        commands: hugeCommands,
+      });
+      const fittedBytes = Buffer.byteLength(
+        JSON.stringify(buildBotConfigEnvelope(fittedSnap, { isOpening: true })),
+        "utf8",
+      );
+      assert.ok(fittedBytes <= MAX_BOT_CONFIG_UPDATE_BYTES, `expected <= 8192 bytes, got ${fittedBytes}`);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
