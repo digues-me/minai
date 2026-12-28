@@ -14,6 +14,8 @@ import {
   classifyRunFailure,
   computeModelCooldown,
   createConfiguredModels,
+  estimateContextViewTokens,
+  estimateConversationMessageTokens,
   parseFallbackModels,
   parseModelPresets,
   parseModelRef,
@@ -567,6 +569,187 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
         assert.equal(res2.text, "Routine ran on explicit override.");
       } finally {
         await agent.close();
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("compacts conversation history via /compact and triggers proactive background compaction above threshold", async () => {
+    const env = makeTempEnv();
+    try {
+      const faux = fauxProvider({ provider: "compact-prov" });
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const model = faux.getModel();
+
+      const longReply = "A".repeat(400);
+      faux.setResponses([
+        fauxAssistantMessage(longReply),
+        fauxAssistantMessage(longReply),
+        fauxAssistantMessage(longReply),
+        // Summary response for manual /compact
+        fauxAssistantMessage("## Goal\nDiscussed project.\n## Progress\nDone."),
+      ]);
+
+      const messenger = new FakeMessenger();
+      const agent = await AskBotAgent.open({
+        sqlitePath: env.sqlitePath,
+        models,
+        model: { provider: model.provider, modelId: model.id },
+        messenger,
+        tools: createExampleTools(env.notesDir),
+        compactThresholdTokens: 0,
+        compactKeepRecentTokens: 120,
+      });
+
+      try {
+        // Before any chat exists, /compact reports no active conversation.
+        await agent.handleIncomingText(88, 1, "/compact");
+        assert.match(messenger.texts.at(-1)!.text, /No active conversation/i);
+
+        // Build up 3 turns of history.
+        await agent.handleIncomingText(88, 2, "First message " + "x".repeat(120));
+        await waitFor(() => messenger.texts.filter((t) => t.text === longReply).length >= 1);
+        await agent.handleIncomingText(88, 3, "Second message " + "y".repeat(120));
+        await waitFor(() => messenger.texts.filter((t) => t.text === longReply).length >= 2);
+        await agent.handleIncomingText(88, 4, "Third message " + "z".repeat(120));
+        await waitFor(() => messenger.texts.filter((t) => t.text === longReply).length >= 3);
+
+        // Manual /compact summarizes older entries and reports token reduction.
+        await agent.handleIncomingText(88, 5, "/compact keep project facts");
+        assert.match(messenger.texts.at(-1)!.text, /Compacted conversation history/i);
+
+        // Verify estimateContextViewTokens ignores assistant usage at/before view.head
+        // (post-compaction accuracy) and uses assistant usage after view.head.
+        const preHeadMsg = {
+          role: "assistant",
+          content: [{ type: "text", text: "old reply" }],
+          usage: { totalTokens: 32_000 },
+        };
+        const postHeadMsg = {
+          role: "assistant",
+          content: [{ type: "text", text: "new reply" }],
+          usage: { totalTokens: 5_000 },
+        };
+        assert.equal(
+          estimateContextViewTokens({
+            head: { id: 10 },
+            entries: [{ id: 9 }, { id: 10 }],
+            contributions: [[preHeadMsg], [{ role: "user", content: "12345678" }]],
+            messages: [preHeadMsg, { role: "user", content: "12345678" }],
+          }),
+          Math.ceil("old reply".length / 4) + 2,
+        );
+        assert.equal(
+          estimateContextViewTokens({
+            head: { id: 10 },
+            entries: [{ id: 10 }, { id: 11 }, { id: 12 }],
+            contributions: [[{ role: "user", content: "summary" }], [postHeadMsg], [{ role: "user", content: "12345678" }]],
+            messages: [{ role: "user", content: "summary" }, postHeadMsg, { role: "user", content: "12345678" }],
+          }),
+          5002,
+        );
+        // Conversation-only estimate ignores system prompt/tool overhead in usage.
+        assert.equal(estimateConversationMessageTokens([preHeadMsg]), Math.ceil("old reply".length / 4));
+      } finally {
+        await agent.close();
+      }
+
+      // Verify /compact while a turn is parked on an approval card queues without blocking.
+      const envBusy = makeTempEnv();
+      try {
+        const busyFaux = fauxProvider({ provider: "busy-compact-prov" });
+        const busyModels = createModels();
+        busyModels.setProvider(busyFaux.provider);
+        const busyModel = busyFaux.getModel();
+
+        busyFaux.setResponses([
+          fauxAssistantMessage([fauxToolCall("save_note", { name: "n", content: "c" })], {
+            stopReason: "toolUse",
+          }),
+          fauxAssistantMessage("Denied."),
+        ]);
+        const busyMessenger = new FakeMessenger();
+        const busyAgent = await AskBotAgent.open({
+          sqlitePath: envBusy.sqlitePath,
+          models: busyModels,
+          model: { provider: busyModel.provider, modelId: busyModel.id },
+          messenger: busyMessenger,
+          tools: createExampleTools(envBusy.notesDir),
+          compactThresholdTokens: 0,
+        });
+        try {
+          await busyAgent.handleIncomingText(90, 1, "Save a note");
+          await waitFor(() => busyMessenger.cards.length === 1);
+          // Turn is parked waiting for approval; /compact must return immediately without waiting for idle.
+          await busyAgent.handleIncomingText(90, 2, "/compact");
+          assert.match(busyMessenger.texts.at(-1)!.text, /currently running.*queued compaction/i);
+        } finally {
+          await busyAgent.close();
+        }
+      } finally {
+        envBusy.cleanup();
+      }
+
+      // Now verify proactive background compaction fires automatically above compactThresholdTokens,
+      // and does NOT fire when only assistant usage (e.g. large system prompt + MCP tools) is high.
+      const env2 = makeTempEnv();
+      try {
+        const autoFaux = fauxProvider({ provider: "auto-compact-prov" });
+        const autoModels = createModels();
+        autoModels.setProvider(autoFaux.provider);
+        const autoModel = autoFaux.getModel();
+
+        let summaryCalled = false;
+        autoFaux.setResponses([
+          // Huge reported usage (e.g. 25k system prompt + MCP tools) with tiny message body -> must NOT trigger compaction.
+          Object.assign(fauxAssistantMessage("Short."), {
+            usage: {
+              input: 25_000,
+              output: 10,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 25_010,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+          }),
+          fauxAssistantMessage("Turn 2 " + "M".repeat(350)),
+          fauxAssistantMessage("Turn 3 " + "N".repeat(350)),
+          () => {
+            summaryCalled = true;
+            return fauxAssistantMessage("## Goal\nAuto-compacted summary.");
+          },
+        ]);
+
+        const autoMessenger = new FakeMessenger();
+        const autoAgent = await AskBotAgent.open({
+          sqlitePath: env2.sqlitePath,
+          models: autoModels,
+          model: { provider: autoModel.provider, modelId: autoModel.id },
+          messenger: autoMessenger,
+          tools: createExampleTools(env2.notesDir),
+          compactThresholdTokens: 180,
+          compactKeepRecentTokens: 80,
+        });
+
+        try {
+          await autoAgent.handleIncomingText(89, 1, "hi");
+          await waitFor(() => autoMessenger.texts.length >= 1);
+          await new Promise((r) => setTimeout(r, 80));
+          assert.equal(summaryCalled, false, "Large system prompt usage alone must not trigger compaction");
+
+          await autoAgent.handleIncomingText(89, 2, "Prompt 2 " + "p".repeat(120));
+          await waitFor(() => autoMessenger.texts.length >= 2);
+          await autoAgent.handleIncomingText(89, 3, "Prompt 3 " + "q".repeat(120));
+          await waitFor(() => autoMessenger.texts.length >= 3);
+          await waitFor(() => summaryCalled);
+          assert.equal(summaryCalled, true);
+        } finally {
+          await autoAgent.close();
+        }
+      } finally {
+        env2.cleanup();
       }
     } finally {
       env.cleanup();

@@ -59,7 +59,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<voi
 }
 
 describe("Personal agent modules (identity, memory, skills, routines)", () => {
-  it("seeds workspace templates without overwriting user-edited files", () => {
+  it("seeds workspace templates without overwriting user-edited files", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ask-bot-seed-"));
     try {
       const templatesDir = fileURLToPath(new URL("../templates", import.meta.url));
@@ -68,12 +68,36 @@ describe("Personal agent modules (identity, memory, skills, routines)", () => {
       ensureWorkspaceSeeded(templatesDir, workspaceDir);
       assert.ok(readFileSync(join(workspaceDir, "SOUL.md"), "utf8").includes("Delta Chat"));
       assert.ok(readFileSync(join(workspaceDir, "MEMORY.md"), "utf8").toLowerCase().includes("memory"));
-      assert.equal(loadRoutines(join(workspaceDir, "routines")).length, 1);
+      const seededRoutines = loadRoutines(join(workspaceDir, "routines"));
+      assert.deepEqual(
+        seededRoutines.map((r) => r.id).sort(),
+        ["daily-checkin", "memory-consolidation"],
+      );
+      assert.ok(seededRoutines.every((r) => r.enabled === false));
 
-      // Customize SOUL.md and re-seed -> user edits must be preserved
+      // Customize SOUL.md and delete a seeded routine, then re-seed:
+      // user edits must be preserved and deleted sample routines must not reappear.
       writeFileSync(join(workspaceDir, "SOUL.md"), "Custom user soul", "utf8");
+      rmSync(join(workspaceDir, "routines", "daily-checkin.md"));
       ensureWorkspaceSeeded(templatesDir, workspaceDir);
       assert.equal(readFileSync(join(workspaceDir, "SOUL.md"), "utf8"), "Custom user soul");
+      assert.deepEqual(
+        loadRoutines(join(workspaceDir, "routines")).map((r) => r.id),
+        ["memory-consolidation"],
+      );
+
+      // Verify memory_recent_logs clamps days and truncates multi-byte UTF-8 logs within byte budget.
+      const memDir = join(workspaceDir, "memory");
+      writeFileSync(join(memDir, "2026-12-27.md"), "- old note\n", "utf8");
+      writeFileSync(join(memDir, "2026-12-28.md"), `${"🚀 català ".repeat(1_200)}\n`, "utf8");
+      const memMod = createMemoryModule(workspaceDir);
+      const recentTool = memMod.extension.tools!.find((t) => t.name === "memory_recent_logs")!;
+      const res = await recentTool.execute({ days: 1 }, {} as any, {} as any);
+      const outText = (res.output ?? []).map((b: any) => b.text ?? "").join("");
+      assert.ok(outText.includes("2026-12-28.md"));
+      assert.equal(outText.includes("2026-12-27.md"), false);
+      assert.ok(outText.includes("[truncated]"));
+      assert.equal(outText.includes("\uFFFD"), false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -105,6 +129,7 @@ describe("Personal agent modules (identity, memory, skills, routines)", () => {
           [
             fauxToolCall("skill_read", { name: "deploy-check" }),
             fauxToolCall("memory_log", { note: "Checked deploy skill", source: "chat" }),
+            fauxToolCall("memory_recent_logs", { days: 2 }),
             fauxToolCall("memory_propose_update", {
               bullet: "Always run tests before deploy",
               reason: "Owner rule from deploy-check skill",

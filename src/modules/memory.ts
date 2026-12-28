@@ -1,13 +1,18 @@
 import { defineExtension, defineTool, section } from "@earendil-works/pi-durable";
-import { lit, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
+import { lit, num, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BotModule } from "./types.ts";
 
 const MAX_CURATED_MEMORY_BYTES = 4_096;
+const MAX_RECENT_LOGS_BYTES = 8_192;
 
 const MemorySearchParams = obj({
   query: str({ description: "Case-insensitive keyword or phrase to search across MEMORY.md and daily logs" }),
+});
+
+const MemoryRecentLogsParams = obj({
+  days: opt(num({ description: "Number of recent daily log files to include (1-7, default 2)" })),
 });
 
 const MemoryLogParams = obj({
@@ -83,6 +88,60 @@ export function createMemoryModule(workspaceDir: string, opts?: { now?: () => nu
     },
   });
 
+  const memoryRecentLogs = defineTool({
+    name: "memory_recent_logs",
+    description: "Read current MEMORY.md and the most recent daily memory log files (for review or consolidation).",
+    parameters: MemoryRecentLogsParams,
+    replay: "safe",
+    execute: async (args: Static<typeof MemoryRecentLogsParams>) => {
+      const requested = typeof args.days === "number" && Number.isFinite(args.days) ? Math.floor(args.days) : 2;
+      const days = Math.max(1, Math.min(7, requested));
+
+      const sections: string[] = [];
+      const curatedRaw = existsSync(memoryFile) ? readFileSync(memoryFile, "utf8").trim() : "";
+      const curatedBytes = Buffer.byteLength(curatedRaw, "utf8");
+      sections.push(
+        `=== MEMORY.md (${curatedBytes}/${MAX_CURATED_MEMORY_BYTES} bytes) ===\n${curatedRaw || "(empty)"}`,
+      );
+
+      const dailyFiles = existsSync(dailyDir)
+        ? readdirSync(dailyDir)
+            .filter((f) => f.endsWith(".md"))
+            .sort()
+            .reverse()
+            .slice(0, days)
+        : [];
+
+      if (dailyFiles.length === 0) {
+        sections.push("=== Recent daily logs ===\nNo recent daily logs found.");
+      } else {
+        let usedBytes = 0;
+        for (const f of dailyFiles) {
+          const content = readFileSync(join(dailyDir, f), "utf8").trim();
+          if (!content) continue;
+          const block = `=== memory/${f} ===\n${content}`;
+          const blockBytes = Buffer.byteLength(block, "utf8");
+          if (usedBytes + blockBytes > MAX_RECENT_LOGS_BYTES) {
+            const remaining = Math.max(0, MAX_RECENT_LOGS_BYTES - usedBytes);
+            if (remaining > 64) {
+              const clipped = Buffer.from(block, "utf8")
+                .subarray(0, remaining)
+                .toString("utf8")
+                .replace(/\uFFFD+$/, "")
+                .trimEnd();
+              sections.push(`${clipped}\n... [truncated]`);
+            }
+            break;
+          }
+          sections.push(block);
+          usedBytes += blockBytes;
+        }
+      }
+
+      return { output: [{ type: "text", text: sections.join("\n\n") }] };
+    },
+  });
+
   const memoryLog = defineTool({
     name: "memory_log",
     description: "Append a short timestamped note with provenance to today's daily memory log.",
@@ -124,7 +183,7 @@ export function createMemoryModule(workspaceDir: string, opts?: { now?: () => nu
 
   const extension = defineExtension({
     name: "askbot.memory",
-    tools: [memorySearch, memoryLog, memoryProposeUpdate],
+    tools: [memorySearch, memoryRecentLogs, memoryLog, memoryProposeUpdate],
     sections: [
       section("memory", () => {
         const content = readCuratedMemory(memoryFile);
@@ -138,6 +197,7 @@ export function createMemoryModule(workspaceDir: string, opts?: { now?: () => nu
     extension,
     policies: {
       memory_search: { risk: "read" },
+      memory_recent_logs: { risk: "read" },
       memory_log: { risk: "read" },
       memory_propose_update: {
         risk: "confirm",

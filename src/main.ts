@@ -121,6 +121,12 @@ async function main(): Promise<void> {
   const maxBackgroundCostUsd = process.env.MAX_BACKGROUND_COST_USD?.trim()
     ? Number(process.env.MAX_BACKGROUND_COST_USD.trim())
     : undefined;
+  const compactThresholdTokens = process.env.COMPACT_THRESHOLD_TOKENS?.trim()
+    ? Number(process.env.COMPACT_THRESHOLD_TOKENS.trim())
+    : undefined;
+  const compactKeepRecentTokens = process.env.COMPACT_KEEP_RECENT_TOKENS?.trim()
+    ? Number(process.env.COMPACT_KEEP_RECENT_TOKENS.trim())
+    : undefined;
 
   const speech = createSpeechClientFromEnv();
   const defaultVoiceReplyMode = parseVoiceReplyMode(process.env.VOICE_REPLIES, "off");
@@ -212,6 +218,8 @@ async function main(): Promise<void> {
     maxTurns: Number(process.env.MAX_TURNS ?? "8"),
     maxDailyCostUsd,
     maxBackgroundCostUsd,
+    compactThresholdTokens,
+    compactKeepRecentTokens,
     timeZone,
     speech,
     defaultVoiceReplyMode,

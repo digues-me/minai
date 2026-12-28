@@ -884,6 +884,11 @@ function buildAgentSlashCommands(
     });
   }
   commands.push({
+    name: "compact",
+    description: "Summarize older chat history to save context & quota",
+    args: "[focus]",
+  });
+  commands.push({
     name: "approvals",
     description: "View or revoke always-allow permissions",
     args: "[revoke <tool>|clear]",
@@ -995,6 +1000,132 @@ export function createConfiguredModels(cfg: ProviderConfig): MutableModels {
   return models;
 }
 
+function estimateSingleMessageTokens(msg: { readonly content?: unknown }): number {
+  const content = msg.content;
+  if (typeof content === "string") {
+    return Math.ceil(content.length / 4);
+  }
+  if (Array.isArray(content)) {
+    let tokens = 0;
+    for (const block of content) {
+      if (!block || typeof block !== "object") continue;
+      const b = block as Record<string, unknown>;
+      if (b.type === "text" && typeof b.text === "string") {
+        tokens += Math.ceil(b.text.length / 4);
+      } else if (b.type === "image") {
+        tokens += 1_200;
+      } else if (b.type === "toolCall") {
+        tokens += Math.ceil((String(b.name ?? "").length + JSON.stringify(b.arguments ?? {}).length) / 4);
+      } else {
+        tokens += Math.ceil(JSON.stringify(b).length / 4);
+      }
+    }
+    return tokens;
+  }
+  return 0;
+}
+
+/**
+ * Estimates tokens of conversation messages only (excluding system prompt and
+ * tool schema overhead). Used to trigger proactive background compaction so a
+ * large system prompt or MCP tool set cannot cause compaction to loop after
+ * every turn.
+ */
+export function estimateConversationMessageTokens(
+  messages: ReadonlyArray<{ readonly content?: unknown }>,
+): number {
+  let total = 0;
+  for (const m of messages) {
+    total += estimateSingleMessageTokens(m);
+  }
+  return Math.max(0, Math.round(total));
+}
+
+function reportedAssistantUsageTokens(usage?: {
+  readonly input?: number;
+  readonly output?: number;
+  readonly cacheRead?: number;
+  readonly cacheWrite?: number;
+  readonly totalTokens?: number;
+}): number {
+  if (!usage) return 0;
+  const reported =
+    typeof usage.totalTokens === "number" && Number.isFinite(usage.totalTokens) && usage.totalTokens > 0
+      ? usage.totalTokens
+      : (usage.input ?? 0) + (usage.output ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
+  return Number.isFinite(reported) && reported > 0 ? reported : 0;
+}
+
+export function estimateContextViewTokens(view: {
+  readonly head?: { readonly id: number } | undefined;
+  readonly entries?: ReadonlyArray<{ readonly id: number }>;
+  readonly contributions?: ReadonlyArray<
+    ReadonlyArray<{
+      readonly role?: string;
+      readonly content?: unknown;
+      readonly usage?: {
+        readonly input?: number;
+        readonly output?: number;
+        readonly cacheRead?: number;
+        readonly cacheWrite?: number;
+        readonly totalTokens?: number;
+      };
+    }>
+  >;
+  readonly messages: ReadonlyArray<{
+    readonly role?: string;
+    readonly content?: unknown;
+    readonly usage?: {
+      readonly input?: number;
+      readonly output?: number;
+      readonly cacheRead?: number;
+      readonly cacheWrite?: number;
+      readonly totalTokens?: number;
+    };
+  }>;
+}): number {
+  // Mirror pi-durable's estimateContext: ignore assistant usage recorded at or
+  // before the active compaction head marker so post-compaction estimates reflect
+  // the compacted context instead of stale pre-compaction usage.
+  let measured: (typeof view.messages)[number] | undefined;
+  if (view.entries && view.contributions && view.entries.length === view.contributions.length) {
+    const after = view.head?.id ?? Number.NEGATIVE_INFINITY;
+    for (let i = view.entries.length - 1; i >= 0 && measured === undefined; i--) {
+      if (view.entries[i]!.id <= after) continue;
+      const contrib = view.contributions[i]!;
+      for (let j = contrib.length - 1; j >= 0; j--) {
+        const m = contrib[j];
+        if (m?.role === "assistant" && reportedAssistantUsageTokens(m.usage) > 0) {
+          measured = m;
+          break;
+        }
+      }
+    }
+  } else {
+    for (let i = view.messages.length - 1; i >= 0; i--) {
+      const m = view.messages[i];
+      if (m?.role === "assistant" && reportedAssistantUsageTokens(m.usage) > 0) {
+        measured = m;
+        break;
+      }
+    }
+  }
+
+  const from = measured === undefined ? 0 : view.messages.lastIndexOf(measured) + 1;
+  let total = measured === undefined ? 0 : reportedAssistantUsageTokens(measured.usage);
+  for (let i = from; i < view.messages.length; i++) {
+    total += estimateSingleMessageTokens(view.messages[i]!);
+  }
+  return Math.max(0, Math.round(total));
+}
+
+function formatTokenCount(tokens: number): string {
+  if (tokens >= 1000) {
+    return `${(tokens / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+  }
+  return String(tokens);
+}
+
 export interface AskBotOptions {
   readonly storage?: Storage;
   readonly sqlitePath?: string;
@@ -1017,6 +1148,8 @@ export interface AskBotOptions {
   readonly maxTurns?: number;
   readonly maxDailyCostUsd?: number;
   readonly maxBackgroundCostUsd?: number;
+  readonly compactThresholdTokens?: number;
+  readonly compactKeepRecentTokens?: number;
   readonly timeZone?: string;
   readonly now?: () => number;
   readonly onReport?: (report: unknown) => void;
@@ -1132,6 +1265,16 @@ export class AskBotAgent {
     const maxTurns = options.maxTurns ?? 8;
     const maxDailyCostUsd = options.maxDailyCostUsd ?? 0.5;
     const maxBackgroundCostUsd = options.maxBackgroundCostUsd ?? Number((maxDailyCostUsd * 0.4).toFixed(4));
+    const compactThresholdTokens =
+      options.compactThresholdTokens !== undefined && Number.isFinite(options.compactThresholdTokens)
+        ? Math.max(0, Math.floor(options.compactThresholdTokens))
+        : 32_000;
+    const compactKeepRecentTokens =
+      options.compactKeepRecentTokens !== undefined &&
+      Number.isFinite(options.compactKeepRecentTokens) &&
+      options.compactKeepRecentTokens > 0
+        ? Math.floor(options.compactKeepRecentTokens)
+        : 10_000;
     const rawTz = options.timeZone?.trim() || process.env.BOT_TZ?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
     const timeZone = isValidTimeZone(rawTz) ? rawTz : "UTC";
     const nowFn = options.now ?? (() => Date.now());
@@ -1939,17 +2082,35 @@ export class AskBotAgent {
           onRunEnd: async (end, api) => {
             if (end.kind === "answered") {
               const state = await api.snapshot(BotStateDoc, BACKGROUND_CONTEXT);
-              if (!state?.modelCooldowns || Object.keys(state.modelCooldowns).length === 0) {
-                return;
-              }
               const harness = getHarness();
-              await harness.commit(async (tx) => {
-                const doc = await tx.doc(BotStateDoc);
-                if (!doc.modelCooldowns || Object.keys(doc.modelCooldowns).length === 0) return;
-                const agentDoc = await tx.doc(AgentDoc, api.conversationId);
-                const usedModel = agentDoc.model ?? doc.activeModel ?? options.model;
-                clearCooldownsForModel(doc.modelCooldowns, usedModel);
-              }, BACKGROUND_CONTEXT);
+              if (state?.modelCooldowns && Object.keys(state.modelCooldowns).length > 0) {
+                await harness.commit(async (tx) => {
+                  const doc = await tx.doc(BotStateDoc);
+                  if (!doc.modelCooldowns || Object.keys(doc.modelCooldowns).length === 0) return;
+                  const agentDoc = await tx.doc(AgentDoc, api.conversationId);
+                  const usedModel = agentDoc.model ?? doc.activeModel ?? options.model;
+                  clearCooldownsForModel(doc.modelCooldowns, usedModel);
+                }, BACKGROUND_CONTEXT);
+              }
+              const chatId = state?.chatByConversation[api.conversationId];
+              const isInteractiveChat =
+                chatId !== undefined && state?.chats[String(chatId)] === api.conversationId;
+              if (compactThresholdTokens > 0 && isInteractiveChat) {
+                try {
+                  const live = await api.snapshot(LiveDoc, api.conversationId, BACKGROUND_CONTEXT);
+                  if (!live?.compactions || live.compactions.length === 0) {
+                    const conv = await harness.conversation(api.conversationId, BACKGROUND_CONTEXT);
+                    if (conv) {
+                      const view = await conv.context(BACKGROUND_CONTEXT);
+                      if (estimateConversationMessageTokens(view.messages) >= compactThresholdTokens) {
+                        await conv.compact(undefined, BACKGROUND_CONTEXT);
+                      }
+                    }
+                  }
+                } catch {
+                  // Never fail a completed turn if background compaction check errors.
+                }
+              }
               return;
             }
             if (end.kind !== "unanswered") return;
@@ -2448,6 +2609,12 @@ export class AskBotAgent {
         }),
         settings: {
           toolExecution: "sequential",
+          compaction: {
+            enabled: true,
+            keepRecentTokens: compactKeepRecentTokens,
+            reserveTokens: 16_384,
+            backgroundTokens: 16_384,
+          },
         },
         identity: { attribution: null },
       },
@@ -3520,6 +3687,82 @@ export class AskBotAgent {
         chatId,
         `Active model set to ${resolved.label} (${resolved.ref.provider}/${resolved.ref.modelId}).`,
       );
+      return;
+    }
+
+    if (trimmedCmd === "/compact" || trimmedCmd.startsWith("/compact ")) {
+      const instructions = trimmedRaw.slice("/compact".length).trim() || undefined;
+      const state = await this.#harness.snapshot(BotStateDoc, context);
+      const convId = state?.chats[String(chatId)] as ConversationId | undefined;
+      const conv = convId !== undefined ? await this.#harness.conversation(convId, context) : undefined;
+      if (!conv) {
+        await this.#messenger.sendText(chatId, "No active conversation to compact yet.");
+        return;
+      }
+
+      const liveBefore = await this.#harness.snapshot(LiveDoc, conv.id, context);
+      if (liveBefore?.run) {
+        try {
+          await conv.compact(instructions, context);
+          await this.#messenger.sendText(
+            chatId,
+            "A turn is currently running; queued compaction for the next boundary.",
+          );
+        } catch (err) {
+          await this.#messenger.sendText(
+            chatId,
+            `Compaction failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        return;
+      }
+
+      const beforeView = await conv.context(context);
+      const beforeTokens = estimateContextViewTokens(beforeView);
+      const beforeEntries = beforeView.entries.length;
+
+      await this.#messenger.sendPresence?.(chatId, "working", "Compacting history…", 15000);
+      let taskId: unknown;
+      try {
+        taskId = await conv.compact(instructions, context);
+        await conv.waitForIdle(context);
+      } catch (err) {
+        await this.#messenger.sendText(
+          chatId,
+          `Compaction failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return;
+      } finally {
+        await this.#messenger.sendPresence?.(chatId, "idle");
+      }
+
+      const afterView = await conv.context(context);
+      const afterTokens = estimateContextViewTokens(afterView);
+      const liveAfter = await this.#harness.snapshot(LiveDoc, conv.id, context);
+      const newFailure =
+        liveAfter?.compactionFailure && liveAfter.compactionFailure.taskId === taskId
+          ? liveAfter.compactionFailure
+          : undefined;
+
+      if (newFailure) {
+        await this.#messenger.sendText(
+          chatId,
+          `Compaction failed: ${newFailure.error.slice(0, 200)}`,
+        );
+        return;
+      }
+
+      if (afterView.entries.length < beforeEntries || afterTokens < beforeTokens) {
+        await this.#messenger.sendText(
+          chatId,
+          `Compacted conversation history (~${formatTokenCount(beforeTokens)} -> ~${formatTokenCount(afterTokens)} tokens).`,
+        );
+      } else {
+        await this.#messenger.sendText(
+          chatId,
+          `Nothing to compact yet (history is already short, ~${formatTokenCount(beforeTokens)} tokens).`,
+        );
+      }
       return;
     }
 

@@ -1,5 +1,5 @@
 import type { Extension } from "@earendil-works/pi-durable";
-import { cpSync, existsSync, mkdirSync, readdirSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ToolPolicyMeta } from "../tools.ts";
 
@@ -56,10 +56,35 @@ export function ensureWorkspaceSeeded(templatesDir: string, workspaceDir: string
     }
   }
 
-  const sampleDest = join(workspaceDir, "routines", "daily-checkin.md");
-  const sampleSrc = join(templatesDir, "routines", "daily-checkin.md");
-  if (!existsSync(sampleDest) && existsSync(sampleSrc)) {
-    cpSync(sampleSrc, sampleDest);
+  const routinesSrcDir = join(templatesDir, "routines");
+  if (existsSync(routinesSrcDir)) {
+    const markerPath = join(workspaceDir, ".seeded-routines.json");
+    let seeded = new Set<string>();
+    if (existsSync(markerPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(markerPath, "utf8"));
+        if (Array.isArray(parsed)) {
+          seeded = new Set(parsed.filter((item): item is string => typeof item === "string"));
+        }
+      } catch {
+        // Ignore malformed marker and re-record existing files.
+      }
+    }
+    let changed = false;
+    for (const entry of readdirSync(routinesSrcDir)) {
+      if (!entry.endsWith(".md")) continue;
+      if (seeded.has(entry)) continue;
+      const src = join(routinesSrcDir, entry);
+      const dest = join(workspaceDir, "routines", entry);
+      if (!existsSync(dest)) {
+        cpSync(src, dest);
+      }
+      seeded.add(entry);
+      changed = true;
+    }
+    if (changed || !existsSync(markerPath)) {
+      writeFileSync(markerPath, JSON.stringify([...seeded].sort(), null, 2) + "\n", "utf8");
+    }
   }
 
   const skillsSrcDir = join(templatesDir, "skills");
