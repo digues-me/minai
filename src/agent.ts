@@ -1485,7 +1485,7 @@ export class AskBotAgent {
     const askUserTool = defineTool({
       name: "ask_user",
       description:
-        "Send a native interactive question card (either 1 question with prompt+options, or a 2-4 question batch via questions[]) and wait for the user's answer. Never use for approvals.",
+        "Send a native tappable question card and wait for the answer: either 1 question (prompt + 2-8 short options) or a 2-4 question batch via questions[]. Prefer this over writing a numbered/bulleted list whenever you are offering concrete alternatives for the user to choose from (e.g. 'give me 4 options', 'what can I have for dinner'). Set allowFreeText: true when the user might want something not listed. Keep option labels short; put detail in description. Don't use it for plain answers, explanations, or lists that need no choice. Never use for approvals.",
       parameters: AskUserParams,
       replay: "safe",
       execute: async (args: Static<typeof AskUserParams>, api, ctx) => {
@@ -1554,7 +1554,14 @@ export class AskBotAgent {
 
         if (signalState.value.outcome === "cancelled") {
           await closeCardAndEcho(cardId, { state: "cancelled" }, ctx);
-          return { output: [{ type: "text", text: "The user dismissed or cancelled the question." }] };
+          return {
+            output: [
+              {
+                type: "text",
+                text: "Card closed without an answer (the user dismissed it or typed a new message, which will arrive next). Reply with exact NO_REPLY.",
+              },
+            ],
+          };
         }
 
         if (Array.isArray(signalState.value.answers)) {
