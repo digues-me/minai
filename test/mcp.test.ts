@@ -55,7 +55,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<voi
 function createMockMcpTransport(
   getTools: () => McpTool[],
   onCall: (name: string, args: Record<string, unknown>) => string,
-  opts?: { failListTools?: boolean },
+  opts?: { failListTools?: boolean; structured?: boolean },
 ) {
   const { client, server } = createInMemoryTransportPair();
   let serverClosed = false;
@@ -100,6 +100,7 @@ function createMockMcpTransport(
         id: msg.id,
         result: {
           content: [{ type: "text", text }],
+          ...(opts?.structured ? { structuredContent: JSON.parse(text) } : {}),
         },
       });
     }
@@ -563,4 +564,170 @@ describe("MCP module (@earendil-works/pi-mcp)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+describe("T3 completion through the MCP module", () => {
+  function fixture(t: import("node:test").TestContext, update = false) {
+    const dir = mkdtempSync(join(tmpdir(), "minai-t3-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const target = { threadId: "owned", environmentId: "remote" };
+    const thread: Record<string, unknown> = {
+      threadId: target.threadId, latestRunId: "r", updatedAt: "rev1", status: "completed",
+      archived: false, settled: false, activeRunId: null, pendingRequestCount: 0,
+      pendingBackgroundTasks: [], blockedOnThreadWait: false, pullRequests: [],
+    };
+    const answer = { type: "assistant_message", status: "completed", runId: "r",
+      sourceThreadId: target.threadId, textTruncated: false, text: "All requested tests passed." };
+    const wait = { threadId: target.threadId, runId: "r", status: "completed", timedOut: false,
+      resultRun: { runId: "r", status: "completed" } };
+    const log: Array<[string, Record<string, unknown>]> = [];
+    const state = { acknowledge: true, apply: true };
+    const tools: McpTool[] = ["t3_thread_update", "t3_thread_organize"].map(name => ({
+      name, inputSchema: { type: "object", properties: {
+        action: { enum: name === "t3_thread_update" && !update ? ["rename"] : ["settle", "archive"] },
+      } },
+    }));
+    writeFileSync(join(dir, "mcp.json"), JSON.stringify({ mcpServers: {
+      t3: { type: "stdio", command: "node", defaultRisk: "read" },
+    } }));
+    const open = () => createMcpModule(dir, {
+      createTransport: () => createMockMcpTransport(() => tools, (name, args) => {
+        log.push([name, args]);
+        switch (name) {
+          case "create_threads": return JSON.stringify({ threads: [{ threadId: "owned", runId: "r" }] });
+          case "t3_thread_launch": return JSON.stringify({ threadId: "owned", runId: "r", projectId: "p" });
+          case "t3_thread_wait": return JSON.stringify(wait);
+          case "t3_thread_read": return JSON.stringify({ thread, items: [answer], hasMore: false });
+          case "t3_thread_send": return JSON.stringify({ threadId: "owned", runId: "r" });
+          case "t3_thread_organize":
+          case "t3_thread_update":
+            if (state.apply) thread.settled = true;
+            return JSON.stringify(state.acknowledge ? { sequence: 10 } : { settlesWhenTurnEnds: true });
+          default: throw Error(name);
+        }
+      }, { structured: !update }).client,
+    });
+    let mod = open();
+    const restart = () => { mod = open(); };
+    async function execute(name: string, args: Record<string, unknown>) {
+      const tool = mod.extension.tools!.find(tool => tool.name === name)!;
+      return await tool.execute({ server: "t3", ...args } as never, { conversationId: 1 } as never, {} as never) as
+        { isError?: boolean; output: { text: string }[] };
+    }
+    const call = (tool: string, args = target) => execute("mcp_call", { tool, arguments: args });
+    const launch = () => execute("mcp_call", { tool: "t3_thread_launch", arguments: {
+      environmentId: target.environmentId, message: "Run tests",
+    } });
+    const read = () => call("t3_thread_read");
+    const verify = (extra = {}) => execute("verify_t3_completion", {
+      ...target, runId: "r", evidence: "Checked the test report", allWorkVerified: true, ...extra,
+    });
+    const writes = () => log.filter(([, args]) => args.action !== undefined);
+    return { launch, read, call, verify, target, thread, answer, wait, log, state, writes, restart, execute };
+  }
+
+  for (const update of [false, true]) {
+    it(`verifies the latest result and reads back settlement via ${update ? "update" : "organize"}`, async t => {
+      const f = fixture(t, update);
+      await f.launch();
+      await f.call("t3_thread_wait");
+      assert.equal((await f.verify()).isError, true);
+      assert.match((await f.read()).output.at(-1)!.text, /verify_t3_completion/);
+      assert.deepEqual(f.writes(), []);
+      assert.ok(!(await f.verify()).isError);
+      assert.deepEqual(f.log.slice(-4), [
+        ["t3_thread_wait", { ...f.target, runId: "r", untilDelegatedWorkSettled: true, timeoutMs: 1000 }],
+        ["t3_thread_read", { ...f.target, limit: 1, runLimit: 1 }],
+        [update ? "t3_thread_update" : "t3_thread_organize", { ...f.target, action: "settle" }],
+        ["t3_thread_read", { ...f.target, limit: 1, runLimit: 1 }],
+      ]);
+      assert.equal((await f.verify()).isError, true);
+      assert.equal(f.writes().length, 1);
+    });
+  }
+
+  it("does not adopt a thread by sending, waiting or reading, or cross environments", async t => {
+    const f = fixture(t);
+    await f.call("t3_thread_send");
+    await f.call("t3_thread_wait");
+    await f.read();
+    assert.equal((await f.verify()).isError, true);
+    await f.launch();
+    await f.read();
+    assert.equal((await f.verify({ environmentId: "other" })).isError, true);
+    await f.call("t3_thread_send");
+    assert.equal((await f.verify()).isError, true);
+    assert.deepEqual(f.writes(), []);
+  });
+
+  it("requires a complete answer and affirmative verification even after a completed run", async t => {
+    const f = fixture(t);
+    await f.launch();
+    f.answer.textTruncated = true;
+    await f.read();
+    assert.equal((await f.verify()).isError, true);
+    f.answer.textTruncated = false;
+    f.answer.text = "Waiting for review";
+    await f.read();
+    assert.equal((await f.verify({ allWorkVerified: false })).isError, true);
+    assert.equal((await f.verify({ evidence: "" })).isError, true);
+    assert.deepEqual(f.writes(), []);
+  });
+
+  for (const change of [
+    { status: "running" }, { status: "waiting" }, { status: "failed" }, { activeRunId: "next" },
+    { latestRunId: "next" }, { updatedAt: "rev2" }, { pendingRequestCount: 1 },
+    { pendingBackgroundTasks: [{}] }, { blockedOnThreadWait: true }, { archived: true },
+    { settled: true }, { pendingQuestionRequestIds: ["q"] }, { pullRequests: [{ watching: true }] },
+  ]) {
+    it(`stops when rechecking ${JSON.stringify(change)}`, async t => {
+      const f = fixture(t);
+      await f.launch();
+      await f.read();
+      Object.assign(f.thread, change);
+      assert.equal((await f.verify()).isError, true);
+      assert.deepEqual(f.writes(), []);
+    });
+  }
+
+  it("persists batch launch receipts but requires a fresh review after restart", async t => {
+    const f = fixture(t);
+    await f.execute("mcp_call", { tool: "create_threads", arguments: { threads: [{ prompt: "Test" }] } });
+    const read = () => f.execute("mcp_call", { tool: "t3_thread_read", arguments: { threadId: "owned" } });
+    await read();
+    f.restart();
+    assert.equal((await f.verify({ environmentId: undefined })).isError, true);
+    await read();
+    assert.ok(!(await f.verify({ environmentId: undefined })).isError);
+    assert.equal(f.writes().length, 1);
+  });
+
+  it("does not accept a review of a locally truncated MCP response", async t => {
+    const f = fixture(t);
+    await f.launch();
+    f.answer.text = "a".repeat(22000);
+    await f.read();
+    assert.equal((await f.verify()).isError, true);
+    assert.deepEqual(f.writes(), []);
+  });
+
+  it("stops on delegated work timeout", async t => {
+    const f = fixture(t);
+    await f.launch();
+    await f.read();
+    f.wait.timedOut = true;
+    assert.equal((await f.verify()).isError, true);
+    assert.deepEqual(f.writes(), []);
+  });
+
+  for (const key of ["acknowledge", "apply"] as const) {
+    it(`does not claim success if T3 fails to ${key} settle`, async t => {
+      const f = fixture(t);
+      await f.launch();
+      await f.read();
+      f.state[key] = false;
+      assert.equal((await f.verify()).isError, true);
+      assert.equal(f.writes().length, 1);
+    });
+  }
 });

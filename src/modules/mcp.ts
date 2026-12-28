@@ -22,6 +22,7 @@ import { MAX_APPROVAL_KEY_LEN } from "../approvals.ts";
 import { formatApprovalArgs } from "../ask.ts";
 import { detectSupportedImageMimeType, MAX_INCOMING_MEDIA_BYTES, pruneInboxDir } from "../media.ts";
 import type { ToolRisk } from "../tools.ts";
+import { T3Settlement, settlementTool } from "./t3-settlement.ts";
 import type { BotModule } from "./types.ts";
 
 const SERVER_NAME_RE = /^[A-Za-z0-9_-]{1,48}$/;
@@ -910,6 +911,37 @@ export function createMcpModule(workspaceDir: string, opts: McpModuleOptions = {
   const configPath = opts.configPath ?? join(workspaceDir, "mcp.json");
   const manager = new McpManager(configPath, opts);
 
+  const settlement = new T3Settlement(join(workspaceDir, ".t3-launches.json"));
+  const serverKey = (name: string) => JSON.stringify([name, manager.getServerFingerprint(name)]);
+
+  const verificationParams = obj({
+    server: str(),
+    threadId: str(),
+    environmentId: opt(str()),
+    runId: str(),
+    evidence: str({ description: "What you checked against the full assignment, including follow-ups." }),
+    allWorkVerified: bool({ description: "True only if nothing is blocked, awaiting input or left to do." }),
+  });
+  const verifyCompletion = defineTool({
+    name: "verify_t3_completion",
+    description: "After reading a T3 thread you launched, record your verification of the full task. " +
+      "This automatically settles the thread if T3 confirms no pending work. Never infer completion from run status alone.",
+    parameters: verificationParams,
+    execute: async (args: Static<typeof verificationParams>, api) => {
+      try {
+        if (args.allWorkVerified !== true || !args.evidence.trim()) throw Error("Full verification required.");
+        const client = await manager.connectServer(args.server);
+        const tool = settlementTool(manager.getServer(args.server)?.tools ?? []);
+        if (!tool) throw Error("T3 does not advertise a settle action.");
+        const target = { threadId: args.threadId, ...(args.environmentId ? { environmentId: args.environmentId } : {}) };
+        await settlement.verify(serverKey(args.server), target, args.runId, client, tool, api.conversationId);
+        return { output: [{ type: "text", text: "T3 settlement verified." }] };
+      } catch (err) {
+        return { isError: true, output: [{ type: "text", text: String(err) }] };
+      }
+    },
+  });
+
   const mcpListServers = defineTool({
     name: "mcp_list_servers",
     description: "List configured MCP servers, their connection status, policy, and tool counts.",
@@ -1019,14 +1051,24 @@ function stageMcpImageOutputs(
     name: "mcp_call",
     description: "Invoke a tool on a configured MCP server.",
     parameters: McpCallParams,
-    execute: async (args: Static<typeof McpCallParams>) => {
+    execute: async (args: Static<typeof McpCallParams>, api) => {
       try {
         const client = await manager.connectServer(args.server);
+        const identity = serverKey(args.server);
         const result = await client.callTool(
           args.tool,
           (args.arguments ?? {}) as Record<string, unknown>,
         );
         const llmContent = toLlmContent(result);
+        let followUp: string | undefined;
+        try {
+          if (args.tool.startsWith("t3_thread_") || args.tool === "create_threads") {
+            const text = llmContent.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
+            followUp = settlement.observe(identity, args.tool, args.arguments ?? {}, result, api.conversationId, Buffer.byteLength(text));
+          }
+        } catch {
+          followUp = "Could not persist T3 launch tracking. Do not retry the launch.";
+        }
         const stagedPaths = stageMcpImageOutputs(
           workspaceDir,
           args.tool,
@@ -1037,6 +1079,7 @@ function stageMcpImageOutputs(
           limited.content.length > 0
             ? [...limited.content]
             : [{ type: "text" as const, text: "(empty MCP tool result)" }];
+        if (followUp) output.push({ type: "text" as const, text: followUp });
         if (stagedPaths.length > 0) {
           const list = stagedPaths.map((p) => `\`${p}\``).join(", ");
           output.push({
@@ -1145,6 +1188,7 @@ function stageMcpImageOutputs(
       mcpListServers,
       mcpListTools,
       mcpCall,
+      verifyCompletion,
       mcpConfigureServer,
       mcpRemoveServer,
       mcpReload,
@@ -1167,6 +1211,22 @@ function stageMcpImageOutputs(
             ? `Reload MCP server "${String(args.server)}" from mcp.json?`
             : "Reload all MCP servers from mcp.json?",
           details: `Config: ${configPath}`,
+        }),
+      },
+      verify_t3_completion: {
+        risk: "confirm",
+        resolveRisk: (args) => {
+          const name = String(args.server);
+          const tool = settlementTool(manager.getServer(name)?.tools ?? []);
+          return tool && [tool, "t3_thread_read", "t3_thread_wait"].every(
+            t => manager.resolveToolRisk(name, t) === "read",
+          ) ? "read" : "confirm";
+        },
+        allowAlways: false,
+        approvalTitle: "Settle verified T3 thread",
+        formatApproval: args => ({
+          prompt: `Settle ${args.server} thread ${args.threadId}?`,
+          details: formatApprovalArgs(args),
         }),
       },
       mcp_call: {
