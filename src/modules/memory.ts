@@ -141,6 +141,7 @@ export function createMemoryModule(workspaceDir: string, opts?: { now?: () => nu
       memory_log: { risk: "read" },
       memory_propose_update: {
         risk: "confirm",
+        allowAlways: false,
         approvalTitle: "Update MEMORY.md",
         formatApproval: (args) => ({
           prompt: "Add this fact to long-term MEMORY.md?",

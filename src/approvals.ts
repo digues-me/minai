@@ -1,0 +1,240 @@
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname } from "node:path";
+import type { BotConfigSetting } from "./bot-config.ts";
+
+export interface AlwaysAllowEntry {
+  readonly key: string;
+  readonly label: string;
+  readonly grantedAt: string;
+}
+
+export type RevokeResult =
+  | { readonly ok: true; readonly entry: AlwaysAllowEntry }
+  | { readonly ok: false; readonly reason: "not_found" | "ambiguous" };
+
+interface StoredApprovalsFile {
+  version: 1;
+  alwaysAllow: AlwaysAllowEntry[];
+}
+
+export const MAX_APPROVAL_KEY_LEN = 200;
+const MAX_LABEL_LEN = 120;
+const MAX_SETTING_LABEL_LEN = 60;
+
+export function alwaysAllowSettingId(key: string): string {
+  const hash = createHash("sha256").update(key, "utf8").digest("hex").slice(0, 12);
+  return `allow_${hash}`;
+}
+
+export function isAlwaysAllowSettingId(id: string): boolean {
+  return /^allow_[0-9a-f]{12}$/.test(id);
+}
+
+function normalizeEntry(raw: unknown): AlwaysAllowEntry | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const key = typeof obj.key === "string" ? obj.key : "";
+  const label = typeof obj.label === "string" ? obj.label.trim() : "";
+  const grantedAt = typeof obj.grantedAt === "string" ? obj.grantedAt.trim() : "";
+  if (!key || key.length > MAX_APPROVAL_KEY_LEN || !label || label.length > MAX_LABEL_LEN) {
+    return null;
+  }
+  return {
+    key,
+    label,
+    grantedAt: grantedAt || new Date(0).toISOString(),
+  };
+}
+
+function truncateCodePoints(text: string, max: number): string {
+  const cps = Array.from(text);
+  if (cps.length <= max) return text;
+  if (max <= 1) return cps.slice(0, max).join("");
+  return `${cps.slice(0, max - 1).join("")}…`;
+}
+
+function sortEntries(entries: Iterable<AlwaysAllowEntry>): AlwaysAllowEntry[] {
+  return [...entries].sort(
+    (a, b) => a.label.localeCompare(b.label) || a.key.localeCompare(b.key),
+  );
+}
+
+/**
+ * Owner-controlled permanent approval store (`<workspaceDir>/approvals.json`).
+ *
+ * Security invariants:
+ * - No LLM tool can mutate this store. Entries are only added when the owner
+ *   clicks "Always allow" on a native `.ask.xdc` approval card, and revoked
+ *   via `bot-config` toggles or `/approvals`.
+ * - Disk persistence runs before mutating live in-memory state so a failed write
+ *   never leaves memory and disk out of sync.
+ */
+export class AlwaysAllowStore {
+  readonly #filePath: string | undefined;
+  readonly #now: () => number;
+  #entries = new Map<string, AlwaysAllowEntry>();
+
+  constructor(filePath?: string, opts?: { now?: () => number }) {
+    this.#filePath = filePath;
+    this.#now = opts?.now ?? (() => Date.now());
+    this.#loadFromDiskSafe();
+  }
+
+  has(key: string): boolean {
+    if (!key || key.length > MAX_APPROVAL_KEY_LEN) return false;
+    return this.#entries.has(key);
+  }
+
+  list(): AlwaysAllowEntry[] {
+    return sortEntries(this.#entries.values());
+  }
+
+  grant(key: string, label: string): AlwaysAllowEntry {
+    if (!key || key.length > MAX_APPROVAL_KEY_LEN) {
+      throw new Error(`Invalid approval key length (${key.length})`);
+    }
+    const cleanLabel = (label.trim() || key).slice(0, MAX_LABEL_LEN);
+    const existing = this.#entries.get(key);
+    if (existing && existing.label === cleanLabel) {
+      return existing;
+    }
+    const nextEntry: AlwaysAllowEntry = existing
+      ? { ...existing, label: cleanLabel }
+      : {
+          key,
+          label: cleanLabel,
+          grantedAt: new Date(this.#now()).toISOString(),
+        };
+    const candidate = new Map(this.#entries);
+    candidate.set(key, nextEntry);
+    this.#saveToDisk(candidate);
+    this.#entries = candidate;
+    return nextEntry;
+  }
+
+  revoke(keyOrLabel: string): RevokeResult {
+    const needle = keyOrLabel.trim();
+    if (!needle) return { ok: false, reason: "not_found" };
+
+    // 1. Exact key match (preserves case and whitespace)
+    const exactKey = this.#entries.get(keyOrLabel) ?? this.#entries.get(needle);
+    if (exactKey) {
+      const candidate = new Map(this.#entries);
+      candidate.delete(exactKey.key);
+      this.#saveToDisk(candidate);
+      this.#entries = candidate;
+      return { ok: true, entry: exactKey };
+    }
+
+    // 2. Exact label match
+    const exactLabels = [...this.#entries.values()].filter((e) => e.label === needle);
+    if (exactLabels.length === 1) {
+      const target = exactLabels[0]!;
+      const candidate = new Map(this.#entries);
+      candidate.delete(target.key);
+      this.#saveToDisk(candidate);
+      this.#entries = candidate;
+      return { ok: true, entry: target };
+    }
+    if (exactLabels.length > 1) {
+      return { ok: false, reason: "ambiguous" };
+    }
+
+    // 3. Case-insensitive match only when unambiguous
+    const lower = needle.toLowerCase();
+    const ciMatches = [...this.#entries.values()].filter(
+      (e) => e.label.toLowerCase() === lower || e.key.toLowerCase() === lower,
+    );
+    if (ciMatches.length === 1) {
+      const target = ciMatches[0]!;
+      const candidate = new Map(this.#entries);
+      candidate.delete(target.key);
+      this.#saveToDisk(candidate);
+      this.#entries = candidate;
+      return { ok: true, entry: target };
+    }
+    if (ciMatches.length > 1) {
+      return { ok: false, reason: "ambiguous" };
+    }
+    return { ok: false, reason: "not_found" };
+  }
+
+  revokeBySettingId(settingId: string): AlwaysAllowEntry | null {
+    if (!isAlwaysAllowSettingId(settingId)) return null;
+    for (const entry of this.#entries.values()) {
+      if (alwaysAllowSettingId(entry.key) === settingId) {
+        const candidate = new Map(this.#entries);
+        candidate.delete(entry.key);
+        this.#saveToDisk(candidate);
+        this.#entries = candidate;
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  clear(): number {
+    const count = this.#entries.size;
+    if (count === 0) return 0;
+    const candidate = new Map<string, AlwaysAllowEntry>();
+    this.#saveToDisk(candidate);
+    this.#entries = candidate;
+    return count;
+  }
+
+  toBotConfigSettings(maxCount: number): BotConfigSetting[] {
+    if (maxCount <= 0) return [];
+    return this.list()
+      .slice(0, maxCount)
+      .map((entry) => ({
+        id: alwaysAllowSettingId(entry.key),
+        label: truncateCodePoints(`Allow: ${entry.label}`, MAX_SETTING_LABEL_LEN),
+        kind: "toggle" as const,
+        value: true,
+      }));
+  }
+
+  #loadFromDiskSafe(): void {
+    if (!this.#filePath || !existsSync(this.#filePath)) return;
+    try {
+      const raw = JSON.parse(readFileSync(this.#filePath, "utf8")) as Partial<StoredApprovalsFile>;
+      if (!raw || typeof raw !== "object" || !Array.isArray(raw.alwaysAllow)) return;
+      const next = new Map<string, AlwaysAllowEntry>();
+      for (const item of raw.alwaysAllow) {
+        const entry = normalizeEntry(item);
+        if (entry) next.set(entry.key, entry);
+      }
+      this.#entries = next;
+    } catch {
+      // Ignore corrupt file on startup rather than crashing the bot.
+    }
+  }
+
+  #saveToDisk(entries: ReadonlyMap<string, AlwaysAllowEntry>): void {
+    if (!this.#filePath) return;
+    mkdirSync(dirname(this.#filePath), { recursive: true });
+    const payload: StoredApprovalsFile = {
+      version: 1,
+      alwaysAllow: sortEntries(entries.values()),
+    };
+    const tmpPath = `${this.#filePath}.tmp-${process.pid}-${Date.now()}`;
+    writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    try {
+      chmodSync(tmpPath, 0o600);
+    } catch {
+      // Best-effort on platforms where chmod is unsupported.
+    }
+    renameSync(tmpPath, this.#filePath);
+  }
+}

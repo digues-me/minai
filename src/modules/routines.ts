@@ -1476,6 +1476,7 @@ export function createRoutinesModule(
       cancel_schedule: { risk: "read" },
       upsert_routine: {
         risk: "confirm",
+        allowAlways: false,
         approvalTitle: "Save routine",
         formatApproval: (args) => {
           const id = String(args.id ?? "");
@@ -1498,6 +1499,7 @@ export function createRoutinesModule(
       },
       toggle_routine: {
         risk: "confirm",
+        allowAlways: false,
         approvalTitle: "Enable routine",
         resolveRisk: (args) => (args.enabled === false ? "read" : "confirm"),
         formatApproval: (args) => ({
@@ -1508,6 +1510,7 @@ export function createRoutinesModule(
       },
       delete_routine: {
         risk: "confirm",
+        allowAlways: false,
         approvalTitle: "Delete routine",
         formatApproval: (args) => ({
           title: `Delete routine: ${String(args.id ?? "")}`,
@@ -1517,6 +1520,7 @@ export function createRoutinesModule(
       },
       run_routine: {
         risk: "confirm",
+        allowAlways: false,
         approvalTitle: "Run routine",
         formatApproval: (args) => ({
           title: `Run routine: ${String(args.id ?? "")}`,
@@ -1526,6 +1530,7 @@ export function createRoutinesModule(
       },
       watch_create: {
         risk: "confirm",
+        allowAlways: false,
         approvalTitle: "Create watch",
         resolveRisk: (args) => resolveWatchRisk(args),
         formatApproval: (args) => ({

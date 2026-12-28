@@ -15,8 +15,10 @@ import {
   type Tool as McpTool,
 } from "@earendil-works/pi-mcp";
 import { arr, bool, lit, map, num, obj, opt, str, union, unknown, type Static } from "@earendil-works/pi-schema";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { MAX_APPROVAL_KEY_LEN } from "../approvals.ts";
 import type { ToolRisk } from "../tools.ts";
 import type { BotModule } from "./types.ts";
 
@@ -478,6 +480,26 @@ class McpManager {
 
   getServer(name: string): ManagedServer | undefined {
     return this.#servers.get(name);
+  }
+
+  /**
+   * Stable 12-hex-char fingerprint of a server's transport identity (command/args/cwd/env
+   * or url/headers) so replacing or re-pointing a server invalidates old Always-allow grants.
+   */
+  getServerFingerprint(name: string): string | null {
+    const server = this.#servers.get(name);
+    if (!server || !server.validated) return null;
+    const raw = server.raw as Record<string, unknown>;
+    const identity = {
+      type: raw.type ?? null,
+      command: raw.command ?? null,
+      args: raw.args ?? null,
+      cwd: raw.cwd ?? null,
+      url: raw.url ?? null,
+      headers: raw.headers ?? null,
+      env: raw.env ?? null,
+    };
+    return createHash("sha256").update(JSON.stringify(identity), "utf8").digest("hex").slice(0, 12);
   }
 
   resolveToolRisk(serverName: string, toolName: string): ToolRisk {
@@ -1076,6 +1098,7 @@ export function createMcpModule(workspaceDir: string, opts: McpModuleOptions = {
       mcp_list_tools: { risk: "read" },
       mcp_reload: {
         risk: "confirm",
+        allowAlways: false,
         approvalTitle: "Reload MCP servers",
         formatApproval: (args) => ({
           prompt: args.server
@@ -1090,6 +1113,18 @@ export function createMcpModule(workspaceDir: string, opts: McpModuleOptions = {
           const server = typeof args.server === "string" ? args.server : "";
           const tool = typeof args.tool === "string" ? args.tool : "";
           return manager.resolveToolRisk(server, tool);
+        },
+        approvalScope: (args) => {
+          const server = typeof args.server === "string" ? args.server : "";
+          const tool = typeof args.tool === "string" ? args.tool : "";
+          if (!server || !tool) return null;
+          const entry = manager.getServer(server);
+          if (!entry || entry.policy.confirmTools.includes(tool)) return null;
+          const fp = manager.getServerFingerprint(server);
+          if (!fp) return null;
+          const key = `mcp:${server}:${fp}:${tool}`;
+          if (key.length > MAX_APPROVAL_KEY_LEN) return null;
+          return { key, label: `${server}.${tool}` };
         },
         approvalTitle: "MCP tool",
         formatApproval: (args) => {
@@ -1109,6 +1144,7 @@ export function createMcpModule(workspaceDir: string, opts: McpModuleOptions = {
       },
       mcp_configure_server: {
         risk: "confirm",
+        allowAlways: false,
         approvalTitle: "Configure MCP server",
         formatApproval: (args) => {
           const name = String(args.name ?? "");
@@ -1164,6 +1200,7 @@ export function createMcpModule(workspaceDir: string, opts: McpModuleOptions = {
       },
       mcp_remove_server: {
         risk: "confirm",
+        allowAlways: false,
         approvalTitle: "Remove MCP server",
         formatApproval: (args) => ({
           prompt: `Remove MCP server "${String(args.name ?? "")}" from mcp.json?`,

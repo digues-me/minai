@@ -1,8 +1,8 @@
 import { C, type T } from "@deltachat/jsonrpc-client";
 import { startDeltaChat, type DeltaChatOverJsonRpcServer } from "@deltachat/stdio-rpc-server";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, extname, join } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, extname, join, resolve } from "node:path";
 import {
   buildStatusUpdateEnvelope,
   getAskXdcBuffer,
@@ -50,6 +50,7 @@ export interface BotMessenger {
   sendBotAvatarPack?(chatId: number, filePath: string): Promise<number | null>;
   sendBotConfigCard?(chatId: number, snapshot: BotConfigSnapshot): Promise<number>;
   sendBotConfigUpdate?(chatId: number, msgId: number, snapshot: BotConfigSnapshot): Promise<void>;
+  republishAnchors?(chatId: number): Promise<{ presenceMsgId: number; avatarMsgId: number | null }>;
   setStatus?(status: string): Promise<void>;
 }
 
@@ -95,6 +96,7 @@ export class DeltaChatTransport implements BotMessenger {
   readonly #burstTimers = new Map<number, NodeJS.Timeout[]>();
   readonly #avatarSentChats = new Set<number>();
   readonly #anchorStatePath: string;
+  readonly #cachedAvatarPackPath: string;
   #accountId = 0;
   #started = false;
 
@@ -102,7 +104,9 @@ export class DeltaChatTransport implements BotMessenger {
     this.#dc = dc;
     this.#config = config;
     this.#xdcDir = join(config.tempDir, "xdc");
-    this.#anchorStatePath = join(dirname(config.tempDir), "presence-anchors.json");
+    const dataRoot = dirname(config.tempDir);
+    this.#anchorStatePath = join(dataRoot, "presence-anchors.json");
+    this.#cachedAvatarPackPath = join(dataRoot, "bot-avatar.avatar.xdc");
     mkdirSync(this.#xdcDir, { recursive: true });
   }
 
@@ -406,6 +410,14 @@ export class DeltaChatTransport implements BotMessenger {
     );
   }
 
+  #resolveAvatarPackPath(): string | undefined {
+    if (existsSync(this.#cachedAvatarPackPath)) return this.#cachedAvatarPackPath;
+    if (this.#config.avatarPackPath && existsSync(this.#config.avatarPackPath)) {
+      return this.#config.avatarPackPath;
+    }
+    return undefined;
+  }
+
   async sendBotAvatarPack(chatId: number, filePath: string): Promise<number | null> {
     const validated = validateBotAvatarXdcFile(filePath);
     if (!validated.ok) return null;
@@ -414,6 +426,16 @@ export class DeltaChatTransport implements BotMessenger {
       file: filePath,
       filename: validated.filename,
     });
+    // Cache the last published pack under data/ so anchor recovery (/sync) can re-send dynamic packs too.
+    try {
+      if (resolve(filePath) !== resolve(this.#cachedAvatarPackPath)) {
+        const tmp = `${this.#cachedAvatarPackPath}.tmp`;
+        copyFileSync(filePath, tmp);
+        renameSync(tmp, this.#cachedAvatarPackPath);
+      }
+    } catch {
+      // Best-effort avatar pack caching.
+    }
     // Keep the bot's Delta Chat profile photo in sync with the pack's poster so chat lists and profile match.
     try {
       const ext = extname(validated.posterFilename) || ".png";
@@ -427,6 +449,57 @@ export class DeltaChatTransport implements BotMessenger {
     this.#avatarSentChats.add(chatId);
     this.#persistAnchors();
     return msgId;
+  }
+
+  /**
+   * Rotates the chat's `.presence.xdc` anchor to a brand-new message (switching the active
+   * Iroh realtime channel to it) and re-publishes `.avatar.xdc` when a pack is available.
+   */
+  async republishAnchors(chatId: number): Promise<{ presenceMsgId: number; avatarMsgId: number | null }> {
+    const inFlight = this.#anchorPromises.get(chatId);
+    if (inFlight) {
+      await inFlight.catch(() => {});
+    }
+
+    this.#stopPresenceTimers(chatId);
+    this.#presenceGenByChat.set(chatId, (this.#presenceGenByChat.get(chatId) ?? 0) + 1);
+    this.#activePresenceByChat.delete(chatId);
+    this.#lastPresenceByChat.delete(chatId);
+    this.#lastPresenceKeyByChat.delete(chatId);
+
+    const oldAnchor = this.#realtimeAnchorByChat.get(chatId);
+    if (oldAnchor !== undefined) {
+      this.#advertisedMsgIds.delete(oldAnchor);
+      this.#realtimeAnchorByChat.delete(chatId);
+    }
+
+    const presenceMsgId = await this.#ensureRealtimeAnchor(chatId);
+
+    // Kick off Iroh gossip + advertisement on the new anchor immediately (best-effort).
+    try {
+      const idleFrame = encodeControlFrame(this.#realtimeSid, this.#realtimeSeq++, {
+        v: 1,
+        t: "presence",
+        kind: "idle",
+        ttlMs: 6000,
+      });
+      await this.#dc.rpc.sendWebxdcRealtimeData(this.#accountId, presenceMsgId, Array.from(idleFrame));
+      await this.#dc.rpc.sendWebxdcRealtimeAdvertisement(this.#accountId, presenceMsgId);
+      this.#advertisedMsgIds.add(presenceMsgId);
+    } catch {
+      // Normal sendPresence path will retry advertisement/data.
+    }
+
+    let avatarMsgId: number | null = null;
+    const avatarPackPath = this.#resolveAvatarPackPath();
+    if (avatarPackPath) {
+      avatarMsgId = await this.sendBotAvatarPack(chatId, avatarPackPath);
+    } else {
+      this.#avatarSentChats.delete(chatId);
+      this.#persistAnchors();
+    }
+
+    return { presenceMsgId, avatarMsgId };
   }
 
   async #ensureRealtimeAnchor(chatId: number): Promise<number> {
@@ -666,12 +739,9 @@ export class DeltaChatTransport implements BotMessenger {
     if (!text) return;
     this.#latestUserMsgIdByChat.set(msg.chatId, msg.id);
 
-    if (
-      this.#config.avatarPackPath &&
-      !this.#avatarSentChats.has(msg.chatId) &&
-      existsSync(this.#config.avatarPackPath)
-    ) {
-      void this.sendBotAvatarPack(msg.chatId, this.#config.avatarPackPath).catch(() => {});
+    const avatarPackPath = this.#resolveAvatarPackPath();
+    if (avatarPackPath && !this.#avatarSentChats.has(msg.chatId)) {
+      void this.sendBotAvatarPack(msg.chatId, avatarPackPath).catch(() => {});
     }
 
     await this.#dc.rpc.markseenMsgs(this.#accountId, [msg.id]);

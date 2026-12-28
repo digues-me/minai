@@ -43,6 +43,7 @@ import { arr, bool, lit, obj, opt, str, union, type Static } from "@earendil-wor
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { AlwaysAllowStore, isAlwaysAllowSettingId } from "./approvals.ts";
 import {
   buildOpenApprovalSnapshot,
   buildOpenBatchQuestionSnapshot,
@@ -173,7 +174,7 @@ const ApprovalSignal = defineSignal({
   name: "askbot.approval",
   version: 1,
   schema: obj({
-    decision: union([lit("approve"), lit("deny"), lit("cancelled")]),
+    decision: union([lit("approve"), lit("approve_always"), lit("deny"), lit("cancelled")]),
   }),
 });
 
@@ -581,6 +582,7 @@ function buildAgentSlashCommands(
   models: Models,
   modelPresets: readonly ModelPreset[],
   hasBotConfig: boolean,
+  hasAnchorSync: boolean,
   extraSlashCommands: readonly BotConfigCommand[],
 ): BotConfigCommand[] {
   const modelOptions = modelPresets
@@ -600,6 +602,17 @@ function buildAgentSlashCommands(
       description: "Open bot settings",
     });
   }
+  if (hasAnchorSync || hasBotConfig) {
+    commands.push({
+      name: "sync",
+      description: "Restore bot presence, avatar, and settings",
+    });
+  }
+  commands.push({
+    name: "approvals",
+    description: "View or revoke always-allow permissions",
+    args: "[revoke <tool>|clear]",
+  });
   for (const extra of extraSlashCommands) {
     commands.push(extra);
   }
@@ -736,11 +749,14 @@ export class AskBotAgent {
   >;
   readonly #blockedToolsForAutomation: readonly ToolRegistration[];
   readonly #workspaceDir?: string;
+  readonly #approvals: AlwaysAllowStore;
   readonly #botName: string;
   readonly #extraSlashCommands: readonly BotConfigCommand[];
   readonly #primaryChatId?: number;
   readonly #stopCallbacks: Array<() => Promise<void>> = [];
   readonly #configInitInFlight = new Set<number>();
+  readonly #syncInFlight = new Set<number>();
+  readonly #lastSyncAtByChat = new Map<number, number>();
   #activeBackgroundRuns = 0;
 
   private constructor(
@@ -762,6 +778,7 @@ export class AskBotAgent {
       (args: Record<string, unknown>) => Promise<{ output: ReadonlyArray<{ type: string; text?: string }>; isError?: boolean }>
     >,
     blockedToolsForAutomation: readonly ToolRegistration[],
+    approvals: AlwaysAllowStore,
     primaryChatId?: number,
     workspaceDir?: string,
     botName = "Minai",
@@ -782,6 +799,7 @@ export class AskBotAgent {
     this.#policyByTool = policyByTool;
     this.#toolExecutors = toolExecutors;
     this.#blockedToolsForAutomation = blockedToolsForAutomation;
+    this.#approvals = approvals;
     this.#primaryChatId = primaryChatId;
     this.#workspaceDir = workspaceDir;
     this.#botName = botName;
@@ -811,23 +829,30 @@ export class AskBotAgent {
       return preset ? preset.alias : `${ref.provider}/${ref.modelId}`;
     };
 
+    const approvals = new AlwaysAllowStore(
+      options.workspaceDir ? join(options.workspaceDir, "approvals.json") : undefined,
+      { now: nowFn },
+    );
+
     const buildModelConfigSettings = (activeModel: ModelRef): BotConfigSetting[] => {
-      if (modelPresets.length < 2) return [];
-      const optionsList = modelPresets.slice(0, 8).map((p) => p.alias);
-      const activePreset = modelPresets.find((p) => sameModel(p, activeModel));
-      const activeValue =
-        activePreset && optionsList.includes(activePreset.alias)
-          ? activePreset.alias
-          : optionsList[0]!;
-      return [
-        {
+      const settings: BotConfigSetting[] = [];
+      if (modelPresets.length >= 2) {
+        const optionsList = modelPresets.slice(0, 8).map((p) => p.alias);
+        const activePreset = modelPresets.find((p) => sameModel(p, activeModel));
+        const activeValue =
+          activePreset && optionsList.includes(activePreset.alias)
+            ? activePreset.alias
+            : optionsList[0]!;
+        settings.push({
           id: "model",
           label: "Model",
           kind: "select",
           value: activeValue,
           options: optionsList,
-        },
-      ];
+        });
+      }
+      settings.push(...approvals.toBotConfigSettings(8 - settings.length));
+      return settings;
     };
 
     const buildSlashCommands = (): BotConfigCommand[] =>
@@ -835,6 +860,7 @@ export class AskBotAgent {
         options.models,
         modelPresets,
         Boolean(options.workspaceDir && options.messenger.sendBotConfigCard),
+        Boolean(options.messenger.republishAnchors),
         options.slashCommands ?? [],
       );
 
@@ -1367,6 +1393,7 @@ export class AskBotAgent {
     if (!hasUpdateWorkspaceDocTool && options.workspaceDir) {
       policyByTool.set("update_workspace_doc", {
         risk: "confirm",
+        allowAlways: false,
         approvalTitle: "Update bot rules/soul",
         formatApproval: (args) => ({
           prompt: `Update ${String(args.file ?? "workspace doc")}${args.reason ? ` (${String(args.reason)})` : ""}?`,
@@ -1592,6 +1619,19 @@ export class AskBotAgent {
             // Memoize the first resolved risk for this task+args so a pending or denied
             // approval can never be bypassed if dynamic risk metadata flips on resume.
             const policy = policyByTool.get(call.name);
+            const resolveApprovalScope = (): { key: string; label: string } | null => {
+              if (!isInteractiveConv) return null;
+              if (policy?.allowAlways === false) return null;
+              if (policy?.approvalScope) {
+                try {
+                  return policy.approvalScope(argsObj);
+                } catch {
+                  return null;
+                }
+              }
+              return { key: `tool:${call.name}`, label: call.name };
+            };
+            const approvalScope = resolveApprovalScope();
             const computeRisk = (): "read" | "confirm" => {
               let resolved = policy?.risk ?? "confirm";
               if (policy?.resolveRisk) {
@@ -1601,7 +1641,9 @@ export class AskBotAgent {
                   resolved = "confirm";
                 }
               }
-              return resolved === "read" ? "read" : "confirm";
+              if (resolved === "read") return "read";
+              if (isInteractiveConv && approvalScope && approvals.has(approvalScope.key)) return "read";
+              return "confirm";
             };
             const risk = await api.memo<"read" | "confirm">(
               `askbot.risk.${signalKey}`,
@@ -1667,6 +1709,7 @@ export class AskBotAgent {
                   title: cardTitle,
                   prompt: safePrompt,
                   details: detailsText,
+                  ...(approvalScope ? { allowAlwaysLabel: "Always allow" } : {}),
                 });
                 if (!built.ok) {
                   return { block: `Cannot build valid approval card: ${built.error}` };
@@ -1710,10 +1753,50 @@ export class AskBotAgent {
               return { block: "Approval expired" };
             }
 
-            if (state.value.decision === "approve") {
+            if (state.value.decision === "approve" || state.value.decision === "approve_always") {
+              const docBeforeClose = await getHarness().snapshot(BotStateDoc, ctx);
+              const wasOpen = Boolean(
+                docBeforeClose?.cards[signalKey] && !docBeforeClose.cards[signalKey].closed,
+              );
+              const isAlways = state.value.decision === "approve_always" && approvalScope !== null;
+              if (isAlways && approvalScope && wasOpen) {
+                try {
+                  approvals.grant(approvalScope.key, approvalScope.label);
+                  if (options.workspaceDir && options.messenger.sendBotConfigUpdate) {
+                    const cfgDoc = await getHarness().snapshot(BotStateDoc, ctx);
+                    const activeModel = cfgDoc?.activeModel ?? options.model;
+                    const openCfgs = Object.values(cfgDoc?.configCardsByMsgId ?? {}).filter(
+                      (c) => c.snapshot.state === "open",
+                    );
+                    for (const cfgCard of openCfgs) {
+                      const updatedSnap = buildWorkspaceConfigSnapshot(options.workspaceDir, {
+                        seq: cfgCard.snapshot.seq + 1,
+                        title: cfgCard.snapshot.title,
+                        notice: `Always allow enabled: ${approvalScope.label}`,
+                        settings: buildModelConfigSettings(activeModel),
+                        commands: buildSlashCommands(),
+                      });
+                      await options.messenger.sendBotConfigUpdate(cfgCard.chatId, cfgCard.msgId, updatedSnap);
+                      await getHarness().commit(async (tx) => {
+                        const doc = await tx.doc(BotStateDoc);
+                        const existing = doc.configCardsByMsgId?.[String(cfgCard.msgId)];
+                        if (existing && existing.snapshot.seq === cfgCard.snapshot.seq) {
+                          doc.configCardsByMsgId![String(cfgCard.msgId)] = {
+                            chatId: cfgCard.chatId,
+                            msgId: cfgCard.msgId,
+                            snapshot: updatedSnap,
+                          };
+                        }
+                      }, ctx);
+                    }
+                  }
+                } catch (err) {
+                  console.error("[askbot.approvals] failed to persist always-allow grant:", err);
+                }
+              }
               await closeCardAndEcho(
                 signalKey,
-                { state: "answered", options: ["approve"] },
+                { state: "answered", options: [isAlways ? "approve_always" : "approve"] },
                 ctx,
               );
               if (activeChatId !== undefined) {
@@ -1798,6 +1881,7 @@ export class AskBotAgent {
       policyByTool,
       toolExecutors,
       blockedToolsForAutomation,
+      approvals,
       options.primaryChatId,
       options.workspaceDir,
       options.botName ?? "Minai",
@@ -1950,6 +2034,7 @@ export class AskBotAgent {
       this.#models,
       this.#modelPresets,
       Boolean(this.#workspaceDir && this.#messenger.sendBotConfigCard),
+      Boolean(this.#messenger.republishAnchors),
       this.#extraSlashCommands,
     );
   }
@@ -2224,22 +2309,57 @@ export class AskBotAgent {
   }
 
   #buildConfigSettings(activeModel: ModelRef): BotConfigSetting[] {
-    if (this.#modelPresets.length < 2) return [];
-    const optionsList = this.#modelPresets.slice(0, 8).map((p) => p.alias);
-    const activePreset = this.#modelPresets.find((p) => sameModel(p, activeModel));
-    const activeValue =
-      activePreset && optionsList.includes(activePreset.alias)
-        ? activePreset.alias
-        : optionsList[0]!;
-    return [
-      {
+    const settings: BotConfigSetting[] = [];
+    if (this.#modelPresets.length >= 2) {
+      const optionsList = this.#modelPresets.slice(0, 8).map((p) => p.alias);
+      const activePreset = this.#modelPresets.find((p) => sameModel(p, activeModel));
+      const activeValue =
+        activePreset && optionsList.includes(activePreset.alias)
+          ? activePreset.alias
+          : optionsList[0]!;
+      settings.push({
         id: "model",
         label: "Model",
         kind: "select",
         value: activeValue,
         options: optionsList,
-      },
-    ];
+      });
+    }
+    settings.push(...this.#approvals.toBotConfigSettings(8 - settings.length));
+    return settings;
+  }
+
+  async #refreshAllOpenConfigCards(
+    context: Context,
+    opts?: { notice?: string; excludeMsgId?: number },
+  ): Promise<void> {
+    if (!this.#workspaceDir || !this.#messenger.sendBotConfigUpdate) return;
+    const state = await this.#harness.snapshot(BotStateDoc, context);
+    const activeModel = state?.activeModel ?? this.#model;
+    const openCfgs = Object.values(state?.configCardsByMsgId ?? {}).filter(
+      (c) => c.snapshot.state === "open" && c.msgId !== opts?.excludeMsgId,
+    );
+    for (const cfgCard of openCfgs) {
+      const updatedSnap = buildWorkspaceConfigSnapshot(this.#workspaceDir, {
+        seq: cfgCard.snapshot.seq + 1,
+        title: cfgCard.snapshot.title,
+        notice: opts?.notice,
+        settings: this.#buildConfigSettings(activeModel),
+        commands: this.#buildSlashCommands(),
+      });
+      await this.#messenger.sendBotConfigUpdate(cfgCard.chatId, cfgCard.msgId, updatedSnap);
+      await this.#harness.commit(async (tx) => {
+        const doc = await tx.doc(BotStateDoc);
+        const existing = doc.configCardsByMsgId?.[String(cfgCard.msgId)];
+        if (existing && existing.snapshot.seq === cfgCard.snapshot.seq) {
+          doc.configCardsByMsgId![String(cfgCard.msgId)] = {
+            chatId: cfgCard.chatId,
+            msgId: cfgCard.msgId,
+            snapshot: updatedSnap,
+          };
+        }
+      }, context);
+    }
   }
 
   #resolveModelSelection(input: string): { ref: ModelRef; label: string } | null {
@@ -2318,6 +2438,41 @@ export class AskBotAgent {
     }
   }
 
+  async #publishFreshConfigCard(chatId: number, context: Context): Promise<number | null> {
+    if (!this.#workspaceDir || !this.#messenger.sendBotConfigCard) return null;
+    const priorSnap = await this.#harness.snapshot(BotStateDoc, context);
+    const activeModel = priorSnap?.activeModel ?? this.#model;
+    const priorOpen = Object.values(priorSnap?.configCardsByMsgId ?? {}).filter(
+      (c) => c.chatId === chatId && c.snapshot.state === "open",
+    );
+    for (const old of priorOpen) {
+      if (this.#messenger.sendBotConfigUpdate) {
+        const closed = buildWorkspaceConfigSnapshot(this.#workspaceDir, {
+          seq: old.snapshot.seq + 1,
+          title: old.snapshot.title,
+          state: "closed",
+        });
+        await this.#messenger.sendBotConfigUpdate(chatId, old.msgId, closed).catch(() => {});
+      }
+    }
+    const snap = buildWorkspaceConfigSnapshot(this.#workspaceDir, {
+      seq: 1,
+      title: `${this.#botName} settings`,
+      settings: this.#buildConfigSettings(activeModel),
+      commands: this.#buildSlashCommands(),
+    });
+    const cfgMsgId = await this.#messenger.sendBotConfigCard(chatId, snap);
+    await this.#harness.commit(async (tx) => {
+      const doc = await tx.doc(BotStateDoc);
+      if (!doc.configCardsByMsgId) doc.configCardsByMsgId = {};
+      for (const old of priorOpen) {
+        delete doc.configCardsByMsgId[String(old.msgId)];
+      }
+      doc.configCardsByMsgId[String(cfgMsgId)] = { chatId, msgId: cfgMsgId, snapshot: snap };
+    }, context);
+    return cfgMsgId;
+  }
+
   async handleIncomingText(
     chatId: number,
     msgId: number,
@@ -2370,42 +2525,123 @@ export class AskBotAgent {
       return;
     }
 
+    if (trimmedCmd === "/approvals" || trimmedCmd.startsWith("/approvals ")) {
+      const rawArg = text.trim().slice("/approvals".length).trim();
+      const lowerArg = rawArg.toLowerCase();
+      if (!rawArg) {
+        const entries = this.#approvals.list();
+        if (entries.length === 0) {
+          await this.#messenger.sendText(
+            chatId,
+            "No permanent always-allow permissions active. Click \"Always allow\" on an approval card to add one.",
+          );
+          return;
+        }
+        const lines = ["Always-allow permissions:", ""];
+        for (const entry of entries) {
+          lines.push(`- ${entry.label} (${entry.key})`);
+        }
+        lines.push("", "Revoke one: /approvals revoke <tool>", "Revoke all: /approvals clear");
+        await this.#messenger.sendText(chatId, lines.join("\n"));
+        return;
+      }
+      if (lowerArg === "clear") {
+        try {
+          const cleared = this.#approvals.clear();
+          if (cleared > 0) {
+            await this.#refreshAllOpenConfigCards(context, {
+              notice: `Revoked ${cleared} always-allow permission(s)`,
+            });
+          }
+          await this.#messenger.sendText(
+            chatId,
+            cleared > 0
+              ? `Revoked all ${cleared} always-allow permission(s).`
+              : "No permanent always-allow permissions to clear.",
+          );
+        } catch (err) {
+          await this.#messenger.sendText(
+            chatId,
+            `Failed to save approval changes: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        return;
+      }
+      if (lowerArg.startsWith("revoke ")) {
+        const target = rawArg.slice("revoke ".length).trim();
+        try {
+          const res = this.#approvals.revoke(target);
+          if (!res.ok) {
+            await this.#messenger.sendText(
+              chatId,
+              res.reason === "ambiguous"
+                ? `Multiple permissions match "${target}". Use the exact key from /approvals.`
+                : `No always-allow permission matching "${target}".`,
+            );
+            return;
+          }
+          await this.#refreshAllOpenConfigCards(context, {
+            notice: `Revoked always-allow: ${res.entry.label}`,
+          });
+          await this.#messenger.sendText(chatId, `Revoked always-allow for ${res.entry.label}.`);
+        } catch (err) {
+          await this.#messenger.sendText(
+            chatId,
+            `Failed to save approval revocation: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        return;
+      }
+      await this.#messenger.sendText(
+        chatId,
+        "Usage: /approvals | /approvals revoke <tool> | /approvals clear",
+      );
+      return;
+    }
+
+    if (trimmedCmd === "/sync" || trimmedCmd === "/start") {
+      const ANCHOR_RESYNC_COOLDOWN_MS = 60_000;
+      if (this.#syncInFlight.has(chatId)) {
+        return;
+      }
+      const now = this.#now();
+      const lastSyncAt = this.#lastSyncAtByChat.get(chatId);
+      if (lastSyncAt !== undefined && now - lastSyncAt < ANCHOR_RESYNC_COOLDOWN_MS) {
+        const waitSec = Math.max(1, Math.ceil((ANCHOR_RESYNC_COOLDOWN_MS - (now - lastSyncAt)) / 1000));
+        await this.#messenger.sendText(chatId, `Already synced recently. Try again in ${waitSec}s.`);
+        return;
+      }
+
+      this.#syncInFlight.add(chatId);
+      try {
+        const restored: string[] = [];
+        if (this.#messenger.republishAnchors) {
+          const { avatarMsgId } = await this.#messenger.republishAnchors(chatId);
+          restored.push("presence");
+          if (avatarMsgId !== null) restored.push("avatar");
+        }
+        const cfgMsgId = await this.#publishFreshConfigCard(chatId, context);
+        if (cfgMsgId !== null) restored.push("settings");
+
+        if (restored.length === 0) {
+          await this.#messenger.sendText(chatId, "No bot anchors configured to restore.");
+          return;
+        }
+        this.#lastSyncAtByChat.set(chatId, this.#now());
+        await this.#messenger.sendText(chatId, `Restored bot anchors (${restored.join(", ")}).`);
+      } finally {
+        this.#syncInFlight.delete(chatId);
+      }
+      return;
+    }
+
     if (
       (trimmedCmd === "/config" || trimmedCmd === "/settings") &&
       this.#workspaceDir &&
       this.#messenger.sendBotConfigCard
     ) {
       // Close previous open config cards in this chat so BotStateDoc stays bounded.
-      const priorSnap = await this.#harness.snapshot(BotStateDoc, context);
-      const activeModel = priorSnap?.activeModel ?? this.#model;
-      const priorOpen = Object.values(priorSnap?.configCardsByMsgId ?? {}).filter(
-        (c) => c.chatId === chatId && c.snapshot.state === "open",
-      );
-      for (const old of priorOpen) {
-        if (this.#messenger.sendBotConfigUpdate) {
-          const closed = buildWorkspaceConfigSnapshot(this.#workspaceDir, {
-            seq: old.snapshot.seq + 1,
-            title: old.snapshot.title,
-            state: "closed",
-          });
-          await this.#messenger.sendBotConfigUpdate(chatId, old.msgId, closed).catch(() => {});
-        }
-      }
-      const snap = buildWorkspaceConfigSnapshot(this.#workspaceDir, {
-        seq: 1,
-        title: `${this.#botName} settings`,
-        settings: this.#buildConfigSettings(activeModel),
-        commands: this.#buildSlashCommands(),
-      });
-      const cfgMsgId = await this.#messenger.sendBotConfigCard(chatId, snap);
-      await this.#harness.commit(async (tx) => {
-        const doc = await tx.doc(BotStateDoc);
-        if (!doc.configCardsByMsgId) doc.configCardsByMsgId = {};
-        for (const old of priorOpen) {
-          delete doc.configCardsByMsgId[String(old.msgId)];
-        }
-        doc.configCardsByMsgId[String(cfgMsgId)] = { chatId, msgId: cfgMsgId, snapshot: snap };
-      }, context);
+      await this.#publishFreshConfigCard(chatId, context);
       return;
     }
 
@@ -2533,6 +2769,36 @@ export class AskBotAgent {
               settings: this.#buildConfigSettings(resolved.ref),
             };
           }
+          if (isAlwaysAllowSettingId(id)) {
+            if (value === true) {
+              return {
+                notice: "Permissions can only be granted from an approval card.",
+                settings: this.#buildConfigSettings(currentActiveModel),
+              };
+            }
+            if (value === false) {
+              try {
+                const revoked = this.#approvals.revokeBySettingId(id);
+                if (revoked) {
+                  await this.#refreshAllOpenConfigCards(context, {
+                    notice: `Revoked always-allow: ${revoked.label}`,
+                    excludeMsgId: msgId,
+                  });
+                }
+                return {
+                  notice: revoked
+                    ? `Revoked always-allow: ${revoked.label}`
+                    : "Permission already revoked.",
+                  settings: this.#buildConfigSettings(currentActiveModel),
+                };
+              } catch (err) {
+                return {
+                  notice: `Failed to save revocation: ${err instanceof Error ? err.message : String(err)}`,
+                  settings: this.#buildConfigSettings(currentActiveModel),
+                };
+              }
+            }
+          }
           return undefined;
         },
       });
@@ -2576,12 +2842,15 @@ export class AskBotAgent {
 
     let signalResult;
     if (card.kind === "approval") {
-      const decision: "approve" | "deny" | "cancelled" =
+      const chosen = action.action === "answer" ? action.options?.[0] : undefined;
+      const decision: "approve" | "approve_always" | "deny" | "cancelled" =
         action.action === "dismiss"
           ? "cancelled"
-          : action.options?.[0] === "approve"
-            ? "approve"
-            : "deny";
+          : chosen === "approve_always"
+            ? "approve_always"
+            : chosen === "approve"
+              ? "approve"
+              : "deny";
 
       signalResult = await this.#harness.signal(
         card.taskId as TaskId,

@@ -86,6 +86,7 @@ export interface ApprovalCardInput {
   prompt: string;
   details: string;
   approveLabel?: string;
+  allowAlwaysLabel?: string;
   denyLabel?: string;
 }
 
@@ -263,6 +264,14 @@ export function buildOpenApprovalSnapshot(
     return { ok: false, reason: "details_too_long", error: "Approval details exceed 500 code points" };
   }
 
+  const options: Array<{ id: string; label: string; style: AskOptionStyle }> = [
+    { id: "approve", label: input.approveLabel ?? "Approve", style: "primary" },
+  ];
+  if (input.allowAlwaysLabel) {
+    options.push({ id: "approve_always", label: input.allowAlwaysLabel, style: "default" });
+  }
+  options.push({ id: "deny", label: input.denyLabel ?? "Deny", style: "destructive" });
+
   const raw: Record<string, unknown> = {
     v: 1,
     seq: 1,
@@ -273,10 +282,7 @@ export function buildOpenApprovalSnapshot(
     details: input.details,
     selection: "single",
     allowFreeText: false,
-    options: [
-      { id: "approve", label: input.approveLabel ?? "Approve", style: "primary" },
-      { id: "deny", label: input.denyLabel ?? "Deny", style: "destructive" },
-    ],
+    options,
   };
 
   const snapshot = validateSnapshot(raw);

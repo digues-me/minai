@@ -9,6 +9,20 @@ export interface ToolPolicyMeta {
   readonly risk: ToolRisk;
   readonly resolveRisk?: (args: Record<string, unknown>) => ToolRisk;
   readonly approvalTitle?: string;
+  /**
+   * Whether the owner can grant permanent "Always allow" for this tool from an
+   * approval card (default true). Set to false for security-critical tools that
+   * modify bot rules, soul, or MCP server configs.
+   */
+  readonly allowAlways?: boolean;
+  /**
+   * Optional custom scope key for permanent "Always allow" grants (e.g.
+   * `mcp:<server>:<tool>`). Returning null disables "Always allow" for this call.
+   */
+  readonly approvalScope?: (args: Record<string, unknown>) => {
+    key: string;
+    label: string;
+  } | null;
   readonly formatApproval?: (args: Record<string, unknown>) => {
     title?: string;
     prompt: string;
