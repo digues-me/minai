@@ -68,13 +68,16 @@ import {
   parseIncomingBotConfigAction,
   sanitizeBotConfigCommands,
   type BotConfigCommand,
+  type BotConfigPermission,
   type BotConfigSetting,
   type BotConfigSnapshot,
 } from "./bot-config.ts";
 import {
+  computeNextRoutineAt,
   createEmptySchedulesState,
   isValidTimeZone,
   loadRoutines,
+  type RoutineRuntimeState,
   type SchedulesState,
 } from "./modules/routines.ts";
 import type { BotMessenger, IncomingMessage } from "./deltachat.ts";
@@ -2958,6 +2961,21 @@ export class AskBotAgent {
     return settings;
   }
 
+  #buildConfigPermissions(): BotConfigPermission[] {
+    return this.#approvals.toBotConfigPermissions(20);
+  }
+
+  async #getRoutineRuntimeStates(
+    context: Context,
+  ): Promise<Readonly<Record<string, RoutineRuntimeState>> | undefined> {
+    try {
+      const sched = await this.#harness.snapshot(SchedulesDoc, context);
+      return sched?.routines;
+    } catch {
+      return undefined;
+    }
+  }
+
   async #refreshAllOpenConfigCards(
     context: Context,
     opts?: { notice?: string; excludeMsgId?: number },
@@ -2965,6 +2983,7 @@ export class AskBotAgent {
     if (!this.#workspaceDir || !this.#messenger.sendBotConfigUpdate) return;
     const state = await this.#harness.snapshot(BotStateDoc, context);
     const activeModel = state?.activeModel ?? this.#model;
+    const routineStates = await this.#getRoutineRuntimeStates(context);
     const openCfgs = Object.values(state?.configCardsByMsgId ?? {}).filter(
       (c) => c.snapshot.state === "open" && c.msgId !== opts?.excludeMsgId,
     );
@@ -2974,7 +2993,9 @@ export class AskBotAgent {
         title: cfgCard.snapshot.title,
         notice: opts?.notice,
         settings: this.#buildConfigSettings(activeModel),
+        permissions: this.#buildConfigPermissions(),
         commands: this.#buildSlashCommands(),
+        routineStates,
       });
       await this.#messenger.sendBotConfigUpdate(cfgCard.chatId, cfgCard.msgId, updatedSnap);
       await this.#harness.commit(async (tx) => {
@@ -3040,6 +3061,7 @@ export class AskBotAgent {
     }
 
     if (opts?.refreshConfigCards && this.#workspaceDir && this.#messenger.sendBotConfigUpdate) {
+      const routineStates = await this.#getRoutineRuntimeStates(context);
       const openCfgs = Object.values(state?.configCardsByMsgId ?? {}).filter(
         (c) => c.chatId === chatId && c.snapshot.state === "open",
       );
@@ -3049,7 +3071,9 @@ export class AskBotAgent {
           title: cfgCard.snapshot.title,
           notice: opts.notice,
           settings: this.#buildConfigSettings(nextModel),
+          permissions: this.#buildConfigPermissions(),
           commands: this.#buildSlashCommands(),
+          routineStates,
         });
         await this.#messenger
           .sendBotConfigUpdate(chatId, cfgCard.msgId, updatedSnap)
@@ -3085,11 +3109,14 @@ export class AskBotAgent {
         await this.#messenger.sendBotConfigUpdate(chatId, old.msgId, closed).catch(() => {});
       }
     }
+    const routineStates = await this.#getRoutineRuntimeStates(context);
     const snap = buildWorkspaceConfigSnapshot(this.#workspaceDir, {
       seq: 1,
       title: `${this.#getBotName()} settings`,
       settings: this.#buildConfigSettings(activeModel),
+      permissions: this.#buildConfigPermissions(),
       commands: this.#buildSlashCommands(),
+      routineStates,
     });
     const cfgMsgId = await this.#messenger.sendBotConfigCard(chatId, snap);
     await this.#harness.commit(async (tx) => {
@@ -3309,11 +3336,14 @@ export class AskBotAgent {
         );
         if (!hasOpenConfig) {
           const activeModel = snapDoc?.activeModel ?? this.#model;
+          const routineStates = await this.#getRoutineRuntimeStates(context);
           const cfgSnap = buildWorkspaceConfigSnapshot(this.#workspaceDir, {
             seq: 1,
             title: `${this.#getBotName()} settings`,
             settings: this.#buildConfigSettings(activeModel),
+            permissions: this.#buildConfigPermissions(),
             commands: this.#buildSlashCommands(),
+            routineStates,
           });
           const cfgMsgId = await this.#messenger.sendBotConfigCard(chatId, cfgSnap);
           await this.#harness.commit(async (tx) => {
@@ -3600,9 +3630,12 @@ export class AskBotAgent {
 
       const workspaceDir = this.#workspaceDir;
       const currentActiveModel = state.activeModel ?? this.#model;
+      let routineStates = await this.#getRoutineRuntimeStates(context);
       const nextSnap = await applyBotConfigAction(workspaceDir, configCard.snapshot, action, {
         getSettings: () => this.#buildConfigSettings(currentActiveModel),
+        getPermissions: () => this.#buildConfigPermissions(),
         getCommands: () => this.#buildSlashCommands(),
+        getRoutineStates: () => routineStates,
         onToggleRoutine: async (routineId, enabled) => {
           if (!enabled) return;
           await this.#harness.commit(async (tx) => {
@@ -3613,6 +3646,37 @@ export class AskBotAgent {
               cur.lastError = undefined;
             }
           }, context);
+          routineStates = await this.#getRoutineRuntimeStates(context);
+        },
+        onUpdateRoutine: async (def) => {
+          const nowMs = this.#now();
+          const nextAt = computeNextRoutineAt(def.schedule, nowMs);
+          await this.#harness.commit(async (tx) => {
+            const sched = await tx.doc(SchedulesDoc);
+            const cur = sched.routines[def.id];
+            if (cur) {
+              cur.nextAt = nextAt;
+              cur.contentHash = def.contentHash;
+              if (def.enabled) {
+                cur.failStreak = 0;
+                cur.lastError = undefined;
+              }
+            } else {
+              sched.routines[def.id] = {
+                nextAt,
+                runs: 0,
+                failStreak: 0,
+                contentHash: def.contentHash,
+                ownerChatId: def.ownerChatId,
+              };
+            }
+          }, context);
+          routineStates = await this.#getRoutineRuntimeStates(context);
+          const label = configCard.snapshot.routines.find((r) => r.id === def.id)?.label ?? def.id;
+          await this.#refreshAllOpenConfigCards(context, {
+            notice: `Saved ${label}`,
+            excludeMsgId: msgId,
+          }).catch(() => {});
         },
         onRunRoutine: async (routineId) => {
           const r = loadRoutines(`${workspaceDir}/routines`).find((item) => item.id === routineId);
@@ -3637,11 +3701,36 @@ export class AskBotAgent {
               delete doc.chatByConversation[convId];
             }
           }, context);
+          routineStates = await this.#getRoutineRuntimeStates(context);
           const label = configCard.snapshot.routines.find((r) => r.id === routineId)?.label ?? routineId;
           await this.#refreshAllOpenConfigCards(context, {
             notice: `Deleted ${label}`,
             excludeMsgId: msgId,
           }).catch(() => {});
+        },
+        onRevokePermission: async (id) => {
+          try {
+            const revoked = this.#approvals.revokeBySettingId(id);
+            if (revoked) {
+              await this.#refreshAllOpenConfigCards(context, {
+                notice: `Revoked always-allow: ${revoked.label}`,
+                excludeMsgId: msgId,
+              }).catch(() => {});
+            }
+            return {
+              notice: revoked
+                ? `Revoked always-allow: ${revoked.label}`
+                : "Permission already revoked.",
+              permissions: this.#buildConfigPermissions(),
+              settings: this.#buildConfigSettings(currentActiveModel),
+            };
+          } catch (err) {
+            return {
+              notice: `Failed to save revocation: ${err instanceof Error ? err.message : String(err)}`,
+              permissions: this.#buildConfigPermissions(),
+              settings: this.#buildConfigSettings(currentActiveModel),
+            };
+          }
         },
         onSetSetting: async (id, value) => {
           if (id === "model" && typeof value === "string") {

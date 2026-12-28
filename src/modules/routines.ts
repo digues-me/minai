@@ -147,16 +147,19 @@ export function parseRoutineSchedule(
     if (everyMatch) {
       const value = Number(everyMatch[1]);
       const unit = everyMatch[2]!.toLowerCase();
-      const minutes = Math.max(MIN_INTERVAL_MINUTES, unit === "h" ? value * 60 : value);
+      const minutes = Math.min(43_200, Math.max(MIN_INTERVAL_MINUTES, unit === "h" ? value * 60 : value));
       return {
         schedule: { kind: "every", minutes },
         intervalMinutes: minutes,
       };
     }
   }
-  const minutes = Math.max(
-    MIN_INTERVAL_MINUTES,
-    Math.floor(Number.isFinite(intervalMinutesRaw) ? (intervalMinutesRaw as number) : 60),
+  const minutes = Math.min(
+    43_200,
+    Math.max(
+      MIN_INTERVAL_MINUTES,
+      Math.floor(Number.isFinite(intervalMinutesRaw) ? (intervalMinutesRaw as number) : 60),
+    ),
   );
   return {
     schedule: { kind: "every", minutes },
@@ -429,13 +432,107 @@ export function writeRoutineFile(
   atomicWriteFile(targetFilePath ?? join(routinesDir, `${def.id}.md`), lines.join("\n"));
 }
 
-export function setRoutineEnabled(routinesDir: string, routineId: string, enabled: boolean): boolean {
+export function getSystemDefaultTimeZone(): string {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (tz && isValidTimeZone(tz)) return tz;
+  } catch {}
+  return "UTC";
+}
+
+export function setRoutineEnabled(
+  routinesDir: string,
+  routineId: string,
+  enabled: boolean,
+  defaultTz = getSystemDefaultTimeZone(),
+): boolean {
   if (!ROUTINE_ID_RE.test(routineId)) return false;
-  const existing = loadRoutines(routinesDir).find((r) => r.id === routineId);
+  const existing = loadRoutines(routinesDir, { defaultTz }).find((r) => r.id === routineId);
   if (!existing) return false;
   const targetFilePath = findRoutineFilePath(routinesDir, routineId) ?? join(routinesDir, `${routineId}.md`);
   writeRoutineFile(routinesDir, { ...existing, enabled }, targetFilePath);
   return true;
+}
+
+export function computeRoutineRev(contentHash: string): string {
+  return `r-${contentHash.slice(0, 8)}`;
+}
+
+export function validateRoutineScheduleSpec(spec: unknown): RoutineSchedule | null {
+  if (!spec || typeof spec !== "object" || Array.isArray(spec)) return null;
+  const raw = spec as Record<string, unknown>;
+  if (raw.kind === "every") {
+    const minutes = raw.minutes;
+    if (typeof minutes !== "number" || !Number.isInteger(minutes)) return null;
+    if (minutes < MIN_INTERVAL_MINUTES || minutes > 43_200) return null;
+    return { kind: "every", minutes };
+  }
+  if (raw.kind === "daily") {
+    const days = raw.days;
+    const hour = raw.hour;
+    const minute = raw.minute;
+    const tz = raw.tz;
+    if (days !== "all" && days !== "weekdays") return null;
+    if (typeof hour !== "number" || !Number.isInteger(hour) || hour < 0 || hour > 23) return null;
+    if (typeof minute !== "number" || !Number.isInteger(minute) || minute < 0 || minute > 59) return null;
+    if (typeof tz !== "string" || !tz.trim() || tz.length > 64 || !isValidTimeZone(tz.trim())) return null;
+    return { kind: "daily", days, hour, minute, tz: tz.trim() };
+  }
+  return null;
+}
+
+export function updateRoutineFile(
+  routinesDir: string,
+  routineId: string,
+  patch: { readonly prompt?: string; readonly schedule?: RoutineSchedule },
+  expectedRev?: string,
+  defaultTz = getSystemDefaultTimeZone(),
+): { ok: true; def: RoutineDefinition } | { ok: false; reason: "not_found" | "conflict" | "invalid"; message: string } {
+  if (!ROUTINE_ID_RE.test(routineId)) {
+    return { ok: false, reason: "invalid", message: "Invalid routine id." };
+  }
+  const existing = loadRoutines(routinesDir, { defaultTz }).find((r) => r.id === routineId);
+  if (!existing) {
+    return { ok: false, reason: "not_found", message: `Routine ${routineId} not found.` };
+  }
+  if (expectedRev && computeRoutineRev(existing.contentHash) !== expectedRev) {
+    return { ok: false, reason: "conflict", message: "Routine changed on disk. Reloaded latest version." };
+  }
+  let nextPrompt = existing.prompt;
+  if (patch.prompt !== undefined) {
+    const trimmed = patch.prompt.trim();
+    const len = Array.from(trimmed).length;
+    if (len < 1 || len > 2_000) {
+      return { ok: false, reason: "invalid", message: "Prompt must be between 1 and 2,000 characters." };
+    }
+    nextPrompt = trimmed;
+  }
+  let nextSchedule = existing.schedule;
+  let nextIntervalMinutes = existing.intervalMinutes;
+  if (patch.schedule !== undefined) {
+    const valid = validateRoutineScheduleSpec(patch.schedule);
+    if (!valid) {
+      return { ok: false, reason: "invalid", message: "Invalid schedule (minimum interval is 15 minutes)." };
+    }
+    nextSchedule = valid;
+    nextIntervalMinutes = valid.kind === "every" ? valid.minutes : 1440;
+  }
+  const targetFilePath = findRoutineFilePath(routinesDir, routineId) ?? join(routinesDir, `${routineId}.md`);
+  writeRoutineFile(
+    routinesDir,
+    {
+      ...existing,
+      prompt: nextPrompt,
+      schedule: nextSchedule,
+      intervalMinutes: nextIntervalMinutes,
+    },
+    targetFilePath,
+  );
+  const reloaded = loadRoutines(routinesDir, { defaultTz }).find((r) => r.id === routineId);
+  if (!reloaded) {
+    return { ok: false, reason: "not_found", message: `Routine ${routineId} not found after save.` };
+  }
+  return { ok: true, def: reloaded };
 }
 
 export function deleteRoutineFile(routinesDir: string, routineId: string): boolean {

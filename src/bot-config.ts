@@ -2,12 +2,26 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { deleteRoutineFile, formatRoutineSchedule, loadRoutines, setRoutineEnabled } from "./modules/routines.ts";
+import {
+  computeRoutineRev,
+  deleteRoutineFile,
+  formatRoutineSchedule,
+  getSystemDefaultTimeZone,
+  loadRoutines,
+  setRoutineEnabled,
+  updateRoutineFile,
+  validateRoutineScheduleSpec,
+  type RoutineDefinition,
+  type RoutineRuntimeState,
+  type RoutineSchedule,
+} from "./modules/routines.ts";
 
 export const MAX_BOT_CONFIG_UPDATE_BYTES = 8_192;
 export const MAX_DOC_CONTENT_CODE_POINTS = 4_000;
+export const MAX_ROUTINE_PROMPT_CODE_POINTS = 2_000;
 export const MAX_BOT_CONFIG_COMMANDS = 20;
 export const MAX_BOT_CONFIG_COMMAND_OPTIONS = 16;
+export const MAX_BOT_CONFIG_PERMISSIONS = 20;
 
 export type BotConfigDocument = {
   readonly id: string;
@@ -17,13 +31,38 @@ export type BotConfigDocument = {
   readonly content: string;
 };
 
+export type BotConfigRoutineScheduleSpec = RoutineSchedule;
+
 export type BotConfigRoutine = {
   readonly id: string;
   readonly label: string;
   readonly schedule?: string;
   readonly enabled: boolean;
   readonly canRunNow: boolean;
+  readonly canEdit?: boolean;
   readonly canDelete?: boolean;
+  readonly summary?: string;
+  readonly rev?: string;
+  readonly spec?: BotConfigRoutineScheduleSpec;
+  readonly nextRunAt?: string;
+  readonly lastRunAt?: string;
+  readonly lastStatus?: "ok" | "no_reply" | "error" | "skipped_budget";
+  readonly lastError?: string;
+  readonly failStreak?: number;
+  readonly runs?: number;
+};
+
+export type BotConfigRoutineDetail = {
+  readonly id: string;
+  readonly rev: string;
+  readonly prompt: string;
+  readonly editable: boolean;
+};
+
+export type BotConfigPermission = {
+  readonly id: string;
+  readonly label: string;
+  readonly grantedAt?: string;
 };
 
 export type BotConfigSetting = {
@@ -49,6 +88,8 @@ export type BotConfigSnapshot = {
   readonly notice?: string;
   readonly documents: BotConfigDocument[];
   readonly routines: BotConfigRoutine[];
+  readonly routineDetail?: BotConfigRoutineDetail;
+  readonly permissions?: BotConfigPermission[];
   readonly settings: BotConfigSetting[];
   readonly commands?: BotConfigCommand[];
 };
@@ -57,7 +98,17 @@ export type BotConfigAction =
   | { readonly action: "update_document"; readonly seq: number; readonly id: string; readonly baseRev: string; readonly content: string }
   | { readonly action: "toggle_routine"; readonly seq: number; readonly id: string; readonly enabled: boolean }
   | { readonly action: "run_routine"; readonly seq: number; readonly id: string }
+  | { readonly action: "open_routine"; readonly seq: number; readonly id: string }
+  | {
+      readonly action: "update_routine";
+      readonly seq: number;
+      readonly id: string;
+      readonly baseRev: string;
+      readonly prompt?: string;
+      readonly spec?: BotConfigRoutineScheduleSpec;
+    }
   | { readonly action: "delete_routine"; readonly seq: number; readonly id: string }
+  | { readonly action: "revoke_permission"; readonly seq: number; readonly id: string }
   | { readonly action: "set_setting"; readonly seq: number; readonly id: string; readonly value: boolean | string }
   | { readonly action: "close"; readonly seq: number };
 
@@ -179,6 +230,21 @@ export function sanitizeBotConfigCommands(rawCommands?: readonly BotConfigComman
   return commands;
 }
 
+function summarizeRoutinePrompt(prompt: string): string | undefined {
+  const firstLine = prompt
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^#+\s*/, "").replace(/^[-*]\s+/, "").trim())
+    .find((line) => line.length > 0);
+  if (!firstLine) return undefined;
+  const cleaned = sanitizeText(firstLine, { min: 1, max: 120 });
+  if (cleaned) return cleaned;
+  const trimmed = Array.from(firstLine.replace(CTRL_SINGLE_RE, "").replace(BIDI_RE, "").trim())
+    .slice(0, 119)
+    .join("")
+    .trim();
+  return trimmed ? `${trimmed}…` : undefined;
+}
+
 export function buildWorkspaceConfigSnapshot(
   workspaceDir: string,
   opts: {
@@ -187,7 +253,11 @@ export function buildWorkspaceConfigSnapshot(
     state?: "open" | "closed";
     notice?: string;
     settings?: readonly BotConfigSetting[];
+    permissions?: readonly BotConfigPermission[];
     commands?: readonly BotConfigCommand[];
+    routineStates?: Readonly<Record<string, RoutineRuntimeState>>;
+    routineDetailId?: string;
+    defaultTz?: string;
   },
 ): BotConfigSnapshot {
   const title = sanitizeText(opts.title ?? "Bot settings", { min: 1, max: 80 }) ?? "Bot settings";
@@ -235,18 +305,69 @@ export function buildWorkspaceConfigSnapshot(
     if (settings.length >= 8) break;
   }
 
+  const seenPermissionIds = new Set<string>();
+  const permissions: BotConfigPermission[] = [];
+  for (const rawPerm of opts.permissions ?? []) {
+    if (!ID_RE.test(rawPerm.id) || seenPermissionIds.has(rawPerm.id)) continue;
+    const label = sanitizeText(rawPerm.label, { min: 1, max: 60 });
+    if (!label) continue;
+    const grantedAt = rawPerm.grantedAt ? sanitizeText(rawPerm.grantedAt, { min: 1, max: 40 }) ?? undefined : undefined;
+    seenPermissionIds.add(rawPerm.id);
+    permissions.push({ id: rawPerm.id, label, ...(grantedAt ? { grantedAt } : {}) });
+    if (permissions.length >= MAX_BOT_CONFIG_PERMISSIONS) break;
+  }
+
+  const loadedRoutines = loadRoutines(join(workspaceDir, "routines"), {
+    defaultTz: opts.defaultTz ?? getSystemDefaultTimeZone(),
+  });
   const seenRoutineIds = new Set<string>();
-  const routines: BotConfigRoutine[] = loadRoutines(join(workspaceDir, "routines"))
+  const routines: BotConfigRoutine[] = loadedRoutines
     .filter((r) => ID_RE.test(r.id) && !seenRoutineIds.has(r.id) && (seenRoutineIds.add(r.id), true))
     .slice(0, 12)
-    .map((r) => ({
-      id: r.id,
-      label: formatRoutineLabel(r.id),
-      schedule: formatRoutineSchedule(r),
-      enabled: r.enabled,
-      canRunNow: true,
-      canDelete: true,
-    }));
+    .map((r) => {
+      const rt = opts.routineStates?.[r.id];
+      const summary = summarizeRoutinePrompt(r.prompt);
+      const nextRunAt = rt && Number.isFinite(rt.nextAt) && rt.nextAt > 0 ? new Date(rt.nextAt).toISOString() : undefined;
+      const lastRunAt = rt && rt.lastAt && Number.isFinite(rt.lastAt) ? new Date(rt.lastAt).toISOString() : undefined;
+      const lastError = rt?.lastError
+        ? sanitizeText(rt.lastError, { min: 1, max: 160 }) ??
+          Array.from(rt.lastError.replace(CTRL_SINGLE_RE, "").replace(BIDI_RE, "").trim()).slice(0, 159).join("")
+        : undefined;
+      return {
+        id: r.id,
+        label: formatRoutineLabel(r.id),
+        schedule: formatRoutineSchedule(r),
+        enabled: r.enabled,
+        canRunNow: true,
+        canEdit: true,
+        canDelete: true,
+        ...(summary ? { summary } : {}),
+        rev: computeRoutineRev(r.contentHash),
+        spec: r.schedule,
+        ...(nextRunAt ? { nextRunAt } : {}),
+        ...(lastRunAt ? { lastRunAt } : {}),
+        ...(rt?.lastStatus ? { lastStatus: rt.lastStatus } : {}),
+        ...(lastError ? { lastError } : {}),
+        ...(rt && Number.isInteger(rt.failStreak) && rt.failStreak >= 0 ? { failStreak: rt.failStreak } : {}),
+        ...(rt && Number.isInteger(rt.runs) && rt.runs >= 0 ? { runs: rt.runs } : {}),
+      };
+    });
+
+  let routineDetail: BotConfigRoutineDetail | undefined;
+  if (opts.routineDetailId) {
+    const match = loadedRoutines.find((r) => r.id === opts.routineDetailId);
+    if (match) {
+      const normalized = match.prompt.replace(/\r\n?/g, "\n").replace(CTRL_MULTI_RE, "").replace(BIDI_RE, "");
+      const cps = Array.from(normalized);
+      const fitsLimit = cps.length <= MAX_ROUTINE_PROMPT_CODE_POINTS;
+      routineDetail = {
+        id: match.id,
+        rev: computeRoutineRev(match.contentHash),
+        prompt: fitsLimit ? normalized : cps.slice(0, MAX_ROUTINE_PROMPT_CODE_POINTS).join(""),
+        editable: fitsLimit,
+      };
+    }
+  }
 
   const commands = sanitizeBotConfigCommands(opts.commands);
 
@@ -270,13 +391,17 @@ export function buildWorkspaceConfigSnapshot(
     });
   }
 
-  // Ensure serialized envelope stays <= 8,192 UTF-8 bytes by trimming largest docs first, then commands if needed.
+  // Ensure serialized envelope stays <= 8,192 UTF-8 bytes deterministically even in worst case
+  // (12 routines + 20 permissions + 3 docs + 20 commands + routineDetail).
   const documents: BotConfigDocument[] = [...rawDocs];
   const fittedCommands: BotConfigCommand[] = commands.map((c) => ({
     ...c,
     ...(c.options ? { options: [...c.options] } : {}),
   }));
-  for (let guard = 0; guard < 48; guard += 1) {
+  const fittedRoutines: BotConfigRoutine[] = routines.map((r) => ({ ...r }));
+  const fittedPermissions: BotConfigPermission[] = permissions.map((p) => ({ ...p }));
+  let fittedDetail = routineDetail;
+  for (let guard = 0; guard < 128; guard += 1) {
     const candidate: BotConfigSnapshot = {
       v: 1,
       seq: opts.seq,
@@ -284,7 +409,9 @@ export function buildWorkspaceConfigSnapshot(
       title,
       ...(notice ? { notice } : {}),
       documents,
-      routines,
+      routines: fittedRoutines,
+      ...(fittedDetail ? { routineDetail: fittedDetail } : {}),
+      ...(fittedPermissions.length > 0 ? { permissions: fittedPermissions } : {}),
       settings,
       ...(fittedCommands.length > 0 ? { commands: fittedCommands } : {}),
     };
@@ -295,6 +422,36 @@ export function buildWorkspaceConfigSnapshot(
     if (bytes <= MAX_BOT_CONFIG_UPDATE_BYTES) {
       return candidate;
     }
+    // 1. Trim commands metadata/options first (lowest impact on editing).
+    const withOptionsIdx = fittedCommands.findIndex((c) => c.options && c.options.length > 0);
+    if (withOptionsIdx !== -1) {
+      const { options: _dropped, ...rest } = fittedCommands[withOptionsIdx]!;
+      fittedCommands[withOptionsIdx] = rest;
+      continue;
+    }
+    const withMetaIdx = fittedCommands.findIndex((c) => c.description || c.args);
+    if (withMetaIdx !== -1) {
+      fittedCommands[withMetaIdx] = { name: fittedCommands[withMetaIdx]!.name };
+      continue;
+    }
+    if (fittedCommands.length > 0) {
+      fittedCommands.pop();
+      continue;
+    }
+    // 2. Trim optional routine metadata (lastError, then summary) before truncating editable docs.
+    const withErrIdx = fittedRoutines.findIndex((r) => r.lastError !== undefined);
+    if (withErrIdx !== -1) {
+      const { lastError: _dropped, ...rest } = fittedRoutines[withErrIdx]!;
+      fittedRoutines[withErrIdx] = rest;
+      continue;
+    }
+    const withSummaryIdx = fittedRoutines.findIndex((r) => r.summary !== undefined);
+    if (withSummaryIdx !== -1) {
+      const { summary: _dropped, ...rest } = fittedRoutines[withSummaryIdx]!;
+      fittedRoutines[withSummaryIdx] = rest;
+      continue;
+    }
+    // 3. Trim largest document content.
     let largestIdx = -1;
     let largestBytes = 0;
     for (let i = 0; i < documents.length; i += 1) {
@@ -315,21 +472,33 @@ export function buildWorkspaceConfigSnapshot(
       };
       continue;
     }
-    // Documents are already empty; trim commands (options -> description/args -> drop tail) to guarantee <= 8,192 B.
-    const withOptionsIdx = fittedCommands.findIndex((c) => c.options && c.options.length > 0);
-    if (withOptionsIdx !== -1) {
-      const cmd = fittedCommands[withOptionsIdx]!;
-      const { options: _dropped, ...rest } = cmd;
-      fittedCommands[withOptionsIdx] = rest;
+    // 4. Trim routineDetail prompt if still over budget.
+    if (fittedDetail && fittedDetail.prompt.length > 0) {
+      const cps = Array.from(fittedDetail.prompt);
+      const nextCount = Math.max(0, Math.floor(cps.length * 0.5) - 32);
+      fittedDetail = {
+        ...fittedDetail,
+        editable: false,
+        prompt: cps.slice(0, nextCount).join(""),
+      };
       continue;
     }
-    const withMetaIdx = fittedCommands.findIndex((c) => c.description || c.args);
-    if (withMetaIdx !== -1) {
-      fittedCommands[withMetaIdx] = { name: fittedCommands[withMetaIdx]!.name };
+    // 5. Trim tail permissions and secondary routine runtime fields as last resort.
+    if (fittedPermissions.length > 0) {
+      fittedPermissions.pop();
       continue;
     }
-    if (fittedCommands.length > 0) {
-      fittedCommands.pop();
+    const withExtraRtIdx = fittedRoutines.findIndex(
+      (r) => r.nextRunAt !== undefined || r.lastRunAt !== undefined || r.lastStatus !== undefined,
+    );
+    if (withExtraRtIdx !== -1) {
+      const { nextRunAt: _n, lastRunAt: _l, lastStatus: _s, failStreak: _f, runs: _r, ...rest } =
+        fittedRoutines[withExtraRtIdx]!;
+      fittedRoutines[withExtraRtIdx] = rest;
+      continue;
+    }
+    if (fittedDetail) {
+      fittedDetail = undefined;
       continue;
     }
     break;
@@ -342,7 +511,9 @@ export function buildWorkspaceConfigSnapshot(
     title,
     ...(notice ? { notice } : {}),
     documents,
-    routines,
+    routines: fittedRoutines,
+    ...(fittedDetail ? { routineDetail: fittedDetail } : {}),
+    ...(fittedPermissions.length > 0 ? { permissions: fittedPermissions } : {}),
     settings,
     ...(fittedCommands.length > 0 ? { commands: fittedCommands } : {}),
   };
@@ -377,10 +548,45 @@ export function parseIncomingBotConfigAction(
     if (!r || !r.canRunNow) return null;
     return { action: "run_routine", seq: snapshot.seq, id: raw.id };
   }
+  if (raw.action === "open_routine") {
+    const r = snapshot.routines.find((item) => item.id === raw.id);
+    if (!r) return null;
+    return { action: "open_routine", seq: snapshot.seq, id: raw.id };
+  }
+  if (raw.action === "update_routine") {
+    const r = snapshot.routines.find((item) => item.id === raw.id);
+    if (!r || !r.canEdit) return null;
+    const baseRev = sanitizeText(raw.baseRev, { min: 1, max: 32 });
+    if (baseRev === null) return null;
+    const prompt =
+      raw.prompt !== undefined && raw.prompt !== null
+        ? sanitizeText(raw.prompt, { min: 1, max: MAX_ROUTINE_PROMPT_CODE_POINTS, multiline: true })
+        : undefined;
+    if (raw.prompt !== undefined && raw.prompt !== null && prompt === null) return null;
+    const spec =
+      raw.spec !== undefined && raw.spec !== null
+        ? validateRoutineScheduleSpec(raw.spec)
+        : undefined;
+    if (raw.spec !== undefined && raw.spec !== null && spec === null) return null;
+    if (prompt === undefined && spec === undefined) return null;
+    return {
+      action: "update_routine",
+      seq: snapshot.seq,
+      id: raw.id,
+      baseRev,
+      ...(prompt !== undefined ? { prompt: prompt! } : {}),
+      ...(spec !== undefined ? { spec: spec! } : {}),
+    };
+  }
   if (raw.action === "delete_routine") {
     const r = snapshot.routines.find((item) => item.id === raw.id);
     if (!r || !r.canDelete) return null;
     return { action: "delete_routine", seq: snapshot.seq, id: raw.id };
+  }
+  if (raw.action === "revoke_permission") {
+    const p = snapshot.permissions?.find((item) => item.id === raw.id);
+    if (!p) return null;
+    return { action: "revoke_permission", seq: snapshot.seq, id: raw.id };
   }
   if (raw.action === "set_setting") {
     const s = snapshot.settings.find((item) => item.id === raw.id);
@@ -402,18 +608,26 @@ export async function applyBotConfigAction(
   opts?: {
     onToggleRoutine?: (routineId: string, enabled: boolean) => Promise<void>;
     onRunRoutine?: (routineId: string) => Promise<void>;
+    onUpdateRoutine?: (def: RoutineDefinition) => Promise<void>;
     onDeleteRoutine?: (routineId: string) => Promise<void>;
+    onRevokePermission?: (
+      id: string,
+    ) => Promise<{ notice?: string; permissions?: readonly BotConfigPermission[]; settings?: readonly BotConfigSetting[] } | void>;
     onSetSetting?: (
       id: string,
       value: boolean | string,
-    ) => Promise<{ notice?: string; settings?: readonly BotConfigSetting[] } | void>;
+    ) => Promise<{ notice?: string; settings?: readonly BotConfigSetting[]; permissions?: readonly BotConfigPermission[] } | void>;
     getSettings?: () => readonly BotConfigSetting[];
+    getPermissions?: () => readonly BotConfigPermission[];
     getCommands?: () => readonly BotConfigCommand[];
+    getRoutineStates?: () => Readonly<Record<string, RoutineRuntimeState>> | undefined;
   },
 ): Promise<BotConfigSnapshot> {
   const nextSeq = current.seq + 1;
   const currentSettings = () => opts?.getSettings?.() ?? current.settings;
+  const currentPermissions = () => opts?.getPermissions?.() ?? current.permissions;
   const currentCommands = () => opts?.getCommands?.() ?? current.commands;
+  const currentRoutineStates = () => opts?.getRoutineStates?.();
 
   if (action.action === "close") {
     return buildWorkspaceConfigSnapshot(workspaceDir, {
@@ -431,7 +645,9 @@ export async function applyBotConfigAction(
         title: current.title,
         notice: "Unknown document.",
         settings: currentSettings(),
+        permissions: currentPermissions(),
         commands: currentCommands(),
+        routineStates: currentRoutineStates(),
       });
     }
     const filePath = join(workspaceDir, spec.file);
@@ -443,7 +659,9 @@ export async function applyBotConfigAction(
         title: current.title,
         notice: `Conflict: ${spec.name} changed on disk. Reloaded latest version.`,
         settings: currentSettings(),
+        permissions: currentPermissions(),
         commands: currentCommands(),
+        routineStates: currentRoutineStates(),
       });
     }
     mkdirSync(workspaceDir, { recursive: true });
@@ -453,7 +671,44 @@ export async function applyBotConfigAction(
       title: current.title,
       notice: `Saved ${spec.name}`,
       settings: currentSettings(),
+      permissions: currentPermissions(),
       commands: currentCommands(),
+      routineStates: currentRoutineStates(),
+    });
+  }
+
+  if (action.action === "open_routine") {
+    return buildWorkspaceConfigSnapshot(workspaceDir, {
+      seq: nextSeq,
+      title: current.title,
+      settings: currentSettings(),
+      permissions: currentPermissions(),
+      commands: currentCommands(),
+      routineStates: currentRoutineStates(),
+      routineDetailId: action.id,
+    });
+  }
+
+  if (action.action === "update_routine") {
+    const label = current.routines.find((r) => r.id === action.id)?.label ?? action.id;
+    const res = updateRoutineFile(
+      join(workspaceDir, "routines"),
+      action.id,
+      { prompt: action.prompt, schedule: action.spec },
+      action.baseRev,
+    );
+    if (res.ok && opts?.onUpdateRoutine) {
+      await opts.onUpdateRoutine(res.def);
+    }
+    return buildWorkspaceConfigSnapshot(workspaceDir, {
+      seq: nextSeq,
+      title: current.title,
+      notice: res.ok ? `Saved ${label}` : res.message,
+      settings: currentSettings(),
+      permissions: currentPermissions(),
+      commands: currentCommands(),
+      routineStates: currentRoutineStates(),
+      routineDetailId: action.id,
     });
   }
 
@@ -470,7 +725,10 @@ export async function applyBotConfigAction(
         ? `${action.enabled ? "Enabled" : "Paused"} ${label}`
         : `Routine ${label} not found.`,
       settings: currentSettings(),
+      permissions: currentPermissions(),
       commands: currentCommands(),
+      routineStates: currentRoutineStates(),
+      routineDetailId: current.routineDetail?.id === action.id ? action.id : undefined,
     });
   }
 
@@ -485,7 +743,9 @@ export async function applyBotConfigAction(
       title: current.title,
       notice: ok ? `Deleted ${label}` : `Routine ${label} not found.`,
       settings: currentSettings(),
+      permissions: currentPermissions(),
       commands: currentCommands(),
+      routineStates: currentRoutineStates(),
     });
   }
 
@@ -499,7 +759,24 @@ export async function applyBotConfigAction(
       title: current.title,
       notice: `Started ${label}`,
       settings: currentSettings(),
+      permissions: currentPermissions(),
       commands: currentCommands(),
+      routineStates: currentRoutineStates(),
+      routineDetailId: current.routineDetail?.id === action.id ? action.id : undefined,
+    });
+  }
+
+  if (action.action === "revoke_permission") {
+    const perm = current.permissions?.find((p) => p.id === action.id);
+    const result = opts?.onRevokePermission ? await opts.onRevokePermission(action.id) : undefined;
+    return buildWorkspaceConfigSnapshot(workspaceDir, {
+      seq: nextSeq,
+      title: current.title,
+      notice: result?.notice ?? `Revoked ${perm?.label ?? action.id}`,
+      settings: result?.settings ?? currentSettings(),
+      permissions: result?.permissions ?? currentPermissions(),
+      commands: currentCommands(),
+      routineStates: currentRoutineStates(),
     });
   }
 
@@ -513,7 +790,9 @@ export async function applyBotConfigAction(
       title: current.title,
       notice: result?.notice ?? `Updated ${setting?.label ?? action.id}`,
       settings: result?.settings ?? currentSettings(),
+      permissions: result?.permissions ?? currentPermissions(),
       commands: currentCommands(),
+      routineStates: currentRoutineStates(),
     });
   }
 
@@ -521,6 +800,8 @@ export async function applyBotConfigAction(
     seq: nextSeq,
     title: current.title,
     settings: currentSettings(),
+    permissions: currentPermissions(),
     commands: currentCommands(),
+    routineStates: currentRoutineStates(),
   });
 }

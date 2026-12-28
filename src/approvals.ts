@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname } from "node:path";
-import type { BotConfigSetting } from "./bot-config.ts";
+import type { BotConfigPermission, BotConfigSetting } from "./bot-config.ts";
 
 export interface AlwaysAllowEntry {
   readonly key: string;
@@ -199,6 +199,17 @@ export class AlwaysAllowStore {
         label: truncateCodePoints(`Allow: ${entry.label}`, MAX_SETTING_LABEL_LEN),
         kind: "toggle" as const,
         value: true,
+      }));
+  }
+
+  toBotConfigPermissions(maxCount = 20): BotConfigPermission[] {
+    if (maxCount <= 0) return [];
+    return this.list()
+      .slice(0, maxCount)
+      .map((entry) => ({
+        id: alwaysAllowSettingId(entry.key),
+        label: truncateCodePoints(entry.label, MAX_SETTING_LABEL_LEN),
+        ...(entry.grantedAt ? { grantedAt: entry.grantedAt } : {}),
       }));
   }
 

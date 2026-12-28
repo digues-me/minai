@@ -179,4 +179,164 @@ describe("minai bot-config v1", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("supports open_routine, update_routine with rev conflict checks, and revoke_permission", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "minai-cfg-edit-"));
+    try {
+      mkdirSync(join(dir, "routines"), { recursive: true });
+      writeFileSync(
+        join(dir, "routines", "morning.md"),
+        "---\nid: morning\nenabled: true\nintervalMinutes: 60\n---\nCheck inbox and summarize.\n",
+      );
+
+      const snap1 = buildWorkspaceConfigSnapshot(dir, {
+        seq: 1,
+        title: "El Llop settings",
+        permissions: [{ id: "allow_1234", label: "Read T3 threads", grantedAt: "2026-12-28T10:00:00.000Z" }],
+        routineStates: {
+          morning: {
+            nextAt: Date.parse("2026-12-29T08:00:00.000Z"),
+            lastAt: Date.parse("2026-12-28T08:02:00.000Z"),
+            runs: 7,
+            lastStatus: "ok",
+            failStreak: 0,
+          },
+        },
+      });
+      assert.equal(snap1.routines[0]?.canEdit, true);
+      assert.equal(snap1.routines[0]?.summary, "Check inbox and summarize.");
+      assert.equal(snap1.routines[0]?.runs, 7);
+      assert.equal(snap1.routines[0]?.lastStatus, "ok");
+      assert.equal(snap1.permissions?.[0]?.id, "allow_1234");
+
+      // open_routine loads full prompt in routineDetail
+      const openAct = parseIncomingBotConfigAction({ v: 1, seq: 1, action: "open_routine", id: "morning" }, snap1);
+      assert.ok(openAct);
+      const snap2 = await applyBotConfigAction(dir, snap1, openAct, {});
+      assert.equal(snap2.routineDetail?.id, "morning");
+      assert.equal(snap2.routineDetail?.prompt, "Check inbox and summarize.");
+      assert.equal(snap2.routineDetail?.editable, true);
+
+      // reject invalid interval < 15 minutes
+      assert.equal(
+        parseIncomingBotConfigAction(
+          {
+            v: 1,
+            seq: 2,
+            action: "update_routine",
+            id: "morning",
+            baseRev: snap2.routineDetail!.rev,
+            spec: { kind: "every", minutes: 5 },
+          },
+          snap2,
+        ),
+        null,
+      );
+
+      // valid update_routine updates prompt and schedule
+      const updAct = parseIncomingBotConfigAction(
+        {
+          v: 1,
+          seq: 2,
+          action: "update_routine",
+          id: "morning",
+          baseRev: snap2.routineDetail!.rev,
+          prompt: "Check inbox, calendar, and weather.",
+          spec: { kind: "daily", days: "weekdays", hour: 8, minute: 30, tz: "Europe/Madrid" },
+        },
+        snap2,
+      );
+      assert.ok(updAct);
+      let updatedId = "";
+      const snap3 = await applyBotConfigAction(dir, snap2, updAct, {
+        onUpdateRoutine: async (def) => {
+          updatedId = def.id;
+        },
+      });
+      assert.equal(updatedId, "morning");
+      assert.equal(snap3.notice, "Saved Morning");
+      assert.equal(snap3.routineDetail?.prompt, "Check inbox, calendar, and weather.");
+      assert.deepEqual(snap3.routines[0]?.spec, {
+        kind: "daily",
+        days: "weekdays",
+        hour: 8,
+        minute: 30,
+        tz: "Europe/Madrid",
+      });
+
+      // conflict check rejects stale baseRev without overwriting
+      const staleAct = parseIncomingBotConfigAction(
+        {
+          v: 1,
+          seq: 3,
+          action: "update_routine",
+          id: "morning",
+          baseRev: snap2.routineDetail!.rev,
+          prompt: "Stale overwrite",
+        },
+        snap3,
+      );
+      assert.ok(staleAct);
+      const snap4 = await applyBotConfigAction(dir, snap3, staleAct, {});
+      assert.match(snap4.notice ?? "", /changed on disk/i);
+      assert.equal(snap4.routineDetail?.prompt, "Check inbox, calendar, and weather.");
+
+      // revoke_permission fires callback
+      const revAct = parseIncomingBotConfigAction({ v: 1, seq: 1, action: "revoke_permission", id: "allow_1234" }, snap1);
+      assert.ok(revAct);
+      let revokedId = "";
+      const snapRev = await applyBotConfigAction(dir, snap1, revAct, {
+        onRevokePermission: async (id) => {
+          revokedId = id;
+          return { notice: "Revoked Read T3 threads", permissions: [] };
+        },
+      });
+      assert.equal(revokedId, "allow_1234");
+      assert.equal(snapRev.permissions, undefined);
+      assert.equal(snapRev.notice, "Revoked Read T3 threads");
+
+      // Worst-case size budget: 12 routines with long errors/summaries + 20 permissions + routineDetail <= 8,192 B
+      const bigDir = mkdtempSync(join(tmpdir(), "minai-cfg-budget-"));
+      try {
+        mkdirSync(join(bigDir, "routines"), { recursive: true });
+        const routineStates: Record<string, any> = {};
+        for (let i = 0; i < 12; i += 1) {
+          const id = `routine-${String(i).padStart(2, "0")}`;
+          writeFileSync(
+            join(bigDir, "routines", `${id}.md`),
+            `---\nid: ${id}\nenabled: true\nschedule: daily 08:30 Europe/Madrid\n---\n${"Prompt summary text ".repeat(40)}\n`,
+          );
+          routineStates[id] = {
+            nextAt: Date.parse("2026-12-29T08:30:00.000Z"),
+            lastAt: Date.parse("2026-12-28T08:30:00.000Z"),
+            runs: 10,
+            lastStatus: "error",
+            lastError: "Timeout error while contacting upstream service ".repeat(4),
+            failStreak: 2,
+          };
+        }
+        const manyPerms = Array.from({ length: 20 }, (_, i) => ({
+          id: `allow_${String(i).padStart(4, "0")}`,
+          label: `Allow permission number ${i} with descriptive label`,
+          grantedAt: "2026-12-28T10:00:00.000Z",
+        }));
+        const bigSnap = buildWorkspaceConfigSnapshot(bigDir, {
+          seq: 1,
+          title: "El Llop settings",
+          permissions: manyPerms,
+          routineStates,
+          routineDetailId: "routine-00",
+        });
+        const bigBytes = Buffer.byteLength(
+          JSON.stringify(buildBotConfigEnvelope(bigSnap, { isOpening: true })),
+          "utf8",
+        );
+        assert.ok(bigBytes <= MAX_BOT_CONFIG_UPDATE_BYTES, `expected <= 8192 bytes, got ${bigBytes}`);
+      } finally {
+        rmSync(bigDir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
