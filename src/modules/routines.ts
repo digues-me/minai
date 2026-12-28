@@ -920,15 +920,16 @@ export function createRoutinesModule(
           const nextAt = computeNextRoutineAt(r.schedule, now);
           await mutateState((draft) => {
             const prev = draft.routines[r.id];
+            const ownerChatId = r.ownerChatId ?? prev?.ownerChatId;
             draft.routines[r.id] = {
               nextAt,
-              lastAt: prev?.lastAt,
+              ...(prev?.lastAt !== undefined ? { lastAt: prev.lastAt } : {}),
               runs: prev?.runs ?? 0,
-              lastStatus: prev?.lastStatus,
-              lastError: prev?.lastError,
+              ...(prev?.lastStatus !== undefined ? { lastStatus: prev.lastStatus } : {}),
+              ...(prev?.lastError !== undefined ? { lastError: prev.lastError } : {}),
               failStreak: prev?.failStreak ?? 0,
               contentHash: r.contentHash,
-              ownerChatId: r.ownerChatId ?? prev?.ownerChatId,
+              ...(ownerChatId !== undefined ? { ownerChatId } : {}),
             };
           });
           continue;
@@ -1026,7 +1027,7 @@ export function createRoutinesModule(
                 cur.runs += 1;
                 cur.lastStatus = res.delivered ? "ok" : "no_reply";
                 cur.failStreak = 0;
-                cur.lastError = undefined;
+                delete cur.lastError;
               }
             });
           })
@@ -1247,11 +1248,11 @@ export function createRoutinesModule(
         const prev = draft.routines[id];
         draft.routines[id] = {
           nextAt,
-          lastAt: prev?.lastAt,
+          ...(prev?.lastAt !== undefined ? { lastAt: prev.lastAt } : {}),
           runs: prev?.runs ?? 0,
-          lastStatus: prev?.lastStatus,
+          ...(prev?.lastStatus !== undefined ? { lastStatus: prev.lastStatus } : {}),
           failStreak: 0,
-          ownerChatId,
+          ...(ownerChatId !== undefined ? { ownerChatId } : {}),
         };
       });
       safeArmTimer();
@@ -1296,12 +1297,13 @@ export function createRoutinesModule(
           const prev = draft.routines[id];
           const hitMaxRuns =
             existing.maxRuns !== undefined && (prev?.runs ?? 0) >= existing.maxRuns;
+          const resolvedOwner = existing.ownerChatId ?? prev?.ownerChatId;
           draft.routines[id] = {
             nextAt,
-            lastAt: prev?.lastAt,
+            ...(prev?.lastAt !== undefined ? { lastAt: prev.lastAt } : {}),
             runs: hitMaxRuns ? 0 : (prev?.runs ?? 0),
             failStreak: 0,
-            ownerChatId: existing.ownerChatId ?? prev?.ownerChatId,
+            ...(resolvedOwner !== undefined ? { ownerChatId: resolvedOwner } : {}),
           };
         });
       }

@@ -71,6 +71,7 @@ export type BotConfigSetting = {
   readonly kind: "toggle" | "select";
   readonly value: boolean | string;
   readonly options?: string[];
+  readonly optionLabels?: Record<string, string>;
 };
 
 export type BotConfigCommand = {
@@ -299,8 +300,28 @@ export function buildWorkspaceConfigSnapshot(
         typeof rawSetting.value === "string" && options.includes(rawSetting.value)
           ? rawSetting.value
           : options[0]!;
+      let optionLabels: Record<string, string> | undefined;
+      if (rawSetting.optionLabels && typeof rawSetting.optionLabels === "object") {
+        const cleaned: Record<string, string> = {};
+        for (const opt of options) {
+          const rawLabel = rawSetting.optionLabels[opt];
+          if (typeof rawLabel !== "string") continue;
+          const cleanLabel = sanitizeText(rawLabel, { min: 1, max: 120 });
+          if (cleanLabel) cleaned[opt] = cleanLabel;
+        }
+        if (Object.keys(cleaned).length > 0) {
+          optionLabels = cleaned;
+        }
+      }
       seenSettingIds.add(rawSetting.id);
-      settings.push({ id: rawSetting.id, label, kind: "select", value, options });
+      settings.push({
+        id: rawSetting.id,
+        label,
+        kind: "select",
+        value,
+        options,
+        ...(optionLabels ? { optionLabels } : {}),
+      });
     }
     if (settings.length >= 8) break;
   }

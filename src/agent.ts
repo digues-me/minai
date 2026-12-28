@@ -64,7 +64,6 @@ import {
 import {
   applyBotConfigAction,
   buildWorkspaceConfigSnapshot,
-  formatCommandsForStatus,
   parseIncomingBotConfigAction,
   sanitizeBotConfigCommands,
   type BotConfigCommand,
@@ -1305,7 +1304,12 @@ export class AskBotAgent {
     const buildModelConfigSettings = (activeModel: ModelRef): BotConfigSetting[] => {
       const settings: BotConfigSetting[] = [];
       if (modelPresets.length >= 2) {
-        const optionsList = modelPresets.slice(0, 8).map((p) => p.alias);
+        const presets = modelPresets.slice(0, 8);
+        const optionsList = presets.map((p) => p.alias);
+        const optionLabels: Record<string, string> = {};
+        for (const p of presets) {
+          optionLabels[p.alias] = `${p.alias} · ${p.modelId}`;
+        }
         const activePreset = modelPresets.find((p) => sameModel(p, activeModel));
         const activeValue =
           activePreset && optionsList.includes(activePreset.alias)
@@ -1317,6 +1321,7 @@ export class AskBotAgent {
           kind: "select",
           value: activeValue,
           options: optionsList,
+          optionLabels,
         });
       }
       if (options.speech && hasVoiceModule) {
@@ -1887,9 +1892,11 @@ export class AskBotAgent {
               settings: buildModelConfigSettings(resolved.ref),
               commands: buildSlashCommands(),
             });
-            await options.messenger
-              .sendBotConfigUpdate(chatId, cfgCard.msgId, updatedSnap)
-              .catch(() => {});
+            try {
+              await options.messenger.sendBotConfigUpdate(chatId, cfgCard.msgId, updatedSnap);
+            } catch {
+              continue;
+            }
             await harness.commit(async (tx) => {
               const doc = await tx.doc(BotStateDoc);
               if (doc.configCardsByMsgId?.[String(cfgCard.msgId)]) {
@@ -2248,9 +2255,11 @@ export class AskBotAgent {
                       settings: buildModelConfigSettings(result.nextModel),
                       commands: buildSlashCommands(),
                     });
-                    await options.messenger
-                      .sendBotConfigUpdate(chatId, cfgCard.msgId, updatedSnap)
-                      .catch(() => {});
+                    try {
+                      await options.messenger.sendBotConfigUpdate(chatId, cfgCard.msgId, updatedSnap);
+                    } catch {
+                      continue;
+                    }
                     await harness.commit(async (tx) => {
                       const doc = await tx.doc(BotStateDoc);
                       if (doc.configCardsByMsgId?.[String(cfgCard.msgId)]) {
@@ -2828,19 +2837,14 @@ export class AskBotAgent {
   }
 
   /**
-   * Keeps Delta Chat `selfstatus` and any open `bot-config` cards synced with the bot's
-   * current slash commands and dynamic options without sending visible chat messages.
+   * Keeps any open `bot-config` cards synced with the bot's current slash commands and dynamic
+   * options without touching Delta Chat `selfstatus` (the bot's bio) or sending visible messages.
    */
   async syncSlashCommands(
     opts?: { chatId?: number; context?: Context },
   ): Promise<void> {
     const context = opts?.context ?? BACKGROUND_CONTEXT;
     const commands = this.#buildSlashCommands();
-
-    if (opts?.chatId === undefined && this.#messenger.setStatus) {
-      const statusText = formatCommandsForStatus(commands);
-      await this.#messenger.setStatus(statusText).catch(() => {});
-    }
 
     if (!this.#workspaceDir || !this.#messenger.sendBotConfigUpdate) return;
     const state = await this.#harness.snapshot(BotStateDoc, context);
@@ -3152,7 +3156,12 @@ export class AskBotAgent {
   #buildConfigSettings(activeModel: ModelRef): BotConfigSetting[] {
     const settings: BotConfigSetting[] = [];
     if (this.#modelPresets.length >= 2) {
-      const optionsList = this.#modelPresets.slice(0, 8).map((p) => p.alias);
+      const presets = this.#modelPresets.slice(0, 8);
+      const optionsList = presets.map((p) => p.alias);
+      const optionLabels: Record<string, string> = {};
+      for (const p of presets) {
+        optionLabels[p.alias] = `${p.alias} · ${p.modelId}`;
+      }
       const activePreset = this.#modelPresets.find((p) => sameModel(p, activeModel));
       const activeValue =
         activePreset && optionsList.includes(activePreset.alias)
@@ -3164,6 +3173,7 @@ export class AskBotAgent {
         kind: "select",
         value: activeValue,
         options: optionsList,
+        optionLabels,
       });
     }
     if (this.#speech && this.#modules.some((m) => m.name === "voice")) {
@@ -3293,9 +3303,11 @@ export class AskBotAgent {
           commands: this.#buildSlashCommands(),
           routineStates,
         });
-        await this.#messenger
-          .sendBotConfigUpdate(chatId, cfgCard.msgId, updatedSnap)
-          .catch(() => {});
+        try {
+          await this.#messenger.sendBotConfigUpdate(chatId, cfgCard.msgId, updatedSnap);
+        } catch {
+          continue;
+        }
         await this.#harness.commit(async (tx) => {
           const doc = await tx.doc(BotStateDoc);
           if (doc.configCardsByMsgId?.[String(cfgCard.msgId)]) {
@@ -3937,7 +3949,7 @@ export class AskBotAgent {
             const cur = sched.routines[routineId];
             if (cur) {
               cur.failStreak = 0;
-              cur.lastError = undefined;
+              delete cur.lastError;
             }
           }, context);
           routineStates = await this.#getRoutineRuntimeStates(context);
@@ -3953,7 +3965,7 @@ export class AskBotAgent {
               cur.contentHash = def.contentHash;
               if (def.enabled) {
                 cur.failStreak = 0;
-                cur.lastError = undefined;
+                delete cur.lastError;
               }
             } else {
               sched.routines[def.id] = {
@@ -3961,7 +3973,7 @@ export class AskBotAgent {
                 runs: 0,
                 failStreak: 0,
                 contentHash: def.contentHash,
-                ownerChatId: def.ownerChatId,
+                ...(def.ownerChatId !== undefined ? { ownerChatId: def.ownerChatId } : {}),
               };
             }
           }, context);
@@ -3975,11 +3987,17 @@ export class AskBotAgent {
         onRunRoutine: async (routineId) => {
           const r = loadRoutines(`${workspaceDir}/routines`).find((item) => item.id === routineId);
           if (!r) return;
+          const targetChatId = r.ownerChatId ?? chatId;
+          const modelRef = r.model
+            ? (parseModelRef(r.model, this.#modelPresets) ?? this.#routineModel ?? this.#model)
+            : (this.#routineModel ?? this.#model);
           void this.runRoutine({
             routineId: r.id,
             slotKey: `routine:${r.id}:manual:${this.#now()}`,
             prompt: r.prompt,
             maxTurns: r.maxTurns,
+            chatId: targetChatId,
+            model: modelRef,
           }).catch(() => {});
         },
         onDeleteRoutine: async (routineId) => {
