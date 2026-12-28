@@ -582,7 +582,7 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
     }
   });
 
-  it("deduplicates routine error notices per category per UTC day", async () => {
+  it("logs background routine failures quietly without spamming interactive chat", async () => {
     const env = makeTempEnv();
     try {
       const faux = fauxProvider();
@@ -615,13 +615,10 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
 
       try {
         await agent.runRoutine({ routineId: "r1", slotKey: "s1", prompt: "Check", maxTurns: 2 });
-        await waitFor(() => messenger.texts.length === 1);
-        assert.match(messenger.texts[0]!.text, /^\[Routine\] Provider usage limit reached:/);
-
-        // Second routine failure with same category on same day must not spam chat.
         await agent.runRoutine({ routineId: "r1", slotKey: "s2", prompt: "Check", maxTurns: 2 });
         await new Promise((r) => setTimeout(r, 150));
-        assert.equal(messenger.texts.length, 1);
+        // Background routine failures are logged quietly and must not spam interactive chat.
+        assert.equal(messenger.texts.length, 0);
       } finally {
         await agent.close();
       }

@@ -7,7 +7,7 @@ import type { BotModule, BotModuleRuntime } from "./types.ts";
 
 export const ROUTINE_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
 export const MIN_INTERVAL_MINUTES = 15;
-export const MAX_ROUTINE_TURNS = 16;
+export const MAX_ROUTINE_TURNS = 50;
 export const WATCH_MIN_SECONDS = 15;
 export const WATCH_MAX_SECONDS = 3600;
 export const WATCH_DEFAULT_SECONDS = 30;
@@ -490,7 +490,7 @@ const UpsertRoutineParams = obj({
         "Optional schedule expression: 'daily HH:MM [IANA_TZ]', 'weekdays HH:MM [IANA_TZ]', or 'every <N>m|h'",
     }),
   ),
-  maxTurns: opt(num({ description: "Maximum tool turns per run (1-16, default 4)" })),
+  maxTurns: opt(num({ description: "Maximum tool turns per run (1-50, default 4; capped by global MAX_TURNS)" })),
   maxRuns: opt(num({ description: "Optional maximum number of runs before auto-disabling" })),
   expiresAt: opt(str({ description: "Optional ISO 8601 expiry timestamp" })),
   enabled: opt(bool({ description: "Whether the routine is active (default true for new, preserved on update)" })),
@@ -1008,7 +1008,7 @@ export function createRoutinesModule(
   const upsertRoutineTool = defineTool({
     name: "upsert_routine",
     description:
-      "Create or update a recurring routine in workspace/routines/<id>.md. Enforces minimum 15m interval and max 16 turns. Supports 'daily HH:MM [TZ]', 'weekdays HH:MM [TZ]', or intervalMinutes. Requires user confirmation.",
+      "Create or update a recurring routine in workspace/routines/<id>.md. Enforces minimum 15m interval and max 50 turns (capped by global MAX_TURNS). Supports 'daily HH:MM [TZ]', 'weekdays HH:MM [TZ]', or intervalMinutes. Requires user confirmation.",
     parameters: UpsertRoutineParams,
     replay: "safe",
     execute: async (args: Static<typeof UpsertRoutineParams>, api) => {

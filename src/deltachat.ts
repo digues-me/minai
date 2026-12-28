@@ -40,6 +40,9 @@ export interface IncomingWebxdcUpdate {
 export interface BotMessenger {
   readonly accountId: number;
   sendText(chatId: number, text: string): Promise<number>;
+  getLatestUserMsgId?(chatId: number): number | undefined;
+  sendReaction?(msgId: number, emoji: string): Promise<number>;
+  sendGif?(chatId: number, filePath: string, caption?: string): Promise<number>;
   sendAskCard(chatId: number, cardId: string, openSnapshot: AskSnapshot): Promise<number>;
   sendAskUpdate(chatId: number, msgId: number, snapshot: AskSnapshot, isOpening: boolean): Promise<void>;
   fetchWebxdcUpdates(msgId: number, lastKnownSerial: number): Promise<Array<{ serial: number; payload: unknown }>>;
@@ -70,6 +73,7 @@ export class DeltaChatTransport implements BotMessenger {
   readonly #config: DeltaChatConfig;
   readonly #xdcDir: string;
   readonly #selfUpdatePayloads = new Map<string, number>();
+  readonly #latestUserMsgIdByChat = new Map<number, number>();
   readonly #realtimeSid = randomBytes(16).toString("hex");
   readonly #realtimeAnchorByChat = new Map<number, number>();
   readonly #anchorPromises = new Map<number, Promise<number>>();
@@ -308,6 +312,25 @@ export class DeltaChatTransport implements BotMessenger {
       quotedMessageId: null,
       quotedText: null,
     };
+  }
+
+  getLatestUserMsgId(chatId: number): number | undefined {
+    return this.#latestUserMsgIdByChat.get(chatId);
+  }
+
+  async sendGif(chatId: number, filePath: string, caption?: string): Promise<number> {
+    if (!existsSync(filePath)) throw new Error(`GIF file not found: ${filePath}`);
+    return this.#dc.rpc.sendMsg(this.#accountId, chatId, {
+      ...this.#emptyMessageData(),
+      text: caption?.trim() ? caption.trim() : null,
+      viewtype: "Gif",
+      file: filePath,
+    });
+  }
+
+  async sendReaction(msgId: number, emoji: string): Promise<number> {
+    const clean = emoji.trim();
+    return this.#dc.rpc.sendReaction(this.#accountId, msgId, clean ? [clean] : []);
   }
 
   async sendText(chatId: number, text: string): Promise<number> {
@@ -641,6 +664,7 @@ export class DeltaChatTransport implements BotMessenger {
 
     const text = msg.text.trim();
     if (!text) return;
+    this.#latestUserMsgIdByChat.set(msg.chatId, msg.id);
 
     if (
       this.#config.avatarPackPath &&
