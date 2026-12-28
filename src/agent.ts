@@ -301,6 +301,7 @@ export class AskBotAgent {
   readonly #botName: string;
   readonly #primaryChatId?: number;
   readonly #stopCallbacks: Array<() => Promise<void>> = [];
+  readonly #configInitInFlight = new Set<number>();
 
   private constructor(
     harness: Harness,
@@ -703,9 +704,18 @@ export class AskBotAgent {
 
             const activeChatId = await resolveChatIdForConversation(api.conversationId, ctx);
 
+            const argsObj = (call.arguments ?? {}) as Record<string, unknown>;
+
             // Default-deny: any tool without an explicit "read" risk requires approval.
             const policy = policyByTool.get(call.name);
-            const risk = policy?.risk ?? "confirm";
+            let risk = policy?.risk ?? "confirm";
+            if (policy?.resolveRisk) {
+              try {
+                risk = policy.resolveRisk(argsObj);
+              } catch {
+                risk = "confirm";
+              }
+            }
             if (risk === "read") {
               if (activeChatId !== undefined) {
                 const kind = call.name.includes("search") ? "searching" : "working";
@@ -728,7 +738,6 @@ export class AskBotAgent {
               return { block: "Daily spend limit reached" };
             }
 
-            const argsObj = (call.arguments ?? {}) as Record<string, unknown>;
             const signalKey = `approval:${api.taskId}:${digestArgs(argsObj)}`;
             const state = await api.readSignal(ApprovalSignal, signalKey, ctx);
             const until = await api.memo(`askbot.a.until.${signalKey}`, api.now() + askTimeoutMs, ctx);
@@ -755,18 +764,19 @@ export class AskBotAgent {
                   return { block: "Approval prompt exceeds 500 code points" };
                 }
 
+                const cardTitle = formatted.title ?? policy?.approvalTitle ?? call.name;
                 let detailsText = safeDetails;
                 if (codePointLength(detailsText.trim()) > 500) {
                   // Never silently truncate approval arguments: send full details first.
                   await options.messenger.sendText(
                     chatId,
-                    `Full details for "${policy?.approvalTitle ?? call.name}":\n\n${detailsText}`,
+                    `Full details for "${cardTitle}":\n\n${detailsText}`,
                   );
                   detailsText = "Full details sent in the message above.";
                 }
 
                 const built = buildOpenApprovalSnapshot({
-                  title: policy?.approvalTitle ?? call.name,
+                  title: cardTitle,
                   prompt: safePrompt,
                   details: detailsText,
                 });
@@ -1104,6 +1114,33 @@ export class AskBotAgent {
 
     const conversationId = await this.#getOrCreateConversation(chatId, context);
 
+    // Transparently ensure a live bot-config card exists once per 1:1 chat so Digues's header gear works without /config.
+    if (this.#workspaceDir && this.#messenger.sendBotConfigCard && !this.#configInitInFlight.has(chatId)) {
+      this.#configInitInFlight.add(chatId);
+      try {
+        const snapDoc = await this.#harness.snapshot(BotStateDoc, context);
+        const hasOpenConfig = Object.values(snapDoc?.configCardsByMsgId ?? {}).some(
+          (c) => c.chatId === chatId && c.snapshot.state === "open",
+        );
+        if (!hasOpenConfig) {
+          const cfgSnap = buildWorkspaceConfigSnapshot(this.#workspaceDir, {
+            seq: 1,
+            title: `${this.#botName} settings`,
+          });
+          const cfgMsgId = await this.#messenger.sendBotConfigCard(chatId, cfgSnap);
+          await this.#harness.commit(async (tx) => {
+            const doc = await tx.doc(BotStateDoc);
+            if (!doc.configCardsByMsgId) doc.configCardsByMsgId = {};
+            doc.configCardsByMsgId[String(cfgMsgId)] = { chatId, msgId: cfgMsgId, snapshot: cfgSnap };
+          }, context);
+        }
+      } catch {
+        // Best-effort auto-publish: never block or drop the user's normal chat turn.
+      } finally {
+        this.#configInitInFlight.delete(chatId);
+      }
+    }
+
     const usage = await this.#harness.snapshot(UsageDoc, conversationId, context);
     const totalCost = totalUsageCost(usage);
     const dayKey = utcDayKey(this.#now(), conversationId);
@@ -1183,8 +1220,9 @@ export class AskBotAgent {
       await this.#messenger.sendBotConfigUpdate(chatId, msgId, nextSnap);
       await this.#harness.commit(async (tx) => {
         const doc = await tx.doc(BotStateDoc);
-        if (!doc.configCardsByMsgId) doc.configCardsByMsgId = {};
-        doc.configCardsByMsgId[String(msgId)] = { chatId, msgId, snapshot: nextSnap };
+        if (doc.configCardsByMsgId?.[String(msgId)]) {
+          doc.configCardsByMsgId[String(msgId)] = { chatId, msgId, snapshot: nextSnap };
+        }
         if ((doc.lastSerialByMsgId[String(msgId)] ?? 0) < serial) {
           doc.lastSerialByMsgId[String(msgId)] = serial;
         }

@@ -104,7 +104,7 @@ function formatRoutineLabel(id: string): string {
 
 export function buildBotConfigEnvelope(
   snapshot: BotConfigSnapshot,
-  opts?: { isOpening?: boolean },
+  opts?: { isOpening?: boolean; silent?: boolean },
 ): { payload: BotConfigSnapshot; summary: string; document: string; notify?: Record<string, string> } {
   const summary = snapshot.notice ? `${snapshot.title}: ${snapshot.notice}` : snapshot.title;
   const safeSummary = Array.from(summary).slice(0, 140).join("");
@@ -113,7 +113,7 @@ export function buildBotConfigEnvelope(
     summary: safeSummary,
     document: snapshot.title,
   };
-  if (opts?.isOpening) {
+  if (opts?.isOpening && !opts?.silent) {
     env.notify = { "*": safeSummary };
   }
   return env;

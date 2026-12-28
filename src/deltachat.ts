@@ -365,7 +365,7 @@ export class DeltaChatTransport implements BotMessenger {
     snapshot: BotConfigSnapshot,
     isOpening = false,
   ): Promise<void> {
-    const envelope = buildBotConfigEnvelope(snapshot, { isOpening });
+    const envelope = buildBotConfigEnvelope(snapshot, { isOpening, silent: true });
     const serialized = JSON.stringify(envelope);
     const key = `${msgId}:${JSON.stringify(envelope.payload)}`;
     this.#selfUpdatePayloads.set(key, (this.#selfUpdatePayloads.get(key) ?? 0) + 1);
