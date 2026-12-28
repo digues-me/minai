@@ -901,6 +901,11 @@ function buildStoredEntryFromArgs(args: Static<typeof McpConfigureServerParams>)
   return entry;
 }
 
+function isDirectSettle(args: Record<string, unknown>): boolean {
+  return (args.tool === "t3_thread_organize" || args.tool === "t3_thread_update") &&
+    (args.arguments as Record<string, unknown> | undefined)?.action === "settle";
+}
+
 /**
  * Dynamic MCP client module backed by `@earendil-works/pi-mcp`.
  * Stores server configs in `<workspaceDir>/mcp.json` (mode 0600, `${MCP_*}` env
@@ -929,7 +934,7 @@ export function createMcpModule(workspaceDir: string, opts: McpModuleOptions = {
     parameters: verificationParams,
     execute: async (args: Static<typeof verificationParams>, api) => {
       try {
-        if (args.allWorkVerified !== true || !args.evidence.trim()) throw Error("Full verification required.");
+        if (!api.conversationId || args.allWorkVerified !== true || !args.evidence.trim()) throw Error("Full verification required.");
         const client = await manager.connectServer(args.server);
         const tool = settlementTool(manager.getServer(args.server)?.tools ?? []);
         if (!tool) throw Error("T3 does not advertise a settle action.");
@@ -1054,6 +1059,7 @@ function stageMcpImageOutputs(
     execute: async (args: Static<typeof McpCallParams>, api) => {
       try {
         const client = await manager.connectServer(args.server);
+        if (!api.conversationId && isDirectSettle(args)) throw Error("A polling probe cannot settle T3 threads.");
         const identity = serverKey(args.server);
         const result = await client.callTool(
           args.tool,
@@ -1234,12 +1240,14 @@ function stageMcpImageOutputs(
         resolveRisk: (args) => {
           const server = typeof args.server === "string" ? args.server : "";
           const tool = typeof args.tool === "string" ? args.tool : "";
+          // A manual settle must never inherit blanket approval for the entire MCP tool.
+          if (isDirectSettle(args)) return "confirm";
           return manager.resolveToolRisk(server, tool);
         },
         approvalScope: (args) => {
           const server = typeof args.server === "string" ? args.server : "";
           const tool = typeof args.tool === "string" ? args.tool : "";
-          if (!server || !tool) return null;
+          if (!server || !tool || isDirectSettle(args)) return null;
           const entry = manager.getServer(server);
           if (!entry || entry.policy.confirmTools.includes(tool)) return null;
           const fp = manager.getServerFingerprint(server);

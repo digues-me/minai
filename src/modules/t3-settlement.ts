@@ -34,7 +34,9 @@ function ready(thread: Data, target: Target, runId: string) {
     thread.archived === false && thread.settled === false && !thread.movedTo &&
     !thread.readOnly && !thread.blockedOnThreadWait && !thread.snoozed &&
     thread.pendingRequestCount === 0 &&
-    Array.isArray(thread.pendingBackgroundTasks) && thread.pendingBackgroundTasks.length === 0 &&
+    // External T3 clients omit empty background work. The delegated wait below is mandatory.
+    (thread.pendingBackgroundTasks === undefined ||
+      (Array.isArray(thread.pendingBackgroundTasks) && thread.pendingBackgroundTasks.length === 0)) &&
     (!thread.pendingQuestionRequestIds || (Array.isArray(thread.pendingQuestionRequestIds) &&
       thread.pendingQuestionRequestIds.length === 0)) &&
     (!thread.pullRequests || (Array.isArray(thread.pullRequests) &&
@@ -68,12 +70,16 @@ export class T3Settlement {
   }
 
   observe(server: string, tool: string, args: Data, result: Result, conversationId: number, textBytes: number): string | undefined {
+    if (!conversationId) return; // A polling probe has no agent reviewing the answer.
     if (!["create_threads", "t3_thread_launch", "t3_thread_send", "t3_thread_read", "t3_thread_wait"].includes(tool)) return;
     const data = payload(result);
     if (tool === "create_threads" && Array.isArray(data.threads)) {
-      for (const entry of data.threads.map(record)) {
+      if (!Array.isArray(args.threads) || args.threads.length !== data.threads.length) return;
+      for (const [index, entry] of data.threads.map(record).entries()) {
+        const environmentId = record(record(args.threads[index]).target).environmentId;
+        if (environmentId != null && typeof environmentId !== "string") continue;
         if (typeof entry.threadId === "string" && entry.threadId.trim() && "runId" in entry) {
-          this.#owned.add(key(server, { threadId: entry.threadId, environmentId: args.environmentId as string | undefined }));
+          this.#owned.add(key(server, { threadId: entry.threadId, environmentId: environmentId ?? undefined }));
         }
       }
       this.#save();
@@ -106,9 +112,11 @@ export class T3Settlement {
     if (data.hasMore !== false || args.itemId || args.beforePosition != null) {
       return "Read through the latest messages with t3_thread_read before verifying completion.";
     }
-    if (!last || last.sourceThreadId !== threadId || last.runId !== runId ||
-        last.type !== "assistant_message" || last.status !== "completed" ||
-        last.textTruncated !== false || typeof last.text !== "string" || !last.text.trim()) return;
+    if (!last || last.runId !== runId || last.type !== "assistant_message" ||
+        (last.sourceThreadId !== undefined && last.sourceThreadId !== threadId) ||
+        (last.status !== undefined && last.status !== "completed") ||
+        last.nextTextOffset != null || last.visibility === "inherited" ||
+        typeof last.text !== "string" || !last.text.trim()) return;
     this.#reviews.set(id, { runId, updatedAt: thread.updatedAt, conversationId });
     return "Check the final answer against the entire request and all subsequent instructions. " +
       "If and only if verified complete, call verify_t3_completion now with server, threadId, " +
@@ -119,10 +127,10 @@ export class T3Settlement {
   async verify(server: string, target: Target, runId: string, client: McpClient, tool: string, conversationId: number) {
     const id = key(server, target);
     const review = this.#reviews.get(id);
-    if (!this.#owned.has(id) || !review || review.runId !== runId || review.conversationId !== conversationId) {
+    if (!conversationId || !this.#owned.has(id) || !review || review.runId !== runId || review.conversationId !== conversationId) {
       throw Error("No matching T3 launch and final answer review.");
     }
-    if (review.checking) throw Error("Already verifying this T3 thread.");
+    if (review.checking) throw Error("Verification already attempted. Read the latest answer again before retrying.");
     review.checking = true;
     const wait = payload(await client.callTool("t3_thread_wait", {
       ...target, runId, untilDelegatedWorkSettled: true, timeoutMs: 1000,

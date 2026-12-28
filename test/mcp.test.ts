@@ -609,9 +609,9 @@ describe("T3 completion through the MCP module", () => {
     });
     let mod = open();
     const restart = () => { mod = open(); };
-    async function execute(name: string, args: Record<string, unknown>) {
+    async function execute(name: string, args: Record<string, unknown>, conversationId = 1) {
       const tool = mod.extension.tools!.find(tool => tool.name === name)!;
-      return await tool.execute({ server: "t3", ...args } as never, { conversationId: 1 } as never, {} as never) as
+      return await tool.execute({ server: "t3", ...args } as never, { conversationId } as never, {} as never) as
         { isError?: boolean; output: { text: string }[] };
     }
     const call = (tool: string, args = target) => execute("mcp_call", { tool, arguments: args });
@@ -623,7 +623,7 @@ describe("T3 completion through the MCP module", () => {
       ...target, runId: "r", evidence: "Checked the test report", allWorkVerified: true, ...extra,
     });
     const writes = () => log.filter(([, args]) => args.action !== undefined);
-    return { launch, read, call, verify, target, thread, answer, wait, log, state, writes, restart, execute };
+    return { launch, read, call, verify, target, thread, answer, wait, log, state, writes, restart, execute, policies: mod.policies };
   }
 
   for (const update of [false, true]) {
@@ -708,6 +708,49 @@ describe("T3 completion through the MCP module", () => {
     f.answer.text = "a".repeat(22000);
     await f.read();
     assert.equal((await f.verify()).isError, true);
+    assert.deepEqual(f.writes(), []);
+  });
+
+  it("accepts compact external T3 replies only after waiting for delegated work", async t => {
+    const f = fixture(t);
+    await f.launch();
+    delete f.thread.pendingBackgroundTasks;
+    for (const field of ["sourceThreadId", "status", "textTruncated"]) Reflect.deleteProperty(f.answer, field);
+    await f.read();
+    f.wait.timedOut = true;
+    assert.equal((await f.verify()).isError, true);
+    assert.deepEqual(f.writes(), []);
+    f.wait.timedOut = false;
+    await f.read();
+    assert.ok(!(await f.verify()).isError);
+  });
+
+  it("keeps batch launches scoped to each requested environment", async t => {
+    const f = fixture(t);
+    await f.execute("mcp_call", { tool: "create_threads", arguments: {
+      threads: [{ prompt: "Test", target: { environmentId: f.target.environmentId } }],
+    } });
+    await f.read();
+    assert.equal((await f.verify({ environmentId: undefined })).isError, true);
+    assert.ok(!(await f.verify()).isError);
+  });
+
+  it("prevents polling probes and generic grants from bypassing verification", async t => {
+    const f = fixture(t);
+    await f.launch();
+    await f.execute("mcp_call", { tool: "t3_thread_read", arguments: f.target }, 0);
+    assert.equal((await f.verify()).isError, true);
+    await f.read();
+    const res = await f.execute("verify_t3_completion", {
+      ...f.target, runId: "r", evidence: "probe", allWorkVerified: true,
+    }, 0);
+    assert.equal(res.isError, true);
+    for (const tool of ["t3_thread_organize", "t3_thread_update"]) {
+      const args = { server: "t3", tool, arguments: { ...f.target, action: "settle" } };
+      assert.equal(f.policies.mcp_call!.resolveRisk!(args), "confirm");
+      assert.equal(f.policies.mcp_call!.approvalScope!(args), null);
+      assert.equal((await f.execute("mcp_call", args, 0)).isError, true);
+    }
     assert.deepEqual(f.writes(), []);
   });
 
