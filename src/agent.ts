@@ -1485,7 +1485,7 @@ export class AskBotAgent {
     const askUserTool = defineTool({
       name: "ask_user",
       description:
-        "Send a native tappable question card and wait for the answer: either 1 question (prompt + 2-8 short options) or a 2-4 question batch via questions[]. Prefer this over writing a numbered/bulleted list whenever you are offering concrete alternatives for the user to choose from (e.g. 'give me 4 options', 'what can I have for dinner'). Set allowFreeText: true when the user might want something not listed. Keep option labels short; put detail in description. Don't use it for plain answers, explanations, or lists that need no choice. Never use for approvals.",
+        "Send a native tappable question card and wait for the answer: either 1 question (prompt + 2-8 short options) or a 2-4 question batch via questions[]. Use ONLY when you need the user's choice to continue a task (e.g. picking parameters, confirming which direction to take, or disambiguating an action). Set allowFreeText: true when the user might want another option. Keep option labels short; put detail in description. Do NOT use for ideas, suggestions, brainstorming, or informative lists where no follow-up action depends on a tap—reply in plain text instead. Never use for approvals.",
       parameters: AskUserParams,
       replay: "safe",
       execute: async (args: Static<typeof AskUserParams>, api, ctx) => {
