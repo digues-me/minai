@@ -364,7 +364,9 @@ export function buildWorkspaceConfigSnapshot(
         canDelete: true,
         ...(summary ? { summary } : {}),
         rev: computeRoutineRev(r.contentHash),
-        spec: r.schedule,
+        ...(r.schedule.kind === "daily" && r.schedule.times && r.schedule.times.length > 1
+          ? {}
+          : { spec: r.schedule }),
         ...(nextRunAt ? { nextRunAt } : {}),
         ...(lastRunAt ? { lastRunAt } : {}),
         ...(rt?.lastStatus ? { lastStatus: rt.lastStatus } : {}),

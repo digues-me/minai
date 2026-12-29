@@ -3,6 +3,7 @@ import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
   fauxAssistantMessage,
@@ -11,6 +12,10 @@ import {
 } from "@earendil-works/pi-ai/providers/faux";
 import {
   AskBotAgent,
+  BotStateDoc,
+  CONDITIONAL_CONFIRM_TOOL_DESCRIPTION_HINT,
+  CONFIRM_TOOL_DESCRIPTION_HINT,
+  annotateConfirmToolDescription,
   classifyRunFailure,
   computeModelCooldown,
   createConfiguredModels,
@@ -1351,6 +1356,76 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
         );
       } finally {
         await agent2.close();
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("auto-annotates confirm/conditional tool descriptions without mutating read tools", () => {
+    const env = makeTempEnv();
+    try {
+      const [readTool, saveTool] = createExampleTools(env.notesDir);
+      const annotatedRead = annotateConfirmToolDescription(readTool!.tool, readTool!.policy);
+      assert.equal(annotatedRead.description, readTool!.tool.description);
+
+      const annotatedConfirm = annotateConfirmToolDescription(saveTool!.tool, saveTool!.policy);
+      assert.ok(annotatedConfirm.description.includes(CONFIRM_TOOL_DESCRIPTION_HINT));
+      assert.equal(
+        annotateConfirmToolDescription(annotatedConfirm, saveTool!.policy).description,
+        annotatedConfirm.description,
+      );
+
+      const annotatedConditional = annotateConfirmToolDescription(saveTool!.tool, {
+        risk: "confirm",
+        resolveRisk: () => "read",
+      });
+      assert.ok(annotatedConditional.description.includes(CONDITIONAL_CONFIRM_TOOL_DESCRIPTION_HINT));
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("sets thinkingLevel 'low' for interactive chat (and upgrades existing chats) while keeping routines at 'off'", async () => {
+    const env = makeTempEnv();
+    try {
+      const faux = fauxProvider();
+      const model = faux.getModel();
+      const models = createModels();
+      models.setProvider(faux.provider);
+      faux.setResponses([
+        fauxAssistantMessage("ok 1"),
+        fauxAssistantMessage("ok 2"),
+      ]);
+      const messenger = new FakeMessenger();
+
+      const agent = await AskBotAgent.open({
+        sqlitePath: env.sqlitePath,
+        models,
+        model: { provider: model.provider, modelId: model.id },
+        messenger,
+        tools: createExampleTools(env.notesDir),
+      });
+
+      try {
+        await agent.handleIncomingText(77, 1, "Hola");
+        await waitFor(() => messenger.texts.length === 1);
+
+        const state = await agent.harness.snapshot(BotStateDoc, BACKGROUND_CONTEXT);
+        const convId = state?.chats["77"];
+        assert.ok(convId !== undefined);
+        const conv = await agent.harness.conversation(convId as any, BACKGROUND_CONTEXT);
+        assert.ok(conv);
+        assert.equal((await conv.agent(BACKGROUND_CONTEXT)).thinkingLevel, "low");
+
+        // Simulate legacy conversation stuck at "off": next interactive message upgrades it to "low".
+        await conv.configure({ thinkingLevel: "off" }, BACKGROUND_CONTEXT);
+        assert.equal((await conv.agent(BACKGROUND_CONTEXT)).thinkingLevel, "off");
+        await agent.handleIncomingText(77, 2, "I ara?");
+        await waitFor(() => messenger.texts.length === 2);
+        assert.equal((await conv.agent(BACKGROUND_CONTEXT)).thinkingLevel, "low");
+      } finally {
+        await agent.close();
       }
     } finally {
       env.cleanup();

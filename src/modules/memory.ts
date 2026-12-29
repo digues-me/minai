@@ -162,7 +162,7 @@ export function createMemoryModule(workspaceDir: string, opts?: { now?: () => nu
 
   const memoryProposeUpdate = defineTool({
     name: "memory_propose_update",
-    description: "Add a curated long-term fact to MEMORY.md (requires explicit owner approval card).",
+    description: "Add a curated long-term fact to MEMORY.md.",
     parameters: MemoryProposeUpdateParams,
     execute: async (args: Static<typeof MemoryProposeUpdateParams>) => {
       const cleanBullet = args.bullet.replace(/\r?\n/g, " ").trim().replace(/^[-*]\s*/, "");

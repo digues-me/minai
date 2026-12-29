@@ -23,12 +23,18 @@ const MIN_TIMER_SLEEP_MS = 1_000;
 const REMINDER_MIN_DELAY_MS = 15_000;
 const REMINDER_MAX_DELAY_MS = 30 * 24 * 3600 * 1000;
 
+export type DailyScheduleTime = {
+  hour: number;
+  minute: number;
+};
+
 export type RoutineSchedule =
   | { readonly kind: "every"; readonly minutes: number }
   | {
       readonly kind: "daily";
       readonly hour: number;
       readonly minute: number;
+      readonly times?: DailyScheduleTime[];
       readonly days: "all" | "weekdays";
       readonly tz: string;
     };
@@ -122,6 +128,56 @@ export function isValidTimeZone(tz: string): boolean {
   }
 }
 
+function getDailyTimes(
+  schedule: Extract<RoutineSchedule, { kind: "daily" }>,
+): readonly DailyScheduleTime[] {
+  return schedule.times && schedule.times.length > 0
+    ? schedule.times
+    : [{ hour: schedule.hour, minute: schedule.minute }];
+}
+
+function normalizeDailyTimes(times: readonly DailyScheduleTime[]): DailyScheduleTime[] | null {
+  if (times.length === 0 || times.length > 24) return null;
+  const seen = new Set<number>();
+  const out: DailyScheduleTime[] = [];
+  for (const t of times) {
+    if (
+      typeof t.hour !== "number" ||
+      !Number.isInteger(t.hour) ||
+      t.hour < 0 ||
+      t.hour > 23 ||
+      typeof t.minute !== "number" ||
+      !Number.isInteger(t.minute) ||
+      t.minute < 0 ||
+      t.minute > 59
+    ) {
+      return null;
+    }
+    const key = t.hour * 60 + t.minute;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push({ hour: t.hour, minute: t.minute });
+    }
+  }
+  out.sort((a, b) => a.hour * 60 + a.minute - (b.hour * 60 + b.minute));
+  if (out.length > 1) {
+    for (let i = 0; i < out.length; i++) {
+      const cur = out[i]!;
+      const next = out[(i + 1) % out.length]!;
+      const curMin = cur.hour * 60 + cur.minute;
+      const nextMin = next.hour * 60 + next.minute + (i + 1 === out.length ? 1440 : 0);
+      if (nextMin - curMin < MIN_INTERVAL_MINUTES) {
+        return null;
+      }
+    }
+  }
+  return out;
+}
+
+function dailyIntervalMinutes(times: readonly DailyScheduleTime[]): number {
+  return Math.max(MIN_INTERVAL_MINUTES, Math.round(1440 / Math.max(1, times.length)));
+}
+
 export function parseRoutineSchedule(
   rawSchedule: string | undefined,
   intervalMinutesRaw: number | undefined,
@@ -130,16 +186,29 @@ export function parseRoutineSchedule(
   const safeDefaultTz = isValidTimeZone(defaultTz) ? defaultTz : "UTC";
   if (rawSchedule) {
     const trimmed = rawSchedule.trim();
-    const dailyMatch = trimmed.match(/^(daily|weekdays)\s+(\d{1,2}):(\d{2})(?:\s+(\S+))?$/i);
+    const dailyMatch = trimmed.match(
+      /^(daily|weekdays)\s+(\d{1,2}:\d{2}(?:\s*,\s*\d{1,2}:\d{2})*)(?:\s+(\S+))?$/i,
+    );
     if (dailyMatch) {
       const days = dailyMatch[1]!.toLowerCase() === "weekdays" ? "weekdays" : "all";
-      const hour = Number(dailyMatch[2]);
-      const minute = Number(dailyMatch[3]);
-      const tzCandidate = dailyMatch[4]?.trim() || safeDefaultTz;
-      if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && isValidTimeZone(tzCandidate)) {
+      const rawTimes = dailyMatch[2]!.split(",").map((part) => {
+        const [h, m] = part.trim().split(":");
+        return { hour: Number(h), minute: Number(m) };
+      });
+      const normalized = normalizeDailyTimes(rawTimes);
+      const tzCandidate = dailyMatch[3]?.trim() || safeDefaultTz;
+      if (normalized && normalized.length > 0 && isValidTimeZone(tzCandidate)) {
+        const first = normalized[0]!;
         return {
-          schedule: { kind: "daily", hour, minute, days, tz: tzCandidate },
-          intervalMinutes: 1440,
+          schedule: {
+            kind: "daily",
+            hour: first.hour,
+            minute: first.minute,
+            ...(normalized.length > 1 ? { times: normalized } : {}),
+            days,
+            tz: tzCandidate,
+          },
+          intervalMinutes: dailyIntervalMinutes(normalized),
         };
       }
     }
@@ -167,12 +236,25 @@ export function parseRoutineSchedule(
   };
 }
 
+const MAX_FORMATTED_SCHEDULE_CHARS = 60;
+
 export function formatRoutineSchedule(def: Pick<RoutineDefinition, "schedule" | "intervalMinutes">): string {
   if (def.schedule.kind === "daily") {
-    const hh = String(def.schedule.hour).padStart(2, "0");
-    const mm = String(def.schedule.minute).padStart(2, "0");
+    const times = getDailyTimes(def.schedule);
+    const formattedList = times.map(
+      (t) => `${String(t.hour).padStart(2, "0")}:${String(t.minute).padStart(2, "0")}`,
+    );
     const prefix = def.schedule.days === "weekdays" ? "Weekdays" : "Daily";
-    return `${prefix} ${hh}:${mm} (${def.schedule.tz})`;
+    const full = `${prefix} ${formattedList.join(", ")} (${def.schedule.tz})`;
+    if (Array.from(full).length <= MAX_FORMATTED_SCHEDULE_CHARS) {
+      return full;
+    }
+    const compact = `${prefix} ${formattedList[0]!} +${times.length - 1} (${def.schedule.tz})`;
+    const compactChars = Array.from(compact);
+    if (compactChars.length <= MAX_FORMATTED_SCHEDULE_CHARS) {
+      return compact;
+    }
+    return `${compactChars.slice(0, MAX_FORMATTED_SCHEDULE_CHARS - 1).join("")}…`;
   }
   const m = def.schedule.minutes;
   if (m >= 60 && m % 60 === 0) return `Every ${m / 60}h`;
@@ -181,10 +263,11 @@ export function formatRoutineSchedule(def: Pick<RoutineDefinition, "schedule" | 
 
 function serializeScheduleField(schedule: RoutineSchedule): string {
   if (schedule.kind === "daily") {
-    const hh = String(schedule.hour).padStart(2, "0");
-    const mm = String(schedule.minute).padStart(2, "0");
+    const serializedTimes = getDailyTimes(schedule)
+      .map((t) => `${String(t.hour).padStart(2, "0")}:${String(t.minute).padStart(2, "0")}`)
+      .join(",");
     const prefix = schedule.days === "weekdays" ? "weekdays" : "daily";
-    return `${prefix} ${hh}:${mm} ${schedule.tz}`;
+    return `${prefix} ${serializedTimes} ${schedule.tz}`;
   }
   return `every ${schedule.minutes}m`;
 }
@@ -227,32 +310,52 @@ export function computeNextRoutineAt(schedule: RoutineSchedule, afterMs: number)
     return afterMs + intervalMs;
   }
 
-  // Daily / weekdays HH:MM in IANA timezone: search day-by-day up to 8 days ahead.
+  // Daily / weekdays HH:MM[,HH:MM...] in IANA timezone: search day-by-day up to 8 days ahead.
   const base = getZonedParts(afterMs, schedule.tz);
+  const times = getDailyTimes(schedule);
   for (let dayOffset = 0; dayOffset <= 8; dayOffset++) {
-    // Approximate UTC midnight for target local date, then converge to exact local HH:MM.
-    const approxUtc = Date.UTC(base.year, base.month - 1, base.day + dayOffset, schedule.hour, schedule.minute, 0, 0);
-    let candidate = approxUtc;
-    for (let iter = 0; iter < 3; iter++) {
-      const actual = getZonedParts(candidate, schedule.tz);
-      const targetUtc = Date.UTC(base.year, base.month - 1, base.day + dayOffset, schedule.hour, schedule.minute);
-      const actualUtc = Date.UTC(actual.year, actual.month - 1, actual.day, actual.hour, actual.minute);
-      const diffMs = targetUtc - actualUtc;
-      if (diffMs === 0) break;
-      candidate += diffMs;
+    let earliestForDay: number | undefined;
+    for (const slot of times) {
+      // Approximate UTC timestamp for target local date/time, then converge to exact local HH:MM.
+      const approxUtc = Date.UTC(base.year, base.month - 1, base.day + dayOffset, slot.hour, slot.minute, 0, 0);
+      let candidate = approxUtc;
+      for (let iter = 0; iter < 3; iter++) {
+        const actual = getZonedParts(candidate, schedule.tz);
+        const targetUtc = Date.UTC(base.year, base.month - 1, base.day + dayOffset, slot.hour, slot.minute);
+        const actualUtc = Date.UTC(actual.year, actual.month - 1, actual.day, actual.hour, actual.minute);
+        const diffMs = targetUtc - actualUtc;
+        if (diffMs === 0) break;
+        candidate += diffMs;
+      }
+      if (candidate <= afterMs) continue;
+      const finalParts = getZonedParts(candidate, schedule.tz);
+      if (schedule.days === "weekdays" && (finalParts.weekday === 0 || finalParts.weekday === 6)) {
+        continue;
+      }
+      if (earliestForDay === undefined || candidate < earliestForDay) {
+        earliestForDay = candidate;
+      }
     }
-    if (candidate <= afterMs) continue;
-    const finalParts = getZonedParts(candidate, schedule.tz);
-    if (schedule.days === "weekdays" && (finalParts.weekday === 0 || finalParts.weekday === 6)) {
-      continue;
+    if (earliestForDay !== undefined) {
+      return earliestForDay;
     }
-    return candidate;
   }
   return afterMs + 24 * 3600_000;
 }
 
 function routinePeriodMs(schedule: RoutineSchedule): number {
-  return schedule.kind === "every" ? schedule.minutes * 60_000 : 24 * 3600_000;
+  if (schedule.kind === "every") return schedule.minutes * 60_000;
+  const times = getDailyTimes(schedule);
+  if (times.length <= 1) return 24 * 3600_000;
+  let minGapMinutes = 1440;
+  for (let i = 0; i < times.length; i++) {
+    const cur = times[i]!;
+    const next = times[(i + 1) % times.length]!;
+    const curMin = cur.hour * 60 + cur.minute;
+    const nextMin = next.hour * 60 + next.minute + (i + 1 === times.length ? 1440 : 0);
+    minGapMinutes = Math.min(minGapMinutes, nextMin - curMin);
+  }
+  return Math.max(MIN_INTERVAL_MINUTES, minGapMinutes) * 60_000;
 }
 
 // --- Shared Markdown frontmatter loader / writer (single source of truth) ---
@@ -469,13 +572,32 @@ export function validateRoutineScheduleSpec(spec: unknown): RoutineSchedule | nu
   }
   if (raw.kind === "daily") {
     const days = raw.days;
-    const hour = raw.hour;
-    const minute = raw.minute;
     const tz = raw.tz;
     if (days !== "all" && days !== "weekdays") return null;
+    if (typeof tz !== "string" || !tz.trim() || tz.length > 64 || !isValidTimeZone(tz.trim())) return null;
+    if (raw.times !== undefined) {
+      if (!Array.isArray(raw.times)) return null;
+      const normalized = normalizeDailyTimes(
+        raw.times.map((item) => {
+          const rec = item && typeof item === "object" ? (item as Record<string, unknown>) : {};
+          return { hour: rec.hour as number, minute: rec.minute as number };
+        }),
+      );
+      if (!normalized || normalized.length === 0) return null;
+      const first = normalized[0]!;
+      return {
+        kind: "daily",
+        days,
+        hour: first.hour,
+        minute: first.minute,
+        ...(normalized.length > 1 ? { times: normalized } : {}),
+        tz: tz.trim(),
+      };
+    }
+    const hour = raw.hour;
+    const minute = raw.minute;
     if (typeof hour !== "number" || !Number.isInteger(hour) || hour < 0 || hour > 23) return null;
     if (typeof minute !== "number" || !Number.isInteger(minute) || minute < 0 || minute > 59) return null;
-    if (typeof tz !== "string" || !tz.trim() || tz.length > 64 || !isValidTimeZone(tz.trim())) return null;
     return { kind: "daily", days, hour, minute, tz: tz.trim() };
   }
   return null;
@@ -515,7 +637,8 @@ export function updateRoutineFile(
       return { ok: false, reason: "invalid", message: "Invalid schedule (minimum interval is 15 minutes)." };
     }
     nextSchedule = valid;
-    nextIntervalMinutes = valid.kind === "every" ? valid.minutes : 1440;
+    nextIntervalMinutes =
+      valid.kind === "every" ? valid.minutes : dailyIntervalMinutes(getDailyTimes(valid));
   }
   const targetFilePath = findRoutineFilePath(routinesDir, routineId) ?? join(routinesDir, `${routineId}.md`);
   writeRoutineFile(
@@ -606,7 +729,7 @@ const UpsertRoutineParams = obj({
   schedule: opt(
     str({
       description:
-        "Optional schedule expression: 'daily HH:MM [IANA_TZ]', 'weekdays HH:MM [IANA_TZ]', or 'every <N>m|h'",
+        "Optional schedule expression: 'daily HH:MM[,HH:MM...] [IANA_TZ]', 'weekdays HH:MM[,HH:MM...] [IANA_TZ]', or 'every <N>m|h'",
     }),
   ),
   maxTurns: opt(num({ description: "Maximum tool turns per run (1-50, default 4; capped by global MAX_TURNS)" })),
@@ -650,7 +773,7 @@ const WatchCreateParams = obj({
   agentPrompt: opt(
     str({
       description:
-        "Optional one-shot LLM prompt to run after match (requires user approval card at creation)",
+        "Optional one-shot LLM prompt to run after match (opens an approval card at creation)",
     }),
   ),
 });
@@ -1166,7 +1289,7 @@ export function createRoutinesModule(
   const upsertRoutineTool = defineTool({
     name: "upsert_routine",
     description:
-      "Create or update a recurring routine in workspace/routines/<id>.md. Enforces minimum 15m interval and max 50 turns (capped by global MAX_TURNS). Supports 'daily HH:MM [TZ]', 'weekdays HH:MM [TZ]', or intervalMinutes. Requires user confirmation.",
+      "Create or update a recurring routine in workspace/routines/<id>.md. Enforces minimum 15m interval and max 50 turns (capped by global MAX_TURNS). Supports 'daily HH:MM[,HH:MM...] [TZ]', 'weekdays HH:MM[,HH:MM...] [TZ]', or intervalMinutes.",
     parameters: UpsertRoutineParams,
     replay: "safe",
     execute: async (args: Static<typeof UpsertRoutineParams>, api) => {
@@ -1273,7 +1396,7 @@ export function createRoutinesModule(
 
   const toggleRoutineTool = defineTool({
     name: "toggle_routine",
-    description: "Enable or pause an existing recurring routine by ID. Pausing runs immediately; enabling requires confirmation.",
+    description: "Enable or pause an existing recurring routine by ID. Pausing runs immediately.",
     parameters: ToggleRoutineParams,
     replay: "safe",
     execute: async (args: Static<typeof ToggleRoutineParams>) => {
@@ -1316,7 +1439,7 @@ export function createRoutinesModule(
 
   const deleteRoutineTool = defineTool({
     name: "delete_routine",
-    description: "Permanently delete a recurring routine file by ID. Requires user confirmation.",
+    description: "Permanently delete a recurring routine file by ID.",
     parameters: DeleteRoutineParams,
     replay: "safe",
     execute: async (args: Static<typeof DeleteRoutineParams>) => {

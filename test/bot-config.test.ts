@@ -339,4 +339,35 @@ describe("minai bot-config v1", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("keeps multi-time daily routine schedules <= 60 chars and omits v1 spec so card edits do not wipe times", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "minai-cfg-multidaily-"));
+    try {
+      mkdirSync(join(dir, "routines"), { recursive: true });
+      writeFileSync(
+        join(dir, "routines", "cau-sync.md"),
+        "---\nid: cau-sync\nenabled: true\nschedule: weekdays 09:00,10:00,11:00,12:00,13:00,14:00 Europe/Madrid\n---\nSync El Cau.\n",
+      );
+      const snap = buildWorkspaceConfigSnapshot(dir, { seq: 1, title: "El Llop settings" });
+      assert.equal(snap.routines.length, 1);
+      const r = snap.routines[0]!;
+      assert.ok(r.schedule && Array.from(r.schedule).length <= 60, `got schedule "${r.schedule}"`);
+      assert.equal(r.spec, undefined);
+
+      // Editing the prompt from the card without spec preserves the multi-time schedule on disk
+      const env = buildBotConfigEnvelope(snap, { isOpening: true });
+      assert.equal(env.payload.routines.length, 1);
+      const updated = await applyBotConfigAction(
+        dir,
+        snap,
+        { action: "update_routine", seq: 1, id: "cau-sync", baseRev: r.rev!, prompt: "Sync El Cau v2." },
+      );
+      assert.equal(updated.routines[0]!.schedule, r.schedule);
+      const rawAfter = readFileSync(join(dir, "routines", "cau-sync.md"), "utf8");
+      assert.match(rawAfter, /schedule: weekdays 09:00,10:00,11:00,12:00,13:00,14:00 Europe\/Madrid/);
+      assert.match(rawAfter, /Sync El Cau v2\./);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

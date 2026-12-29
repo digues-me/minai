@@ -21,6 +21,8 @@ import {
   formatRoutineSchedule,
   loadRoutines,
   parseRoutineSchedule,
+  validateRoutineScheduleSpec,
+  writeRoutineFile,
 } from "../src/modules/routines.ts";
 import { defineTool } from "@earendil-works/pi-durable";
 import { obj } from "@earendil-works/pi-schema";
@@ -604,6 +606,143 @@ describe("Personal agent modules (identity, memory, skills, routines)", () => {
         assert.equal(schedulesState.routines.broken_job.failStreak, 0);
       } finally {
         await stop();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("parses, formats, round-trips, and schedules multi-time daily and weekdays routines", () => {
+    const parsed = parseRoutineSchedule("daily 21:00, 09:00, 14:30, 09:00 Europe/Madrid", undefined, "UTC");
+    assert.equal(parsed.schedule.kind, "daily");
+    assert.equal(parsed.schedule.hour, 9);
+    assert.equal(parsed.schedule.minute, 0);
+    assert.deepEqual(parsed.schedule.times, [
+      { hour: 9, minute: 0 },
+      { hour: 14, minute: 30 },
+      { hour: 21, minute: 0 },
+    ]);
+    assert.equal(parsed.intervalMinutes, 480);
+    assert.equal(formatRoutineSchedule(parsed), "Daily 09:00, 14:30, 21:00 (Europe/Madrid)");
+
+    // 2026-12-29 is a Tuesday (CET = UTC+1)
+    const afterMorning = Date.parse("2026-12-29T08:15:00Z"); // 09:15 CET -> next is 14:30 CET (13:30Z)
+    assert.equal(
+      new Date(computeNextRoutineAt(parsed.schedule, afterMorning)).toISOString(),
+      "2026-12-29T13:30:00.000Z",
+    );
+    const afterAfternoon = Date.parse("2026-12-29T14:00:00Z"); // 15:00 CET -> next is 21:00 CET (20:00Z)
+    assert.equal(
+      new Date(computeNextRoutineAt(parsed.schedule, afterAfternoon)).toISOString(),
+      "2026-12-29T20:00:00.000Z",
+    );
+    const afterEvening = Date.parse("2026-12-29T20:30:00Z"); // 21:30 CET -> next is next day 09:00 CET (08:00Z)
+    assert.equal(
+      new Date(computeNextRoutineAt(parsed.schedule, afterEvening)).toISOString(),
+      "2026-12-30T08:00:00.000Z",
+    );
+
+    // Roundtrip via writeRoutineFile -> loadRoutines
+    const dir = mkdtempSync(join(tmpdir(), "ask-bot-multidaily-"));
+    try {
+      writeRoutineFile(dir, {
+        id: "cau_sync",
+        enabled: true,
+        intervalMinutes: parsed.intervalMinutes,
+        schedule: parsed.schedule,
+        maxTurns: 4,
+        prompt: "Sync El Cau to GitHub if modified.",
+      });
+      const loaded = loadRoutines(dir, { defaultTz: "Europe/Madrid" });
+      assert.equal(loaded.length, 1);
+      assert.deepEqual(loaded[0]!.schedule, parsed.schedule);
+      assert.equal(formatRoutineSchedule(loaded[0]!), "Daily 09:00, 14:30, 21:00 (Europe/Madrid)");
+
+      // validateRoutineScheduleSpec accepts multi-time specs
+      const validated = validateRoutineScheduleSpec({
+        kind: "daily",
+        days: "weekdays",
+        hour: 9,
+        minute: 0,
+        times: [
+          { hour: 18, minute: 0 },
+          { hour: 8, minute: 30 },
+        ],
+        tz: "Europe/Madrid",
+      });
+      assert.deepEqual(validated, {
+        kind: "daily",
+        days: "weekdays",
+        hour: 8,
+        minute: 30,
+        times: [
+          { hour: 8, minute: 30 },
+          { hour: 18, minute: 0 },
+        ],
+        tz: "Europe/Madrid",
+      });
+      // validateRoutineScheduleSpec rejects times closer than 15m (including wrap-around midnight)
+      assert.equal(
+        validateRoutineScheduleSpec({
+          kind: "daily",
+          days: "all",
+          hour: 9,
+          minute: 0,
+          times: [
+            { hour: 9, minute: 0 },
+            { hour: 9, minute: 10 },
+          ],
+          tz: "Europe/Madrid",
+        }),
+        null,
+      );
+      assert.equal(
+        validateRoutineScheduleSpec({
+          kind: "daily",
+          days: "all",
+          hour: 0,
+          minute: 5,
+          times: [
+            { hour: 23, minute: 55 },
+            { hour: 0, minute: 5 },
+          ],
+          tz: "Europe/Madrid",
+        }),
+        null,
+      );
+
+      // parseRoutineSchedule falls back to interval when daily times are < 15m apart
+      const tooClose = parseRoutineSchedule("daily 09:00,09:01 Europe/Madrid", 60, "UTC");
+      assert.equal(tooClose.schedule.kind, "every");
+
+      // formatRoutineSchedule stays within 60 chars even with many times + long timezone
+      const manyTimes = parseRoutineSchedule(
+        "weekdays 09:00,10:00,11:00,12:00,13:00,14:00 America/Argentina/Buenos_Aires",
+        undefined,
+        "UTC",
+      );
+      const formattedMany = formatRoutineSchedule(manyTimes);
+      assert.ok(Array.from(formattedMany).length <= 60, `expected <= 60 chars, got "${formattedMany}"`);
+      assert.match(formattedMany, /^Weekdays 09:00 \+5 /);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("removes misleading 'Requires user confirmation' phrasing from routine and memory tool descriptions", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ask-bot-tooldesc-"));
+    try {
+      const routinesMod = createRoutinesModule(dir);
+      const memoryMod = createMemoryModule(dir);
+      for (const tool of [
+        ...(routinesMod.extension.tools ?? []),
+        ...(memoryMod.extension.tools ?? []),
+      ]) {
+        assert.doesNotMatch(
+          tool.description,
+          /requires (?:explicit )?(?:user|owner) (?:confirmation|approval)|enabling requires confirmation/i,
+          `Tool ${tool.name} description should not tell the model to ask confirmation first`,
+        );
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
