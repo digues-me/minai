@@ -239,6 +239,7 @@ export class DeltaChatTransport implements BotMessenger {
   readonly #burstTimers = new Map<number, NodeJS.Timeout[]>();
   readonly #avatarSentChats = new Set<number>();
   readonly #avatarRevByChat = new Map<number, number>();
+  #resolvedAvatarPack: { path: string; rev: number } | null | undefined = undefined;
   readonly #pendingDownloadMsgs = new Map<number, number>();
   readonly #processedMsgIds = new Set<number>();
   readonly #chatQueue = new Map<number, Promise<void>>();
@@ -583,6 +584,9 @@ export class DeltaChatTransport implements BotMessenger {
   }
 
   #resolveAvatarPack(): { path: string; rev: number } | undefined {
+    if (this.#resolvedAvatarPack !== undefined) {
+      return this.#resolvedAvatarPack ?? undefined;
+    }
     const candidates = [this.#config.avatarPackPath, this.#cachedAvatarPackPath].filter(
       (p): p is string => Boolean(p && existsSync(p)),
     );
@@ -594,6 +598,7 @@ export class DeltaChatTransport implements BotMessenger {
         best = { path: candidate, rev: validated.rev };
       }
     }
+    this.#resolvedAvatarPack = best ?? null;
     return best;
   }
 
@@ -606,16 +611,19 @@ export class DeltaChatTransport implements BotMessenger {
     if (!pack) return;
     const chatIds = new Set<number>([...this.#realtimeAnchorByChat.keys(), ...this.#avatarSentChats]);
     for (const chatId of chatIds) {
-      const sentRev = this.#avatarRevByChat.get(chatId) ?? 0;
-      if (pack.rev <= sentRev) continue;
-      try {
-        const msgId = await this.sendBotAvatarPack(chatId, pack.path);
-        if (msgId !== null) {
-          console.log(`[bot-avatar] auto-published rev ${pack.rev} to chat ${chatId} (msg ${msgId})`);
+      await this.#enqueueForChat(chatId, async () => {
+        try {
+          if (!(await this.#isAuthorizedSingleChat(chatId))) return;
+          const sentRev = this.#avatarRevByChat.get(chatId) ?? 0;
+          if (pack.rev <= sentRev) return;
+          const msgId = await this.sendBotAvatarPack(chatId, pack.path);
+          if (msgId !== null) {
+            console.log(`[bot-avatar] auto-published rev ${pack.rev} to chat ${chatId} (msg ${msgId})`);
+          }
+        } catch (err) {
+          console.error(`[bot-avatar] auto-publish failed for chat ${chatId}:`, err);
         }
-      } catch (err) {
-        console.error(`[bot-avatar] auto-publish failed for chat ${chatId}:`, err);
-      }
+      });
     }
   }
 
@@ -634,6 +642,7 @@ export class DeltaChatTransport implements BotMessenger {
         copyFileSync(filePath, tmp);
         renameSync(tmp, this.#cachedAvatarPackPath);
       }
+      this.#resolvedAvatarPack = undefined;
     } catch {
       // Best-effort avatar pack caching.
     }
