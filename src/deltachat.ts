@@ -238,6 +238,7 @@ export class DeltaChatTransport implements BotMessenger {
   readonly #refreshTimers = new Map<number, NodeJS.Timeout>();
   readonly #burstTimers = new Map<number, NodeJS.Timeout[]>();
   readonly #avatarSentChats = new Set<number>();
+  readonly #avatarRevByChat = new Map<number, number>();
   readonly #pendingDownloadMsgs = new Map<number, number>();
   readonly #processedMsgIds = new Set<number>();
   readonly #chatQueue = new Map<number, Promise<void>>();
@@ -259,12 +260,14 @@ export class DeltaChatTransport implements BotMessenger {
   #loadPersistedAnchors(): void {
     this.#realtimeAnchorByChat.clear();
     this.#avatarSentChats.clear();
+    this.#avatarRevByChat.clear();
     if (!existsSync(this.#anchorStatePath)) return;
     try {
       const raw = JSON.parse(readFileSync(this.#anchorStatePath, "utf8")) as {
         accountId?: number;
         anchors?: Record<string, number>;
         avatarSentChats?: number[];
+        avatarRevByChat?: Record<string, number>;
       };
       if (raw.accountId !== undefined && raw.accountId !== this.#accountId) {
         return;
@@ -282,6 +285,14 @@ export class DeltaChatTransport implements BotMessenger {
           if (Number.isInteger(id)) this.#avatarSentChats.add(id);
         }
       }
+      if (raw.avatarRevByChat && typeof raw.avatarRevByChat === "object") {
+        for (const [k, v] of Object.entries(raw.avatarRevByChat)) {
+          const chatId = Number(k);
+          if (Number.isInteger(chatId) && Number.isInteger(v) && v > 0) {
+            this.#avatarRevByChat.set(chatId, v);
+          }
+        }
+      }
     } catch {
       // Ignore corrupt anchor cache; a fresh channel will be created if needed.
     }
@@ -293,11 +304,20 @@ export class DeltaChatTransport implements BotMessenger {
       for (const [chatId, msgId] of this.#realtimeAnchorByChat) {
         anchors[String(chatId)] = msgId;
       }
+      const avatarRevByChat: Record<string, number> = {};
+      for (const [chatId, rev] of this.#avatarRevByChat) {
+        avatarRevByChat[String(chatId)] = rev;
+      }
       const tmp = `${this.#anchorStatePath}.tmp`;
       writeFileSync(
         tmp,
         JSON.stringify(
-          { accountId: this.#accountId, anchors, avatarSentChats: Array.from(this.#avatarSentChats) },
+          {
+            accountId: this.#accountId,
+            anchors,
+            avatarSentChats: Array.from(this.#avatarSentChats),
+            avatarRevByChat,
+          },
           null,
           2,
         ),
@@ -385,6 +405,7 @@ export class DeltaChatTransport implements BotMessenger {
     await this.#dc.rpc.startIo(this.#accountId);
     this.#loadPersistedAnchors();
     void this.#warmUpPersistedAnchors();
+    void this.#autoPublishUpdatedAvatarPacks();
 
     // Re-read status updates for all open cards BEFORE processing fresh text messages
     // and before resuming pi-durable, so offline answers are not cancelled by later texts.
@@ -561,12 +582,41 @@ export class DeltaChatTransport implements BotMessenger {
     );
   }
 
-  #resolveAvatarPackPath(): string | undefined {
-    if (existsSync(this.#cachedAvatarPackPath)) return this.#cachedAvatarPackPath;
-    if (this.#config.avatarPackPath && existsSync(this.#config.avatarPackPath)) {
-      return this.#config.avatarPackPath;
+  #resolveAvatarPack(): { path: string; rev: number } | undefined {
+    const candidates = [this.#config.avatarPackPath, this.#cachedAvatarPackPath].filter(
+      (p): p is string => Boolean(p && existsSync(p)),
+    );
+    let best: { path: string; rev: number } | undefined;
+    for (const candidate of candidates) {
+      const validated = validateBotAvatarXdcFile(candidate);
+      if (!validated.ok) continue;
+      if (!best || validated.rev > best.rev) {
+        best = { path: candidate, rev: validated.rev };
+      }
     }
-    return undefined;
+    return best;
+  }
+
+  #resolveAvatarPackPath(): string | undefined {
+    return this.#resolveAvatarPack()?.path;
+  }
+
+  async #autoPublishUpdatedAvatarPacks(): Promise<void> {
+    const pack = this.#resolveAvatarPack();
+    if (!pack) return;
+    const chatIds = new Set<number>([...this.#realtimeAnchorByChat.keys(), ...this.#avatarSentChats]);
+    for (const chatId of chatIds) {
+      const sentRev = this.#avatarRevByChat.get(chatId) ?? 0;
+      if (pack.rev <= sentRev) continue;
+      try {
+        const msgId = await this.sendBotAvatarPack(chatId, pack.path);
+        if (msgId !== null) {
+          console.log(`[bot-avatar] auto-published rev ${pack.rev} to chat ${chatId} (msg ${msgId})`);
+        }
+      } catch (err) {
+        console.error(`[bot-avatar] auto-publish failed for chat ${chatId}:`, err);
+      }
+    }
   }
 
   async sendBotAvatarPack(chatId: number, filePath: string): Promise<number | null> {
@@ -600,6 +650,7 @@ export class DeltaChatTransport implements BotMessenger {
     }
     // Keep the dedicated 3 KB `.presence.xdc` anchor separate from `.avatar.xdc` (large packs > 140 KB split into two topics).
     this.#avatarSentChats.add(chatId);
+    this.#avatarRevByChat.set(chatId, validated.rev);
     this.#persistAnchors();
     return msgId;
   }
