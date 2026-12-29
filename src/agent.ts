@@ -81,6 +81,7 @@ import {
   type BotConfigSnapshot,
 } from "./bot-config.ts";
 import { classifyToolCategory, createTaskNarrator, initialTaskPhrases, type TaskNarrator } from "./narrator.ts";
+import { formatBotDiagnostics } from "./diagnostics.ts";
 import { normalizeChatTypography, stylePrefersNoTrailingPeriods } from "./typography.ts";
 import {
   computeNextRoutineAt,
@@ -1046,6 +1047,10 @@ function buildAgentSlashCommands(
       description: "Restore bot presence, avatar, and settings",
     });
   }
+  commands.push({
+    name: "status",
+    description: "Show deployed version, model, loaded rules, style, and skills",
+  });
   commands.push({
     name: "stop",
     description: "Stop a running background task",
@@ -2693,12 +2698,35 @@ export class AskBotAgent {
     const hasUpdateWorkspaceDocTool =
       options.tools.some((t) => t.tool.name === "update_workspace_doc") ||
       modules.some((m) => "update_workspace_doc" in m.policies);
+    const botDiagnosticsTool = defineTool({
+      name: "bot_diagnostics",
+      description:
+        "Inspect the bot's real live runtime state: deployed commit, active model, loaded system/owner rules, STYLE.md, MEMORY.md, installed skills, and active background tasks. Call this instead of guessing when asked what version or rules are active.",
+      parameters: obj({}),
+      replay: "safe",
+      execute: async (_args, api, ctx) => {
+        const state = await getHarness().snapshot(BotStateDoc, ctx);
+        const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
+        const activeTasksCount = Object.values(state?.tasksById ?? {}).filter(
+          (t) => (chatId === undefined || t.chatId === chatId) && !TERMINAL_TASK_STATES.has(t.state),
+        ).length;
+        const summary = formatBotDiagnostics({
+          workspaceDir: options.workspaceDir,
+          activeModel: state?.activeModel ?? options.model,
+          activeTasksCount,
+          hasIdentityModule: modules.some((m) => m.name === "identity"),
+        });
+        return { output: [{ type: "text", text: summary }] };
+      },
+    });
+
     const builtInTools = [
       askUserTool,
       spawnTaskTool,
       taskStatusTool,
       taskSteerTool,
       taskStopTool,
+      botDiagnosticsTool,
       ...(hasSetBotAvatarTool ? [] : [setBotAvatarPackTool]),
       ...(hasSetBotNameTool ? [] : [setBotNameTool]),
       ...(hasOpenBotConfigTool || !options.workspaceDir ? [] : [openBotConfigTool]),
@@ -2710,6 +2738,7 @@ export class AskBotAgent {
     policyByTool.set("task_status", { risk: "read" });
     policyByTool.set("task_steer", { risk: "read" });
     policyByTool.set("task_stop", { risk: "read" });
+    policyByTool.set("bot_diagnostics", { risk: "read" });
     if (!hasSetBotNameTool) {
       policyByTool.set("set_bot_name", { risk: "read" });
     }
@@ -4507,6 +4536,21 @@ export class AskBotAgent {
   ): Promise<void> {
     const trimmedRaw = text.trim();
     const trimmedCmd = trimmedRaw.toLowerCase();
+
+    if (trimmedCmd === "/status") {
+      const state = await this.#harness.snapshot(BotStateDoc, context);
+      const activeTasksCount = Object.values(state?.tasksById ?? {}).filter(
+        (t) => t.chatId === chatId && !TERMINAL_TASK_STATES.has(t.state),
+      ).length;
+      const summary = formatBotDiagnostics({
+        workspaceDir: this.#workspaceDir,
+        activeModel: state?.activeModel ?? this.#model,
+        activeTasksCount,
+        hasIdentityModule: this.#modules.some((m) => m.name === "identity"),
+      });
+      await this.#messenger.sendText(chatId, summary);
+      return;
+    }
 
     if (trimmedCmd === "/stop" || trimmedCmd.startsWith("/stop ")) {
       const arg = trimmedRaw.slice("/stop".length).trim();
