@@ -92,6 +92,32 @@ import { parseVoiceReplyMode, type SpeechClient, type VoiceReplyMode } from "./s
 import type { BotModule, BotModuleRuntime } from "./modules/types.ts";
 import type { RegisteredBotTool, ToolPolicyMeta } from "./tools.ts";
 
+export const CONFIRM_TOOL_DESCRIPTION_HINT =
+  "Call directly to propose this action; an approval card opens automatically before anything runs. Never ask for permission first.";
+export const CONDITIONAL_CONFIRM_TOOL_DESCRIPTION_HINT =
+  "Call directly; if confirmation is needed, an approval card opens automatically before anything runs. Never ask for permission first.";
+const INTERACTIVE_THINKING_LEVEL = "low" as const;
+const ROUTINE_THINKING_LEVEL = "off" as const;
+
+export function annotateConfirmToolDescription<T extends ToolRegistration>(
+  tool: T,
+  policy: ToolPolicyMeta | undefined,
+): T {
+  if (!policy || (policy.risk !== "confirm" && !policy.resolveRisk)) {
+    return tool;
+  }
+  const hint = policy.resolveRisk
+    ? CONDITIONAL_CONFIRM_TOOL_DESCRIPTION_HINT
+    : CONFIRM_TOOL_DESCRIPTION_HINT;
+  const base = tool.description.trim();
+  if (base.includes(hint)) return tool;
+  const sep = base.length === 0 ? "" : /[.!?]$/.test(base) ? " " : ". ";
+  return {
+    ...tool,
+    description: `${base}${sep}${hint}`,
+  };
+}
+
 // --- Durable session document (stored in the same SQLite DB as pi-durable) ---
 
 export type StoredCard = {
@@ -245,7 +271,7 @@ const AskUserBatchItemSchema = obj({
   id: str({ description: "Unique question ID, 1-32 ASCII chars [A-Za-z0-9_-]" }),
   title: opt(str({ description: "Short step title (1-80 chars)" })),
   prompt: str({ description: "Question shown to the user (1-500 chars)" }),
-  details: opt(str({ description: "Optional extra context (1-500 chars)" })),
+  details: opt(str({ description: "Optional extra context (1-4000 chars)" })),
   selection: opt(union([lit("single"), lit("multiple")])),
   options: arr(AskUserOptionSchema, { description: "2 to 8 options" }),
   allowFreeText: opt(bool({ description: "Allow custom text reply (max 200 chars in batch)" })),
@@ -1586,7 +1612,7 @@ export class AskBotAgent {
     const askUserTool = defineTool({
       name: "ask_user",
       description:
-        "Send a native tappable question card to resolve a decision blocking progress: either 1 question (prompt + 2-8 short options) or a 2-4 question batch via questions[]. Use instead of ending a turn waiting for a reply in chat. Set allowFreeText: true unless closed. Keep option labels short; put detail in description. Do NOT use for ideas, suggestions, or informative lists where no action depends on a tap—reply in plain text instead. Never use for tool permission: call the tool directly and its approval card asks.",
+        "Send a native tappable question card to resolve a real choice between alternatives blocking progress: either 1 question (prompt + 2-8 short options) or a 2-4 question batch via questions[]. Use instead of ending a turn waiting for a reply in chat. Set allowFreeText: true unless closed. Keep option labels short; put detail in description. Do NOT use for ideas, suggestions, or informative lists where no action depends on a tap—reply in plain text instead. Never use for yes/no tool permission: call the tool directly and its approval card asks.",
       parameters: AskUserParams,
       replay: "safe",
       execute: async (args: Static<typeof AskUserParams>, api, ctx) => {
@@ -2032,7 +2058,7 @@ export class AskBotAgent {
     const updateWorkspaceDocTool = defineTool({
       name: "update_workspace_doc",
       description:
-        "Propose an update to SOUL.md or RULES.md in the bot workspace. Requires owner confirmation via an approval card.",
+        "Propose an update to SOUL.md or RULES.md in the bot workspace.",
       parameters: UpdateWorkspaceDocParams,
       execute: async (args: Static<typeof UpdateWorkspaceDocParams>) => {
         if (!options.workspaceDir) {
@@ -2145,9 +2171,15 @@ export class AskBotAgent {
           : undefined,
       { tag: false },
     );
+    const annotatedBuiltInTools = builtInTools.map((tool) =>
+      annotateConfirmToolDescription(tool, policyByTool.get(tool.name)),
+    );
+    const annotatedOptionTools = options.tools.map((t) =>
+      annotateConfirmToolDescription(t.tool, policyByTool.get(t.tool.name)),
+    );
     const coreExtension = defineExtension({
       name: "askbot.core",
-      tools: [...builtInTools, ...options.tools.map((t) => t.tool)],
+      tools: [...annotatedBuiltInTools, ...annotatedOptionTools],
       tasks: [DeliverReplyTask],
       sections: [
         ...(hasIdentityModule ? [] : [section("rules", () => rulesText, { tag: false })]),
@@ -2542,17 +2574,22 @@ export class AskBotAgent {
                   Array.from(rawCardTitle || call.name)
                     .slice(0, 80)
                     .join("") || call.name;
-                const isOverflow = codePointLength(safeDetails.trim()) > 500;
-                const detailsText = isOverflow
-                  ? "Full details in the message above."
-                  : safeDetails;
-
-                const built = buildOpenApprovalSnapshot({
+                let isOverflow = false;
+                let built = buildOpenApprovalSnapshot({
                   title: cardTitle,
                   prompt: safePrompt,
-                  details: detailsText,
+                  details: safeDetails,
                   ...(approvalScope ? { allowAlwaysLabel: "Always allow" } : {}),
                 });
+                if (!built.ok && built.reason === "details_too_long") {
+                  isOverflow = true;
+                  built = buildOpenApprovalSnapshot({
+                    title: cardTitle,
+                    prompt: safePrompt,
+                    details: "Full details in the message above.",
+                    ...(approvalScope ? { allowAlwaysLabel: "Always allow" } : {}),
+                  });
+                }
                 if (!built.ok) {
                   return { block: `Cannot build valid approval card: ${built.error}` };
                 }
@@ -2684,7 +2721,17 @@ export class AskBotAgent {
     const registry = createRegistry();
     registry.install(coreExtension);
     for (const mod of modules) {
-      registry.install(mod.extension);
+      const extTools = mod.extension.tools;
+      const annotatedExt =
+        extTools && extTools.length > 0
+          ? {
+              ...mod.extension,
+              tools: extTools.map((tool) =>
+                annotateConfirmToolDescription(tool, policyByTool.get(tool.name)),
+              ),
+            }
+          : mod.extension;
+      registry.install(annotatedExt);
     }
     // Policy gate MUST be installed last so no module hook can mutate approved arguments.
     registry.install(policyGateExtension);
@@ -3079,6 +3126,7 @@ export class AskBotAgent {
             ownership: { kind: "ownerless" },
             agent: {
               model: desiredModel,
+              thinkingLevel: ROUTINE_THINKING_LEVEL,
               maxTurns: effectiveMaxTurns,
               tools: { remove: this.#blockedToolsForAutomation },
             },
@@ -3096,6 +3144,7 @@ export class AskBotAgent {
         await conv.configure(
           {
             model: desiredModel,
+            thinkingLevel: ROUTINE_THINKING_LEVEL,
             maxTurns: effectiveMaxTurns,
             tools: { remove: this.#blockedToolsForAutomation },
           },
@@ -3198,6 +3247,7 @@ export class AskBotAgent {
         ownership: { kind: "ownerless" },
         agent: {
           model: activeModel,
+          thinkingLevel: INTERACTIVE_THINKING_LEVEL,
           maxTurns: this.#maxTurns,
         },
       },
@@ -3714,8 +3764,8 @@ export class AskBotAgent {
     });
     const desiredModel = picked.model ?? preferredModel;
     const convAgent = await conv.agent(context);
-    if (!sameModel(convAgent.model, desiredModel)) {
-      await conv.configure({ model: desiredModel }, context);
+    if (!sameModel(convAgent.model, desiredModel) || convAgent.thinkingLevel !== INTERACTIVE_THINKING_LEVEL) {
+      await conv.configure({ model: desiredModel, thinkingLevel: INTERACTIVE_THINKING_LEVEL }, context);
     }
 
     await this.#messenger.sendPresence?.(chatId, "thinking", "Thinking…", 10000);

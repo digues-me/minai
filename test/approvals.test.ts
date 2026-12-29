@@ -588,7 +588,7 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
         connectOnStart: false,
       });
 
-      const longBody = "A".repeat(520);
+      const longBody = "A".repeat(4100);
       const faux = fauxProvider();
       const models = createModels();
       models.setProvider(faux.provider);
@@ -644,7 +644,7 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
           options: ["approve"],
         });
 
-        // Card 2: mcp_call with >500 chars formatted cleanly
+        // Card 2: mcp_call with >4000 chars falls back to overflow message formatted cleanly
         await waitFor(() => messenger.cards.length === 2);
 
         assert.equal(messenger.texts.length, 1);

@@ -29,8 +29,8 @@ const FIXTURES_DIR = join(
 describe("ask v1 conformance fixtures", () => {
   const files = readdirSync(FIXTURES_DIR).filter((f) => f.endsWith(".json")).sort();
 
-  it("loads all 11 official fixtures", () => {
-    assert.equal(files.length, 11);
+  it("loads all 12 official fixtures", () => {
+    assert.equal(files.length, 12);
   });
 
   it("ships a valid webxdc-native v1 manifest using the `type` field", () => {
@@ -81,11 +81,18 @@ describe("ask v1 builder and validation hardening", () => {
     assert.notEqual(validateSnapshot(env.payload), null);
   });
 
-  it("rejects approval details longer than 500 code points without silent truncation", () => {
+  it("accepts long approval details up to 4000 code points inside the card and rejects > 4000 without silent truncation", () => {
+    const inside = buildOpenApprovalSnapshot({
+      title: "Update bot rules",
+      prompt: "Update RULES.md?",
+      details: "x".repeat(1500),
+    });
+    assert.equal(inside.ok, true);
+
     const res = buildOpenApprovalSnapshot({
       title: "Send mail",
       prompt: "Send this email?",
-      details: "x".repeat(501),
+      details: "x".repeat(4001),
     });
     assert.equal(res.ok, false);
     assert.equal(res.reason, "details_too_long");
