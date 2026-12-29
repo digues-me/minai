@@ -62,6 +62,11 @@ async function main(): Promise<void> {
     autoFallback,
   );
   const routineModel = parseModelRef(process.env.AI_ROUTINE_MODEL, modelPresets);
+  const narratorModel =
+    parseModelRef(process.env.AI_NARRATOR_MODEL, modelPresets) ?? {
+      provider: "openai-codex",
+      modelId: "gpt-6-luna",
+    };
 
   const localAiBaseUrl = process.env.LOCAL_AI_BASE_URL?.trim() || undefined;
   const localAiModelIds = Array.from(
@@ -210,6 +215,7 @@ async function main(): Promise<void> {
     modelPresets,
     fallbackModels,
     routineModel,
+    narratorModel,
     messenger: dc,
     tools,
     modules,

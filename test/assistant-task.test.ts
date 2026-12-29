@@ -1,0 +1,87 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  buildAssistantTaskEnvelope,
+  buildAssistantTaskSnapshot,
+  buildAssistantTaskTick,
+  getAssistantTaskXdcBuffer,
+  isIncomingTaskStopAction,
+} from "../src/assistant-task.ts";
+import { createTaskNarrator } from "../src/narrator.ts";
+
+describe("assistant-task v1 helpers", () => {
+  it("loads the vendored assistant-task-v1.task.xdc pack", () => {
+    const buf = getAssistantTaskXdcBuffer();
+    assert.ok(buf.byteLength > 500, "expected valid zip archive");
+    assert.equal(buf[0], 0x50);
+    assert.equal(buf[1], 0x4b);
+  });
+
+  it("builds valid snapshots and clears canStop/phrases on terminal states", () => {
+    const open = buildAssistantTaskSnapshot({
+      seq: 1,
+      state: "running",
+      title: "Revisar login webclient",
+      statusLine: "Obrint T3 Code",
+      phrases: ["ostres, ara em fa obrir el Chrome", "llegint logs"],
+      canStop: true,
+    });
+    assert.equal(open.v, 1);
+    assert.equal(open.canStop, true);
+    assert.equal(open.phrases?.length, 2);
+
+    const env = buildAssistantTaskEnvelope(open, { isOpening: true });
+    assert.equal(env.document, "Revisar login webclient");
+    assert.ok(env.summary.includes("Obrint T3 Code"));
+
+    const done = buildAssistantTaskSnapshot({
+      seq: 2,
+      state: "done",
+      title: "Revisar login webclient",
+      statusLine: "Fet",
+      phrases: ["should be dropped"],
+      canStop: true,
+    });
+    assert.equal(done.canStop, false);
+    assert.equal(done.phrases, undefined);
+  });
+
+  it("validates task_tick frames and incoming stop actions", () => {
+    const tick = buildAssistantTaskTick({
+      seq: 1,
+      phrases: ["frase 1", "frase 2"],
+    });
+    assert.ok(tick);
+    assert.equal(tick.t, "task_tick");
+    assert.deepEqual(tick.phrases, ["frase 1", "frase 2"]);
+    assert.equal(buildAssistantTaskTick({ seq: 1 }), null);
+
+    assert.equal(isIncomingTaskStopAction({ v: 1, action: "stop" }), true);
+    assert.equal(isIncomingTaskStopAction({ v: 1, action: "other" }), false);
+    assert.equal(isIncomingTaskStopAction(null), false);
+  });
+});
+
+describe("task narrator", () => {
+  it("falls back to sarcastic Catalan phrases when narrator model is unavailable and switches to serious on error/waiting", async () => {
+    const fakeModels = { getModel: () => undefined } as any;
+    const narrator = createTaskNarrator({
+      models: fakeModels,
+      narratorModel: { provider: "openai-codex", modelId: "gpt-6-luna" },
+    });
+
+    const batch = await narrator.generateBatch({
+      kind: "t3",
+      toolCategory: "t3",
+    });
+    assert.ok(batch.length >= 2);
+    assert.ok(batch.every((p) => p.length > 0 && p.length <= 160));
+
+    const serious = await narrator.generateBatch({
+      kind: "t3",
+      serious: true,
+      seriousReason: "waiting",
+    });
+    assert.ok(serious[0]?.includes("Esperant"));
+  });
+});

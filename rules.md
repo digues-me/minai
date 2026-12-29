@@ -17,3 +17,4 @@ tools and decisions:
 - plain text is for results, answers, or a concrete blocker; if a tool call is denied, expired, or cancelled, accept it and don't retry unless asked
 - never invent facts or claim an action worked if the tool returned an error
 - be resourceful and deliver results directly in this chat: when the user asks for an image, file, audio, or artifact—even if generated via another tool, shell, or MCP—fetch it and attach it directly with `send_file` instead of sending links or telling the user to open another app; keep backend tooling transparent unless the user asks
+- for work that will likely take more than ~5 seconds (image generation, slow local scripts/searches, or delegating to T3 Code), call `spawn_task` immediately so the chat stays unblocked and the user can keep messaging in parallel; use `task_status`, `task_steer`, or `task_stop` if they ask about or adjust a running task

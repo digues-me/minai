@@ -22,6 +22,12 @@ import {
   type AskSnapshot,
 } from "./ask.ts";
 import {
+  buildAssistantTaskEnvelope,
+  getAssistantTaskXdcBuffer,
+  type AssistantTaskSnapshot,
+  type AssistantTaskTick,
+} from "./assistant-task.ts";
+import {
   buildBotConfigEnvelope,
   getBotConfigXdcBuffer,
   type BotConfigSnapshot,
@@ -98,6 +104,14 @@ export interface BotMessenger {
   sendBotAvatarPack?(chatId: number, filePath: string): Promise<number | null>;
   sendBotConfigCard?(chatId: number, snapshot: BotConfigSnapshot): Promise<number>;
   sendBotConfigUpdate?(chatId: number, msgId: number, snapshot: BotConfigSnapshot): Promise<void>;
+  sendAssistantTaskCard?(chatId: number, taskId: string, snapshot: AssistantTaskSnapshot): Promise<number>;
+  sendAssistantTaskUpdate?(
+    chatId: number,
+    msgId: number,
+    snapshot: AssistantTaskSnapshot,
+    isOpening?: boolean,
+  ): Promise<void>;
+  sendAssistantTaskTick?(chatId: number, msgId: number, tick: AssistantTaskTick): Promise<void>;
   republishAnchors?(chatId: number): Promise<{ presenceMsgId: number; avatarMsgId: number | null }>;
   getDisplayName?(): Promise<string | null>;
   setDisplayName?(name: string): Promise<void>;
@@ -226,6 +240,7 @@ export class DeltaChatTransport implements BotMessenger {
   readonly #lastPresenceByChat = new Map<number, number>();
   readonly #lastPresenceKeyByChat = new Map<number, string>();
   readonly #presenceGenByChat = new Map<number, number>();
+  readonly #lastTaskTickFrameByMsgId = new Map<number, Uint8Array>();
   readonly #webxdcQueueByMsg = new Map<number, Promise<void>>();
   readonly #activePresenceByChat = new Map<
     number,
@@ -394,6 +409,12 @@ export class DeltaChatTransport implements BotMessenger {
       this.#enqueueWebxdcEvent(ev.msgId, ev.statusUpdateSerial, handlers);
     });
     events.on("WebxdcRealtimeAdvertisementReceived", (ev) => {
+      const taskFrame = this.#lastTaskTickFrameByMsgId.get(ev.msgId);
+      if (taskFrame) {
+        void this.#dc.rpc
+          .sendWebxdcRealtimeData(this.#accountId, ev.msgId, Array.from(taskFrame))
+          .catch(() => {});
+      }
       for (const [chatId, anchorMsgId] of this.#realtimeAnchorByChat) {
         if (anchorMsgId !== ev.msgId) continue;
         const active = this.#activePresenceByChat.get(chatId);
@@ -581,6 +602,59 @@ export class DeltaChatTransport implements BotMessenger {
       serialized,
       envelope.summary,
     );
+  }
+
+  async sendAssistantTaskCard(
+    chatId: number,
+    taskId: string,
+    snapshot: AssistantTaskSnapshot,
+  ): Promise<number> {
+    const safeId = taskId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48);
+    const xdcPath = join(this.#xdcDir, `${safeId}.task.xdc`);
+    writeFileSync(xdcPath, getAssistantTaskXdcBuffer());
+    const msgId = await this.#dc.rpc.sendMsg(this.#accountId, chatId, {
+      ...this.#emptyMessageData(),
+      file: xdcPath,
+      filename: `${safeId}.task.xdc`,
+    });
+    await this.sendAssistantTaskUpdate(chatId, msgId, snapshot, true);
+    return msgId;
+  }
+
+  async sendAssistantTaskUpdate(
+    _chatId: number,
+    msgId: number,
+    snapshot: AssistantTaskSnapshot,
+    isOpening = false,
+  ): Promise<void> {
+    const envelope = buildAssistantTaskEnvelope(snapshot, { isOpening });
+    const serialized = JSON.stringify(envelope);
+    const key = `${msgId}:${JSON.stringify(envelope.payload)}`;
+    this.#selfUpdatePayloads.set(key, (this.#selfUpdatePayloads.get(key) ?? 0) + 1);
+    await this.#dc.rpc.sendWebxdcStatusUpdate(
+      this.#accountId,
+      msgId,
+      serialized,
+      envelope.summary,
+    );
+  }
+
+  async sendAssistantTaskTick(_chatId: number, msgId: number, tick: AssistantTaskTick): Promise<void> {
+    try {
+      const frame = encodeControlFrame(this.#realtimeSid, this.#realtimeSeq++, tick);
+      this.#lastTaskTickFrameByMsgId.set(msgId, frame);
+      if (this.#lastTaskTickFrameByMsgId.size > 32) {
+        const oldest = this.#lastTaskTickFrameByMsgId.keys().next().value;
+        if (oldest !== undefined) this.#lastTaskTickFrameByMsgId.delete(oldest);
+      }
+      if (!this.#advertisedMsgIds.has(msgId)) {
+        await this.#dc.rpc.sendWebxdcRealtimeAdvertisement(this.#accountId, msgId);
+        this.#advertisedMsgIds.add(msgId);
+      }
+      await this.#dc.rpc.sendWebxdcRealtimeData(this.#accountId, msgId, Array.from(frame));
+    } catch {
+      // Best-effort ephemeral tick; persisted card snapshot stays intact.
+    }
   }
 
   #resolveAvatarPack(): { path: string; rev: number } | undefined {

@@ -5,6 +5,7 @@ import { isSymlinkPath } from "./modules/identity.ts";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
+import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { opencodeGoProvider } from "@earendil-works/pi-ai/providers/opencode-go";
 import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
 import {
@@ -50,6 +51,13 @@ import { join, resolve } from "node:path";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { AlwaysAllowStore, isAlwaysAllowSettingId } from "./approvals.ts";
 import {
+  buildAssistantTaskSnapshot,
+  buildAssistantTaskTick,
+  isIncomingTaskStopAction,
+  TERMINAL_TASK_STATES,
+  type AssistantTaskState,
+} from "./assistant-task.ts";
+import {
   buildOpenApprovalSnapshot,
   buildOpenBatchQuestionSnapshot,
   buildOpenQuestionSnapshot,
@@ -72,6 +80,7 @@ import {
   type BotConfigSetting,
   type BotConfigSnapshot,
 } from "./bot-config.ts";
+import { classifyToolCategory, createTaskNarrator, type TaskNarrator } from "./narrator.ts";
 import {
   computeNextRoutineAt,
   createEmptySchedulesState,
@@ -140,6 +149,18 @@ export type StoredConfigCard = {
   readonly snapshot: BotConfigSnapshot;
 };
 
+export type StoredBackgroundTask = {
+  readonly taskId: string;
+  readonly chatId: number;
+  readonly msgId?: number;
+  readonly childConversationId?: number;
+  readonly kind: "image" | "local" | "t3";
+  readonly title: string;
+  readonly state: AssistantTaskState;
+  readonly seq: number;
+  readonly createdAt: number;
+};
+
 export type RecentNotification = {
   readonly at: number;
   readonly source: string;
@@ -162,6 +183,9 @@ export type BotState = {
   cards: Record<string, StoredCard>;
   cardByMsgId: Record<string, string>;
   configCardsByMsgId: Record<string, StoredConfigCard>;
+  tasksById?: Record<string, StoredBackgroundTask>;
+  taskByMsgId?: Record<string, string>;
+  interactiveTaskConversations?: Record<string, boolean>;
   lastSerialByMsgId: Record<string, number>;
   deliveredAnswers: Record<string, boolean>;
   deliveredAnswerBubbles?: Record<string, number>;
@@ -187,6 +211,9 @@ export const BotStateDoc = defineDoc<BotState>({
     cards: {},
     cardByMsgId: {},
     configCardsByMsgId: {},
+    tasksById: {},
+    taskByMsgId: {},
+    interactiveTaskConversations: {},
     lastSerialByMsgId: {},
     deliveredAnswers: {},
     dailySpendBaseline: {},
@@ -225,6 +252,10 @@ const AUTOMATED_BLOCKED_TOOL_NAMES = new Set([
   "open_bot_config",
   "update_workspace_doc",
   "update_style",
+  "spawn_task",
+  "task_status",
+  "task_steer",
+  "task_stop",
 ]);
 
 const MAX_VOICE_DURATION_MS = 10 * 60 * 1000;
@@ -1098,6 +1129,7 @@ export function createConfiguredModels(cfg: ProviderConfig): MutableModels {
 
   models.setProvider(anthropicProvider());
   models.setProvider(openaiProvider());
+  models.setProvider(openaiCodexProvider());
   models.setProvider(googleProvider());
   models.setProvider(openrouterProvider());
   models.setProvider(createVisionOnlyOpenCodeGoProvider());
@@ -1264,6 +1296,8 @@ export interface AskBotOptions {
   readonly modelPresets?: readonly ModelPreset[];
   readonly fallbackModels?: readonly ModelRef[];
   readonly routineModel?: ModelRef;
+  readonly narratorModel?: ModelRef;
+  readonly narrator?: TaskNarrator;
   readonly messenger: BotMessenger;
   readonly tools: readonly RegisteredBotTool[];
   readonly modules?: readonly BotModule[];
@@ -1651,6 +1685,433 @@ export class AskBotAgent {
       },
       abort: (_task, runtime, ctx) =>
         runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx),
+    });
+
+    const narrator: TaskNarrator =
+      options.narrator ??
+      createTaskNarrator({
+        models: options.models,
+        narratorModel: options.narratorModel ?? { provider: "openai-codex", modelId: "gpt-6-luna" },
+      });
+
+    const narratorThrottleByTask = new Map<string, number>();
+    const narratorInFlight = new Set<string>();
+    const NARRATOR_THROTTLE_MS = 20_000;
+    const MAX_RETAINED_TERMINAL_TASKS = 30;
+
+    // Atomically claims a single terminal transition in BotStateDoc BEFORE sending over the network,
+    // so concurrent abort / run-end / slash-command / card-stop callers never publish conflicting or duplicate snapshots.
+    const finalizeTaskCard = async (
+      taskId: string,
+      terminalState: "done" | "stopped" | "failed",
+      statusLine: string,
+      ctx: Context,
+    ): Promise<void> => {
+      const harness = getHarness();
+      let claimed: { chatId: number; msgId?: number; snap: ReturnType<typeof buildAssistantTaskSnapshot> } | null = null;
+      await harness.commit(async (tx) => {
+        const doc = await tx.doc(BotStateDoc);
+        const cur = doc.tasksById?.[taskId];
+        if (!cur || TERMINAL_TASK_STATES.has(cur.state)) return;
+        const nextSeq = cur.seq + 1;
+        const snap = buildAssistantTaskSnapshot({
+          seq: nextSeq,
+          state: terminalState,
+          title: cur.title,
+          statusLine,
+          canStop: false,
+        });
+        if (!doc.tasksById) doc.tasksById = {};
+        doc.tasksById[taskId] = { ...cur, state: terminalState, seq: nextSeq };
+        if (cur.childConversationId !== undefined && doc.interactiveTaskConversations) {
+          delete doc.interactiveTaskConversations[String(cur.childConversationId)];
+        }
+        // Prune oldest terminal tasks so BotStateDoc stays bounded.
+        const terminalIds = Object.values(doc.tasksById)
+          .filter((t) => TERMINAL_TASK_STATES.has(t.state))
+          .sort((a, b) => b.createdAt - a.createdAt)
+          .slice(MAX_RETAINED_TERMINAL_TASKS)
+          .map((t) => t.taskId);
+        for (const oldId of terminalIds) {
+          const oldRec = doc.tasksById[oldId];
+          if (oldRec?.msgId !== undefined && doc.taskByMsgId) {
+            delete doc.taskByMsgId[String(oldRec.msgId)];
+          }
+          delete doc.tasksById[oldId];
+        }
+        claimed = { chatId: cur.chatId, msgId: cur.msgId, snap };
+      }, ctx);
+
+      narratorThrottleByTask.delete(taskId);
+      narratorInFlight.delete(taskId);
+
+      const toSend = claimed as {
+        chatId: number;
+        msgId?: number;
+        snap: ReturnType<typeof buildAssistantTaskSnapshot>;
+      } | null;
+      if (toSend?.msgId !== undefined) {
+        try {
+          await options.messenger.sendAssistantTaskUpdate?.(toSend.chatId, toSend.msgId, toSend.snap, false);
+        } catch {
+          // Best-effort delivery; durable terminal state is already claimed.
+        }
+      }
+    };
+
+    const BackgroundWorkTask = defineTask<
+      {
+        readonly chatId: number;
+        readonly kind: "image" | "local" | "t3";
+        readonly title: string;
+        readonly brief: string;
+      },
+      { readonly phase: "run" },
+      { readonly status: "done" | "stopped" | "failed" }
+    >({
+      name: "askbot.background-task",
+      version: 1,
+      initial: () => ({ phase: "run" }),
+      phases: {
+        run: async (task, runtime, ctx) => {
+          const harness = getHarness();
+          const taskId = String(runtime.taskId);
+          const stateBefore = await harness.snapshot(BotStateDoc, ctx);
+          const existingRec = stateBefore?.tasksById?.[taskId];
+          if (existingRec && TERMINAL_TASK_STATES.has(existingRec.state)) {
+            await runtime.commit(
+              () => ({ status: "terminal", outcome: { status: "completed", result: { status: "stopped" } } }),
+              ctx,
+            );
+            return;
+          }
+
+          // Publish opening card once per durable taskId (survives restarts without duplicate cards).
+          let msgId = existingRec?.msgId;
+          if (msgId === undefined && options.messenger.sendAssistantTaskCard) {
+            const initialSnap = buildAssistantTaskSnapshot({
+              seq: 1,
+              state: "running",
+              title: task.input.title,
+              statusLine: "En marxa…",
+              canStop: true,
+            });
+            msgId = await options.messenger.sendAssistantTaskCard(
+              task.input.chatId,
+              `t-${taskId}`,
+              initialSnap,
+            );
+          }
+
+          const preferredModel = stateBefore?.activeModel ?? options.model;
+          const picked = selectEffectiveModel({
+            preferred: preferredModel,
+            fallbackModels,
+            models: options.models,
+            cooldowns: stateBefore?.modelCooldowns,
+            nowMs: nowFn(),
+            allowAllCoolingFallback: true,
+          });
+          const desiredModel = picked.model ?? preferredModel;
+
+          let childConvId = existingRec?.childConversationId as ConversationId | undefined;
+          let childConv =
+            childConvId !== undefined ? await harness.conversation(childConvId, ctx) : undefined;
+          if (!childConv) {
+            childConv = await harness.createConversation(
+              {
+                ownership: { kind: "task", taskId: runtime.taskId },
+                agent: {
+                  model: desiredModel,
+                  thinkingLevel: INTERACTIVE_THINKING_LEVEL,
+                  maxTurns: Math.max(maxTurns, 16),
+                  tools: { remove: [spawnTaskTool, taskStatusTool, taskSteerTool, taskStopTool] },
+                },
+              },
+              ctx,
+            );
+            childConvId = childConv.id;
+          }
+
+          await harness.commit(async (tx) => {
+            const doc = await tx.doc(BotStateDoc);
+            if (!doc.tasksById) doc.tasksById = {};
+            const cur = doc.tasksById[taskId];
+            if (cur && TERMINAL_TASK_STATES.has(cur.state)) return;
+            doc.tasksById[taskId] = {
+              taskId,
+              chatId: task.input.chatId,
+              msgId: cur?.msgId ?? msgId,
+              childConversationId: cur?.childConversationId ?? childConv!.id,
+              kind: task.input.kind,
+              title: task.input.title,
+              state: cur?.state ?? "running",
+              seq: cur?.seq ?? 1,
+              createdAt: cur?.createdAt ?? nowFn(),
+            };
+            const finalMsgId = doc.tasksById[taskId]!.msgId;
+            if (finalMsgId !== undefined) {
+              if (!doc.taskByMsgId) doc.taskByMsgId = {};
+              doc.taskByMsgId[String(finalMsgId)] = taskId;
+            }
+            doc.chatByConversation[childConv!.id] = task.input.chatId;
+            if (!doc.interactiveTaskConversations) doc.interactiveTaskConversations = {};
+            doc.interactiveTaskConversations[String(childConv!.id)] = true;
+          }, ctx);
+
+          // Kick off initial narrated phrase batch over realtime (non-blocking, allowlisted metadata only).
+          const msgIdForTicks = (await harness.snapshot(BotStateDoc, ctx))?.tasksById?.[taskId]?.msgId;
+          if (msgIdForTicks !== undefined && !narratorInFlight.has(taskId)) {
+            narratorThrottleByTask.set(taskId, nowFn());
+            narratorInFlight.add(taskId);
+            void narrator
+              .generateBatch({ kind: task.input.kind, toolCategory: task.input.kind === "t3" ? "t3" : "general" })
+              .then((phrases) => {
+                const tick = buildAssistantTaskTick({ seq: 1, statusLine: phrases[0], phrases });
+                if (tick) {
+                  return options.messenger.sendAssistantTaskTick?.(task.input.chatId, msgIdForTicks, tick);
+                }
+                return undefined;
+              })
+              .catch(() => {})
+              .finally(() => {
+                narratorInFlight.delete(taskId);
+              });
+          }
+
+          const onAbort = () => {
+            void childConv?.abort(ctx).catch(() => {});
+          };
+          runtime.signal.addEventListener("abort", onAbort, { once: true });
+
+          try {
+            const clock = formatClockPrefix(nowFn(), timeZone);
+            const sub = await childConv.submit(
+              {
+                type: "input",
+                content: `${clock} [Background task (${task.input.kind}): ${task.input.title}]\n${task.input.brief}`,
+                requestId: `bgtask:${taskId}`,
+              },
+              ctx,
+            );
+            const settled = await sub.wait(ctx);
+            if (runtime.signal.aborted) {
+              // Abort handler owns finalizing the card and terminating the task.
+              return;
+            }
+            if (settled.status === "unanswered" && settled.reason === "aborted") {
+              await finalizeTaskCard(taskId, "stopped", "Aturada", ctx);
+              await runtime.commit(
+                () => ({ status: "terminal", outcome: { status: "completed", result: { status: "stopped" } } }),
+                ctx,
+              );
+              return;
+            }
+            if (settled.status === "unanswered") {
+              await finalizeTaskCard(taskId, "failed", "Ha fallat", ctx);
+              await runtime.commit(
+                () => ({ status: "terminal", outcome: { status: "completed", result: { status: "failed" } } }),
+                ctx,
+              );
+              return;
+            }
+            // Wait for DeliverReplyTask (afterRun) to deliver the result message before flipping card to Done.
+            await childConv.waitForIdle(ctx);
+            if (runtime.signal.aborted) return;
+            await finalizeTaskCard(taskId, "done", "Fet", ctx);
+            await runtime.commit(
+              () => ({ status: "terminal", outcome: { status: "completed", result: { status: "done" } } }),
+              ctx,
+            );
+          } catch {
+            if (runtime.signal.aborted) return;
+            await finalizeTaskCard(taskId, "failed", "Ha fallat", ctx);
+            await runtime.commit(
+              () => ({
+                status: "terminal",
+                outcome: { status: "completed", result: { status: "failed" } },
+              }),
+              ctx,
+            );
+          } finally {
+            runtime.signal.removeEventListener("abort", onAbort);
+          }
+        },
+      },
+      abort: async (_task, runtime, ctx) => {
+        const harness = getHarness();
+        const taskId = String(runtime.taskId);
+        const state = await harness.snapshot(BotStateDoc, ctx);
+        const childId = state?.tasksById?.[taskId]?.childConversationId as ConversationId | undefined;
+        if (childId !== undefined) {
+          const child = await harness.conversation(childId, ctx);
+          if (child) {
+            await child.abort(ctx).catch(() => {});
+          }
+        }
+        await finalizeTaskCard(taskId, "stopped", "Aturada", ctx);
+        await runtime.commit(
+          () => ({ status: "terminal", outcome: { status: "aborted" } }),
+          ctx,
+        );
+      },
+    });
+
+    const SpawnTaskParams = obj({
+      kind: union([lit("image"), lit("local"), lit("t3")], {
+        description: "Task category: 'image' for image generation, 'local' for slow shell/scripts/MCP, 't3' for T3 Code threads",
+      }),
+      title: str({ description: "Short 2-6 word title shown on the live task card (max 80 chars)" }),
+      brief: str({ description: "Self-contained instructions for the background subagent to complete and deliver the result" }),
+    });
+
+    const spawnTaskTool = defineTool({
+      name: "spawn_task",
+      description:
+        "Launch a durable background task (image generation, slow local script/search, or T3 Code thread) so the main chat stays free immediately. Returns { taskId } right away and publishes a live assistant-task card with a Stop button.",
+      parameters: SpawnTaskParams,
+      replay: "safe",
+      execute: async (args: Static<typeof SpawnTaskParams>, api, ctx) => {
+        const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
+        if (chatId === undefined) {
+          return { output: [{ type: "text", text: "No Delta Chat room bound to conversation" }], isError: true };
+        }
+        const harness = getHarness();
+        const cleanTitle = buildAssistantTaskSnapshot({
+          seq: 1,
+          state: "running",
+          title: args.title,
+        }).title;
+        // Keyed creation makes replay idempotent across restarts; BackgroundWorkTask owns card send.
+        const bgTaskId = await api.createTask(
+          BackgroundWorkTask,
+          {
+            chatId,
+            kind: args.kind,
+            title: cleanTitle,
+            brief: args.brief,
+          },
+          { ownership: { kind: "conversation" }, background: true, key: "bg" },
+          ctx,
+        );
+        const idStr = String(bgTaskId);
+        await harness.commit(async (tx) => {
+          const doc = await tx.doc(BotStateDoc);
+          if (!doc.tasksById) doc.tasksById = {};
+          const cur = doc.tasksById[idStr];
+          if (cur) return; // Never overwrite childConversationId, msgId, or terminal state.
+          doc.tasksById[idStr] = {
+            taskId: idStr,
+            chatId,
+            kind: args.kind,
+            title: cleanTitle,
+            state: "running",
+            seq: 1,
+            createdAt: nowFn(),
+          };
+        }, ctx);
+        return {
+          output: [
+            {
+              type: "text",
+              text: JSON.stringify({ taskId: idStr, status: "running", title: cleanTitle }),
+            },
+          ],
+        };
+      },
+    });
+
+    const TaskStatusParams = obj({
+      taskId: opt(str({ description: "Optional task ID; omit to list all active and recent background tasks" })),
+    });
+
+    const taskStatusTool = defineTool({
+      name: "task_status",
+      description: "Check active and recent background tasks for this chat.",
+      parameters: TaskStatusParams,
+      replay: "safe",
+      execute: async (args: Static<typeof TaskStatusParams>, api, ctx) => {
+        const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
+        if (chatId === undefined) {
+          return { output: [{ type: "text", text: "No Delta Chat room bound to conversation" }], isError: true };
+        }
+        const state = await getHarness().snapshot(BotStateDoc, ctx);
+        const all = Object.values(state?.tasksById ?? {})
+          .filter((t) => t.chatId === chatId)
+          .sort((a, b) => b.createdAt - a.createdAt);
+        const list = args.taskId ? all.filter((t) => t.taskId === args.taskId) : all.slice(0, 10);
+        return {
+          output: [{ type: "text", text: JSON.stringify(list) }],
+        };
+      },
+    });
+
+    const TaskSteerParams = obj({
+      taskId: str({ description: "Background task ID to steer" }),
+      message: str({ description: "Additional instruction or correction to inject into the running background task" }),
+    });
+
+    const taskSteerTool = defineTool({
+      name: "task_steer",
+      description: "Send a mid-task instruction or correction to a running background task.",
+      parameters: TaskSteerParams,
+      replay: "safe",
+      execute: async (args: Static<typeof TaskSteerParams>, api, ctx) => {
+        const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
+        if (chatId === undefined) {
+          return { output: [{ type: "text", text: "No Delta Chat room bound to conversation" }], isError: true };
+        }
+        const harness = getHarness();
+        const state = await harness.snapshot(BotStateDoc, ctx);
+        const rec = state?.tasksById?.[args.taskId];
+        if (!rec || rec.chatId !== chatId || TERMINAL_TASK_STATES.has(rec.state) || rec.childConversationId === undefined) {
+          return {
+            output: [{ type: "text", text: `Task "${args.taskId}" is not running in this chat.` }],
+            isError: true,
+          };
+        }
+        const child = await harness.conversation(rec.childConversationId as ConversationId, ctx);
+        if (!child) {
+          return {
+            output: [{ type: "text", text: `Child conversation for "${args.taskId}" not found.` }],
+            isError: true,
+          };
+        }
+        await child.submit({ type: "input", content: args.message, whenBusy: "steer" }, ctx);
+        return {
+          output: [{ type: "text", text: `Steered task "${rec.title}" (${rec.taskId}).` }],
+        };
+      },
+    });
+
+    const TaskStopParams = obj({
+      taskId: str({ description: "Background task ID to stop" }),
+    });
+
+    const taskStopTool = defineTool({
+      name: "task_stop",
+      description: "Stop a running background task and mark its live card as stopped.",
+      parameters: TaskStopParams,
+      replay: "safe",
+      execute: async (args: Static<typeof TaskStopParams>, api, ctx) => {
+        const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
+        if (chatId === undefined) {
+          return { output: [{ type: "text", text: "No Delta Chat room bound to conversation" }], isError: true };
+        }
+        const harness = getHarness();
+        const state = await harness.snapshot(BotStateDoc, ctx);
+        const rec = state?.tasksById?.[args.taskId];
+        if (!rec || rec.chatId !== chatId || TERMINAL_TASK_STATES.has(rec.state)) {
+          return {
+            output: [{ type: "text", text: `Task "${args.taskId}" is already finished or unknown in this chat.` }],
+          };
+        }
+        await harness.abortTask(Number(rec.taskId) as TaskId, ctx);
+        await finalizeTaskCard(rec.taskId, "stopped", "Aturada", ctx);
+        return {
+          output: [{ type: "text", text: `Stopped task "${rec.title}" (${rec.taskId}).` }],
+        };
+      },
     });
 
     // Built-in structured question tool (strictly kind: "question", single or 2..4 batch)
@@ -2151,6 +2612,10 @@ export class AskBotAgent {
       modules.some((m) => "update_workspace_doc" in m.policies);
     const builtInTools = [
       askUserTool,
+      spawnTaskTool,
+      taskStatusTool,
+      taskSteerTool,
+      taskStopTool,
       ...(hasSetBotAvatarTool ? [] : [setBotAvatarPackTool]),
       ...(hasSetBotNameTool ? [] : [setBotNameTool]),
       ...(hasOpenBotConfigTool || !options.workspaceDir ? [] : [openBotConfigTool]),
@@ -2158,6 +2623,10 @@ export class AskBotAgent {
       ...(hasSetModelTool ? [] : [setModelTool]),
       ...(hasUpdateWorkspaceDocTool || !options.workspaceDir ? [] : [updateWorkspaceDocTool]),
     ];
+    policyByTool.set("spawn_task", { risk: "read" });
+    policyByTool.set("task_status", { risk: "read" });
+    policyByTool.set("task_steer", { risk: "read" });
+    policyByTool.set("task_stop", { risk: "read" });
     if (!hasSetBotNameTool) {
       policyByTool.set("set_bot_name", { risk: "read" });
     }
@@ -2229,12 +2698,33 @@ export class AskBotAgent {
     const annotatedOptionTools = options.tools.map((t) =>
       annotateConfirmToolDescription(t.tool, policyByTool.get(t.tool.name)),
     );
+    const activeTasksSection = section(
+      "active_tasks",
+      async (input, ctx) => {
+        const state = await getHarness().snapshot(BotStateDoc, ctx);
+        const chatId = state?.chatByConversation[input.conversationId];
+        if (chatId === undefined || state?.chats[String(chatId)] !== input.conversationId) {
+          return undefined;
+        }
+        const running = Object.values(state?.tasksById ?? {})
+          .filter((t) => t.chatId === chatId && !TERMINAL_TASK_STATES.has(t.state))
+          .sort((a, b) => a.createdAt - b.createdAt);
+        if (running.length === 0) return undefined;
+        const lines = running.map((t, i) => `- #${i + 1} [${t.taskId}] (${t.kind}, ${t.state}): ${t.title}`);
+        return [
+          "Active background tasks in this chat (user can keep chatting freely; use task_status / task_steer / task_stop if asked):",
+          ...lines,
+        ].join("\n");
+      },
+      { tag: false },
+    );
     const coreExtension = defineExtension({
       name: "askbot.core",
       tools: [...annotatedBuiltInTools, ...annotatedOptionTools],
-      tasks: [DeliverReplyTask],
+      tasks: [DeliverReplyTask, BackgroundWorkTask],
       sections: [
         ...(hasIdentityModule ? [] : [section("rules", () => rulesText, { tag: false })]),
+        activeTasksSection,
         recentNotificationsSection,
         attachmentsSection,
       ],
@@ -2541,7 +3031,8 @@ export class AskBotAgent {
               return { block: "Daily spend limit reached" };
             }
             const isInteractiveConv =
-              activeChatId !== undefined && docSnapForCost?.chats[String(activeChatId)] === api.conversationId;
+              (activeChatId !== undefined && docSnapForCost?.chats[String(activeChatId)] === api.conversationId) ||
+              Boolean(docSnapForCost?.interactiveTaskConversations?.[String(api.conversationId)]);
             if (!isInteractiveConv && (docSnapForCost?.backgroundSpendByDay?.[day] ?? 0) >= maxBackgroundCostUsd) {
               return { block: "Daily background spend limit reached" };
             }
@@ -2583,13 +3074,56 @@ export class AskBotAgent {
             );
             if (risk === "read") {
               if (activeChatId !== undefined) {
-                const kind = call.name.includes("search") ? "searching" : "working";
-                await options.messenger.sendPresence?.(
-                  activeChatId,
-                  kind,
-                  kind === "searching" ? "Searching…" : "Working…",
-                  10000,
+                const bgTask = Object.values(docSnapForCost?.tasksById ?? {}).find(
+                  (t) => t.childConversationId === api.conversationId && !TERMINAL_TASK_STATES.has(t.state),
                 );
+                if (bgTask && bgTask.msgId !== undefined) {
+                  const prevAt = narratorThrottleByTask.get(bgTask.taskId) ?? 0;
+                  const now = api.now();
+                  const shouldNarrate =
+                    !narratorInFlight.has(bgTask.taskId) && now - prevAt >= NARRATOR_THROTTLE_MS;
+                  if (shouldNarrate) {
+                    narratorThrottleByTask.set(bgTask.taskId, now);
+                    narratorInFlight.add(bgTask.taskId);
+                    const msgIdForTick = bgTask.msgId;
+                    const seqForTick = bgTask.seq;
+                    const isWaitingTool = call.name === "ask_user";
+                    void narrator
+                      .generateBatch({
+                        kind: bgTask.kind,
+                        toolCategory: classifyToolCategory(call.name),
+                        serious: isWaitingTool,
+                        seriousReason: isWaitingTool ? "waiting" : undefined,
+                      })
+                      .then((phrases) => {
+                        const tick = buildAssistantTaskTick({
+                          seq: seqForTick,
+                          statusLine: phrases[0],
+                          phrases,
+                        });
+                        if (tick) {
+                          return options.messenger.sendAssistantTaskTick?.(
+                            activeChatId,
+                            msgIdForTick,
+                            tick,
+                          );
+                        }
+                        return undefined;
+                      })
+                      .catch(() => {})
+                      .finally(() => {
+                        narratorInFlight.delete(bgTask.taskId);
+                      });
+                  }
+                } else {
+                  const kind = call.name.includes("search") ? "searching" : "working";
+                  await options.messenger.sendPresence?.(
+                    activeChatId,
+                    kind,
+                    kind === "searching" ? "Searching…" : "Working…",
+                    10000,
+                  );
+                }
               }
               return undefined;
             }
@@ -2820,6 +3354,7 @@ export class AskBotAgent {
         }),
         settings: {
           toolExecution: "sequential",
+          followUpMode: "all",
           compaction: {
             enabled: true,
             keepRecentTokens: compactKeepRecentTokens,
@@ -3287,6 +3822,14 @@ export class AskBotAgent {
         msgId: cfg.msgId,
         chatId: cfg.chatId,
         lastSerial: state.lastSerialByMsgId[String(cfg.msgId)] ?? 0,
+      });
+    }
+    for (const task of Object.values(state.tasksById ?? {})) {
+      if (task.msgId === undefined || TERMINAL_TASK_STATES.has(task.state)) continue;
+      out.push({
+        msgId: task.msgId,
+        chatId: task.chatId,
+        lastSerial: state.lastSerialByMsgId[String(task.msgId)] ?? 0,
       });
     }
     return out;
@@ -3849,6 +4392,56 @@ export class AskBotAgent {
     const trimmedRaw = text.trim();
     const trimmedCmd = trimmedRaw.toLowerCase();
 
+    if (trimmedCmd === "/stop" || trimmedCmd.startsWith("/stop ")) {
+      const arg = trimmedRaw.slice("/stop".length).trim();
+      const state = await this.#harness.snapshot(BotStateDoc, context);
+      const running = Object.values(state?.tasksById ?? {})
+        .filter((t) => t.chatId === chatId && !TERMINAL_TASK_STATES.has(t.state))
+        .sort((a, b) => b.createdAt - a.createdAt);
+      if (running.length === 0) {
+        await this.#messenger.sendText(chatId, "No hi ha cap tasca en segon pla en marxa.");
+        return;
+      }
+      let target = running[0]!;
+      if (arg) {
+        const idx = Number(arg.replace(/^#/, ""));
+        if (Number.isInteger(idx) && idx >= 1 && idx <= running.length) {
+          target = running[running.length - idx]!;
+        } else {
+          const found = running.find((t) => t.taskId === arg);
+          if (!found) {
+            await this.#messenger.sendText(chatId, `No he trobat cap tasca activa "${arg}".`);
+            return;
+          }
+          target = found;
+        }
+      }
+      let claimedSnap: ReturnType<typeof buildAssistantTaskSnapshot> | null = null;
+      await this.#harness.commit(async (tx) => {
+        const doc = await tx.doc(BotStateDoc);
+        const cur = doc.tasksById?.[target.taskId];
+        if (!cur || TERMINAL_TASK_STATES.has(cur.state)) return;
+        const nextSeq = cur.seq + 1;
+        doc.tasksById![target.taskId] = { ...cur, state: "stopped", seq: nextSeq };
+        if (cur.childConversationId !== undefined && doc.interactiveTaskConversations) {
+          delete doc.interactiveTaskConversations[String(cur.childConversationId)];
+        }
+        claimedSnap = buildAssistantTaskSnapshot({
+          seq: nextSeq,
+          state: "stopped",
+          title: cur.title,
+          statusLine: "Aturada",
+          canStop: false,
+        });
+      }, context);
+      await this.#harness.abortTask(Number(target.taskId) as TaskId, context);
+      if (claimedSnap && target.msgId !== undefined) {
+        await this.#messenger.sendAssistantTaskUpdate?.(chatId, target.msgId, claimedSnap, false).catch(() => {});
+      }
+      await this.#messenger.sendText(chatId, `Aturada: ${target.title}`);
+      return;
+    }
+
     if (trimmedCmd === "/model" || trimmedCmd.startsWith("/model ")) {
       const arg = trimmedRaw.slice("/model".length).trim();
       const state = await this.#harness.snapshot(BotStateDoc, context);
@@ -4123,6 +4716,55 @@ export class AskBotAgent {
   ): Promise<"delivered" | "ignored" | "duplicate" | "closed"> {
     const state = await this.#harness.snapshot(BotStateDoc, context);
     if (!state) return "ignored";
+
+    const bgTaskId = state.taskByMsgId?.[String(msgId)];
+    if (bgTaskId) {
+      const taskRec = state.tasksById?.[bgTaskId];
+      if (!taskRec || taskRec.chatId !== chatId || TERMINAL_TASK_STATES.has(taskRec.state)) {
+        return "ignored";
+      }
+      const prevSerial = state.lastSerialByMsgId[String(msgId)] ?? 0;
+      if (serial <= prevSerial) return "ignored";
+      const commitTaskSerial = async (): Promise<void> => {
+        await this.#harness.commit(async (tx) => {
+          const doc = await tx.doc(BotStateDoc);
+          if ((doc.lastSerialByMsgId[String(msgId)] ?? 0) < serial) {
+            doc.lastSerialByMsgId[String(msgId)] = serial;
+          }
+        }, context);
+      };
+      if (!isIncomingTaskStopAction(payload)) {
+        await commitTaskSerial();
+        return "ignored";
+      }
+      let claimedSnap: ReturnType<typeof buildAssistantTaskSnapshot> | null = null;
+      await this.#harness.commit(async (tx) => {
+        const doc = await tx.doc(BotStateDoc);
+        const cur = doc.tasksById?.[bgTaskId];
+        if (cur && !TERMINAL_TASK_STATES.has(cur.state)) {
+          const nextSeq = cur.seq + 1;
+          doc.tasksById![bgTaskId] = { ...cur, state: "stopped", seq: nextSeq };
+          if (cur.childConversationId !== undefined && doc.interactiveTaskConversations) {
+            delete doc.interactiveTaskConversations[String(cur.childConversationId)];
+          }
+          claimedSnap = buildAssistantTaskSnapshot({
+            seq: nextSeq,
+            state: "stopped",
+            title: cur.title,
+            statusLine: "Aturada",
+            canStop: false,
+          });
+        }
+        if ((doc.lastSerialByMsgId[String(msgId)] ?? 0) < serial) {
+          doc.lastSerialByMsgId[String(msgId)] = serial;
+        }
+      }, context);
+      await this.#harness.abortTask(Number(taskRec.taskId) as TaskId, context);
+      if (claimedSnap) {
+        await this.#messenger.sendAssistantTaskUpdate?.(chatId, msgId, claimedSnap, false).catch(() => {});
+      }
+      return "delivered";
+    }
 
     const configCard = state.configCardsByMsgId?.[String(msgId)];
     if (configCard && configCard.chatId === chatId && configCard.snapshot.state === "open") {
