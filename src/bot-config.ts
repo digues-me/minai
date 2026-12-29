@@ -3,6 +3,12 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  isSymlinkPath,
+  MAX_STYLE_BYTES,
+  MAX_STYLE_CHARS,
+  validateStyleContent,
+} from "./modules/identity.ts";
+import {
   computeRoutineRev,
   deleteRoutineFile,
   formatRoutineSchedule,
@@ -113,9 +119,16 @@ export type BotConfigAction =
   | { readonly action: "set_setting"; readonly seq: number; readonly id: string; readonly value: boolean | string }
   | { readonly action: "close"; readonly seq: number };
 
-const ALLOWED_DOCS: ReadonlyArray<{ readonly id: string; readonly name: string; readonly file: string; readonly editable: boolean }> = [
+const ALLOWED_DOCS: ReadonlyArray<{
+  readonly id: string;
+  readonly name: string;
+  readonly file: string;
+  readonly editable: boolean;
+  readonly maxChars?: number;
+  readonly maxBytes?: number;
+}> = [
   { id: "soul", name: "SOUL.md", file: "SOUL.md", editable: true },
-  { id: "rules", name: "RULES.md", file: "RULES.md", editable: true },
+  { id: "style", name: "STYLE.md", file: "STYLE.md", editable: true, maxChars: MAX_STYLE_CHARS, maxBytes: MAX_STYLE_BYTES },
   { id: "memory", name: "MEMORY.md", file: "MEMORY.md", editable: true },
 ];
 
@@ -398,13 +411,16 @@ export function buildWorkspaceConfigSnapshot(
   const rawDocs: BotConfigDocument[] = [];
   for (const spec of ALLOWED_DOCS) {
     const filePath = join(workspaceDir, spec.file);
-    const raw = existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
+    const symlink = isSymlinkPath(filePath);
+    const raw = !symlink && existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
     const normalized = raw.replace(/\r\n?/g, "\n").replace(CTRL_MULTI_RE, "").replace(BIDI_RE, "");
     const cps = Array.from(normalized);
-    const fitsLimit = cps.length <= MAX_DOC_CONTENT_CODE_POINTS && normalized === raw.replace(/\r\n?/g, "\n");
-    const content = cps.length <= MAX_DOC_CONTENT_CODE_POINTS
+    const maxChars = spec.maxChars ?? MAX_DOC_CONTENT_CODE_POINTS;
+    const fitsBytes = spec.maxBytes === undefined || Buffer.byteLength(normalized, "utf8") <= spec.maxBytes;
+    const fitsLimit = !symlink && cps.length <= maxChars && fitsBytes && normalized === raw.replace(/\r\n?/g, "\n");
+    const content = cps.length <= maxChars
       ? normalized
-      : cps.slice(0, MAX_DOC_CONTENT_CODE_POINTS).join("");
+      : cps.slice(0, maxChars).join("");
     rawDocs.push({
       id: spec.id,
       name: spec.name,
@@ -673,7 +689,29 @@ export async function applyBotConfigAction(
         routineStates: currentRoutineStates(),
       });
     }
+    if (!spec.editable) {
+      return buildWorkspaceConfigSnapshot(workspaceDir, {
+        seq: nextSeq,
+        title: current.title,
+        notice: `${spec.name} is read-only.`,
+        settings: currentSettings(),
+        permissions: currentPermissions(),
+        commands: currentCommands(),
+        routineStates: currentRoutineStates(),
+      });
+    }
     const filePath = join(workspaceDir, spec.file);
+    if (isSymlinkPath(filePath)) {
+      return buildWorkspaceConfigSnapshot(workspaceDir, {
+        seq: nextSeq,
+        title: current.title,
+        notice: `Refused to write ${spec.name} through a symbolic link.`,
+        settings: currentSettings(),
+        permissions: currentPermissions(),
+        commands: currentCommands(),
+        routineStates: currentRoutineStates(),
+      });
+    }
     const onDisk = existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
     const currentRev = computeRev(onDisk);
     if (currentRev !== action.baseRev) {
@@ -687,8 +725,24 @@ export async function applyBotConfigAction(
         routineStates: currentRoutineStates(),
       });
     }
+    let contentToWrite = action.content;
+    if (spec.id === "style") {
+      const checked = validateStyleContent(action.content, { allowEmpty: true });
+      if (!checked.ok) {
+        return buildWorkspaceConfigSnapshot(workspaceDir, {
+          seq: nextSeq,
+          title: current.title,
+          notice: checked.error,
+          settings: currentSettings(),
+          permissions: currentPermissions(),
+          commands: currentCommands(),
+          routineStates: currentRoutineStates(),
+        });
+      }
+      contentToWrite = checked.content ? `${checked.content}\n` : "";
+    }
     mkdirSync(workspaceDir, { recursive: true });
-    writeFileSync(filePath, action.content, "utf8");
+    writeFileSync(filePath, contentToWrite, "utf8");
     return buildWorkspaceConfigSnapshot(workspaceDir, {
       seq: nextSeq,
       title: current.title,

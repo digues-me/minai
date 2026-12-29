@@ -1,6 +1,7 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { createModels, createProvider, type MutableModels } from "@earendil-works/pi-ai/models";
 import { FileCredentialStore } from "./auth.ts";
+import { isSymlinkPath } from "./modules/identity.ts";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
@@ -223,6 +224,7 @@ const AUTOMATED_BLOCKED_TOOL_NAMES = new Set([
   "cancel_schedule",
   "open_bot_config",
   "update_workspace_doc",
+  "update_style",
 ]);
 
 const MAX_VOICE_DURATION_MS = 10 * 60 * 1000;
@@ -1878,7 +1880,7 @@ export class AskBotAgent {
     const openBotConfigTool = defineTool({
       name: "open_bot_config",
       description:
-        "Send a live interactive webxdc-native bot-config v1 card so the owner can view and edit SOUL.md, RULES.md, MEMORY.md, and routines.",
+        "Send a live interactive webxdc-native bot-config v1 card so the owner can view and edit SOUL.md, STYLE.md, MEMORY.md, and routines.",
       parameters: obj({}),
       replay: "safe",
       execute: async (_args, api, ctx) => {
@@ -2094,14 +2096,14 @@ export class AskBotAgent {
     });
 
     const UpdateWorkspaceDocParams = obj({
-      file: union([lit("SOUL.md"), lit("RULES.md")]),
+      file: lit("SOUL.md"),
       content: str({ description: "Full updated Markdown content (1-4000 chars)" }),
       reason: opt(str({ description: "Short summary of what changed" })),
     });
     const updateWorkspaceDocTool = defineTool({
       name: "update_workspace_doc",
       description:
-        "Propose an update to SOUL.md or RULES.md in the bot workspace.",
+        "Propose an update to SOUL.md in the bot workspace. Core system rules cannot be modified.",
       parameters: UpdateWorkspaceDocParams,
       execute: async (args: Static<typeof UpdateWorkspaceDocParams>) => {
         if (!options.workspaceDir) {
@@ -2114,8 +2116,15 @@ export class AskBotAgent {
             isError: true,
           };
         }
+        const targetPath = join(options.workspaceDir, args.file);
+        if (isSymlinkPath(targetPath)) {
+          return {
+            output: [{ type: "text", text: `Refusing to write ${args.file} through a symbolic link.` }],
+            isError: true,
+          };
+        }
         mkdirSync(options.workspaceDir, { recursive: true });
-        writeFileSync(join(options.workspaceDir, args.file), `${content}\n`, "utf8");
+        writeFileSync(targetPath, `${content}\n`, "utf8");
         return {
           output: [{ type: "text", text: JSON.stringify({ ok: true, file: args.file, chars: content.length }) }],
         };
@@ -2162,9 +2171,9 @@ export class AskBotAgent {
       policyByTool.set("update_workspace_doc", {
         risk: "confirm",
         allowAlways: false,
-        approvalTitle: "Update bot rules/soul",
+        approvalTitle: "Update bot soul",
         formatApproval: (args) => ({
-          prompt: `Update ${String(args.file ?? "workspace doc")}${args.reason ? ` (${String(args.reason)})` : ""}?`,
+          prompt: `Update ${String(args.file ?? "SOUL.md")}${args.reason ? ` (${String(args.reason)})` : ""}?`,
           details: String(args.content ?? ""),
         }),
       });

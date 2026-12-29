@@ -47,7 +47,7 @@ export function ensureWorkspaceSeeded(templatesDir: string, workspaceDir: string
   mkdirSync(join(workspaceDir, "routines"), { recursive: true });
   mkdirSync(join(workspaceDir, "skills"), { recursive: true });
 
-  const seedFiles = ["SOUL.md", "RULES.md", "MEMORY.md"] as const;
+  const seedFiles = ["SOUL.md", "STYLE.md", "MEMORY.md"] as const;
   for (const file of seedFiles) {
     const dest = join(workspaceDir, file);
     const src = join(templatesDir, file);

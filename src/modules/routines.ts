@@ -466,6 +466,7 @@ const PROBE_BLOCKED_TOOLS = new Set([
   "cancel_schedule",
   "open_bot_config",
   "update_workspace_doc",
+  "update_style",
   "memory_log",
   "memory_propose_update",
   "ask_user",

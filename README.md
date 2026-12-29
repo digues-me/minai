@@ -81,9 +81,12 @@ The `personal` profile reads your workspace in `data/workspace/`:
 
 | File | What it does |
 | --- | --- |
-| `SOUL.md`, `RULES.md` | Persona and rules, loaded into the system prompt (up to 4 KB each) |
+| `SOUL.md` | Editable persona and voice, loaded into the system prompt (up to 4 KB) |
+| `STYLE.md` | Adaptive writing style profile (casing, punctuation, expressions, emojis), updated quietly as minai learns how you write and editable in bot-config (up to 2 KB) |
 | `MEMORY.md` | Long-term facts, always in the prompt, capped at 4 KB |
 | `memory/YYYY-MM-DD.md` | Daily logs that minai appends to, each line timestamped and tagged with its source |
+
+Core operational rules live in the built-in `templates/RULES.md` system prompt and cannot be modified by users or the bot.
 
 `memory_search` searches `MEMORY.md` and the 30 most recent daily logs. Adding a fact to `MEMORY.md` goes through `memory_propose_update`, which always asks for your approval first
 
@@ -136,7 +139,7 @@ npm run dev
 
 On first start, minai creates its chatmail account from `DC_ACCOUNT_URI` and prints its address and an invite link. Open the invite in Digues, Parla, or any Delta Chat client and say hello
 
-The files in `templates/` (`SOUL.md`, `RULES.md`, `MEMORY.md`, `routines/`, `skills/`) are copied into `data/workspace/` once, so a `git pull` never overwrites your edits
+The files in `templates/` (`SOUL.md`, `STYLE.md`, `MEMORY.md`, `routines/`, `skills/`) are copied into `data/workspace/` once, so a `git pull` never overwrites your edits (`templates/RULES.md` is always loaded directly as the locked system prompt)
 
 ### Profiles
 

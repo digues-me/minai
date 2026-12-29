@@ -19,7 +19,8 @@ describe("minai bot-config v1", () => {
     try {
       mkdirSync(join(dir, "routines"), { recursive: true });
       writeFileSync(join(dir, "SOUL.md"), "Be concise.", "utf8");
-      writeFileSync(join(dir, "RULES.md"), "No filler.", "utf8");
+      writeFileSync(join(dir, "STYLE.md"), "- casing: lowercase", "utf8");
+      writeFileSync(join(dir, "RULES.md"), "User override attempt.", "utf8");
       writeFileSync(join(dir, "MEMORY.md"), "- Lives in Valls", "utf8");
       writeFileSync(
         join(dir, "routines", "daily-checkin.md"),
@@ -31,8 +32,41 @@ describe("minai bot-config v1", () => {
 
       const snap1 = buildWorkspaceConfigSnapshot(dir, { seq: 1, title: "Minai settings" });
       assert.equal(snap1.documents.length, 3);
+      assert.deepEqual(
+        snap1.documents.map((d) => d.id),
+        ["soul", "style", "memory"],
+      );
+      assert.equal(snap1.documents.some((d) => d.id === "rules"), false);
       assert.equal(snap1.routines.length, 1);
       assert.equal(snap1.routines[0]!.enabled, false);
+
+      // Forged update_document for rules must be rejected by both parser and applier.
+      const forgedRules = parseIncomingBotConfigAction(
+        { v: 1, seq: 1, action: "update_document", id: "rules", baseRev: "r-00000000", content: "Hacked" },
+        snap1,
+      );
+      assert.equal(forgedRules, null);
+      const rejectedRules = await applyBotConfigAction(dir, snap1, {
+        action: "update_document",
+        seq: 1,
+        id: "rules",
+        baseRev: "r-00000000",
+        content: "Hacked",
+      });
+      assert.equal(rejectedRules.notice, "Unknown document.");
+      assert.equal(readFileSync(join(dir, "RULES.md"), "utf8"), "User override attempt.");
+
+      // Bot-config enforces the 2 KB byte cap on STYLE.md too.
+      const styleDoc = snap1.documents.find((d) => d.id === "style")!;
+      const oversizedStyle = await applyBotConfigAction(dir, snap1, {
+        action: "update_document",
+        seq: 1,
+        id: "style",
+        baseRev: styleDoc.rev,
+        content: "😂".repeat(512),
+      });
+      assert.match(oversizedStyle.notice ?? "", /2048 bytes/);
+      assert.equal(readFileSync(join(dir, "STYLE.md"), "utf8"), "- casing: lowercase");
 
       const soulDoc = snap1.documents.find((d) => d.id === "soul")!;
       const validEdit = parseIncomingBotConfigAction(
