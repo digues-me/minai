@@ -26,6 +26,8 @@ import {
   parseModelRef,
   parseRetryAfterMs,
   selectEffectiveModel,
+  DEFAULT_REPLY_BUBBLE_DELAY_MS,
+  sleepWithContext,
   splitReplyParagraphs,
 } from "../src/agent.ts";
 import { snapshotToWirePayload, validateSnapshot, type AskSnapshot } from "../src/ask.ts";
@@ -1297,6 +1299,7 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
       let secondStarted = false;
       let releaseSecond: (() => void) | undefined;
       const doneChats: number[] = [];
+      const events: string[] = [];
       const messenger1 = new FakeMessenger();
       const origSendText1 = messenger1.sendText.bind(messenger1);
       messenger1.sendText = async (chatId: number, text: string) => {
@@ -1308,7 +1311,11 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
           });
           throw new DOMException("Aborted", "AbortError");
         }
+        events.push(`send1:${text}`);
         return origSendText1(chatId, text);
+      };
+      messenger1.sendPresence = async (_chatId, kind) => {
+        if (kind === "typing") events.push("typing1");
       };
 
       const agent1 = await AskBotAgent.open({
@@ -1317,6 +1324,9 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
         model: { provider: model.provider, modelId: model.id },
         messenger: messenger1,
         tools: createExampleTools(env.notesDir),
+        sleep: async (ms) => {
+          events.push(`sleep1:${ms}`);
+        },
       });
 
       const crashDbPath = `${env.sqlitePath}.crash`;
@@ -1336,8 +1346,17 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
 
       // Reopening on the crashed DB resumes the durable deliver task without duplicating bubble 1.
       const messenger2 = new FakeMessenger();
+      const origSendText2 = messenger2.sendText.bind(messenger2);
+      messenger2.sendText = async (chatId: number, text: string) => {
+        events.push(`send2:${text}`);
+        return origSendText2(chatId, text);
+      };
       messenger2.sendPresence = async (chatId, kind) => {
-        if (kind === "done") doneChats.push(chatId);
+        if (kind === "typing") events.push("typing2");
+        if (kind === "done") {
+          events.push("done2");
+          doneChats.push(chatId);
+        }
       };
       const agent2 = await AskBotAgent.open({
         sqlitePath: crashDbPath,
@@ -1345,6 +1364,9 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
         model: { provider: model.provider, modelId: model.id },
         messenger: messenger2,
         tools: createExampleTools(env.notesDir),
+        sleep: async (ms) => {
+          events.push(`sleep2:${ms}`);
+        },
       });
 
       try {
@@ -1354,8 +1376,81 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
           [...messenger1.texts, ...messenger2.texts].map((t) => t.text),
           ["Primer paràgraf curt.", "Segon paràgraf.", "Tercer paràgraf."],
         );
+        assert.deepEqual(events, [
+          "send1:Primer paràgraf curt.",
+          "typing1",
+          `sleep1:${DEFAULT_REPLY_BUBBLE_DELAY_MS}`,
+          "send2:Segon paràgraf.",
+          "typing2",
+          `sleep2:${DEFAULT_REPLY_BUBBLE_DELAY_MS}`,
+          "send2:Tercer paràgraf.",
+          "done2",
+        ]);
       } finally {
         await agent2.close();
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("skips bubble pauses for single-bubble replies and replyBubbleDelayMs=0, and aborts sleepWithContext cleanly", async () => {
+    const preAborted = new AbortController();
+    preAborted.abort(new Error("already-aborted"));
+    await assert.rejects(
+      () => sleepWithContext(100, { abortSignal: preAborted.signal } as any),
+      /already-aborted/,
+    );
+
+    const midAbort = new AbortController();
+    const pendingSleep = sleepWithContext(60_000, { abortSignal: midAbort.signal } as any);
+    midAbort.abort(new Error("mid-sleep-abort"));
+    await assert.rejects(() => pendingSleep, /mid-sleep-abort/);
+
+    await sleepWithContext(0, { abortSignal: preAborted.signal } as any);
+
+    const env = makeTempEnv();
+    try {
+      const faux = fauxProvider();
+      const model = faux.getModel();
+      const models = createModels();
+      models.setProvider(faux.provider);
+      faux.setResponses([
+        fauxAssistantMessage("Single bubble only."),
+        fauxAssistantMessage("First.\n\nSecond."),
+      ]);
+
+      const messenger = new FakeMessenger();
+      const typingCalls: number[] = [];
+      const sleepCalls: number[] = [];
+      messenger.sendPresence = async (chatId, kind) => {
+        if (kind === "typing") typingCalls.push(chatId);
+      };
+
+      const agent = await AskBotAgent.open({
+        sqlitePath: env.sqlitePath,
+        models,
+        model: { provider: model.provider, modelId: model.id },
+        messenger,
+        tools: createExampleTools(env.notesDir),
+        replyBubbleDelayMs: 0,
+        sleep: async (ms) => {
+          sleepCalls.push(ms);
+        },
+      });
+      try {
+        await agent.handleIncomingText(94, 1, "one");
+        await waitFor(() => messenger.texts.length === 1);
+        await agent.handleIncomingText(94, 2, "two");
+        await waitFor(() => messenger.texts.length === 3);
+        assert.deepEqual(
+          messenger.texts.map((t) => t.text),
+          ["Single bubble only.", "First.", "Second."],
+        );
+        assert.deepEqual(typingCalls, []);
+        assert.deepEqual(sleepCalls, []);
+      } finally {
+        await agent.close();
       }
     } finally {
       env.cleanup();

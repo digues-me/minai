@@ -353,6 +353,27 @@ function trimVisibly(text: string, maxChars: number): string {
 }
 
 export const DEFAULT_MAX_REPLY_BUBBLES = 5;
+export const DEFAULT_REPLY_BUBBLE_DELAY_MS = 1_500;
+
+export function sleepWithContext(ms: number, ctx: Context): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const signal = ctx.abortSignal;
+    if (signal?.aborted) {
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 const LIST_ITEM_RE = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/;
 const HEADING_LINE_RE = /^[ \t]{0,3}#{1,6}[ \t]+\S/;
@@ -1252,6 +1273,8 @@ export interface AskBotOptions {
   readonly rulesText?: string;
   readonly askTimeoutMs?: number;
   readonly maxReplyChars?: number;
+  readonly replyBubbleDelayMs?: number;
+  readonly sleep?: (ms: number, ctx: Context) => Promise<void>;
   readonly maxTurns?: number;
   readonly maxDailyCostUsd?: number;
   readonly maxBackgroundCostUsd?: number;
@@ -1279,6 +1302,8 @@ export class AskBotAgent {
   readonly #maxBackgroundCostUsd: number;
   readonly #timeZone: string;
   readonly #now: () => number;
+  readonly #replyBubbleDelayMs: number;
+  readonly #sleep: (ms: number, ctx: Context) => Promise<void>;
   readonly #modules: readonly BotModule[];
   readonly #policyByTool: ReadonlyMap<string, ToolPolicyMeta>;
   readonly #toolExecutors: ReadonlyMap<
@@ -1336,6 +1361,8 @@ export class AskBotAgent {
     getSharedVoiceMode: () => VoiceReplyMode = () => defaultVoiceReplyMode,
     setSharedVoiceMode: (mode: VoiceReplyMode) => void = () => {},
     routineModel?: ModelRef,
+    replyBubbleDelayMs?: number,
+    sleep?: (ms: number, ctx: Context) => Promise<void>,
   ) {
     this.#harness = harness;
     this.#models = models;
@@ -1349,6 +1376,8 @@ export class AskBotAgent {
     this.#maxBackgroundCostUsd = maxBackgroundCostUsd;
     this.#timeZone = timeZone;
     this.#now = now;
+    this.#replyBubbleDelayMs = replyBubbleDelayMs ?? DEFAULT_REPLY_BUBBLE_DELAY_MS;
+    this.#sleep = sleep ?? sleepWithContext;
     this.#modules = modules;
     this.#policyByTool = policyByTool;
     this.#toolExecutors = toolExecutors;
@@ -1369,6 +1398,11 @@ export class AskBotAgent {
     let currentBotName = options.botName?.trim() || "Minai";
     const askTimeoutMs = options.askTimeoutMs ?? 3_600_000;
     const maxReplyChars = options.maxReplyChars ?? 900;
+    const replyBubbleDelayMs =
+      options.replyBubbleDelayMs !== undefined && Number.isFinite(options.replyBubbleDelayMs)
+        ? Math.max(0, Math.floor(options.replyBubbleDelayMs))
+        : DEFAULT_REPLY_BUBBLE_DELAY_MS;
+    const sleepFn = options.sleep ?? sleepWithContext;
     const maxTurns = options.maxTurns ?? 8;
     const maxDailyCostUsd = options.maxDailyCostUsd ?? 0.5;
     const maxBackgroundCostUsd = options.maxBackgroundCostUsd ?? Number((maxDailyCostUsd * 0.4).toFixed(4));
@@ -1571,6 +1605,15 @@ export class AskBotAgent {
                     if (!doc.deliveredAnswerBubbles) doc.deliveredAnswerBubbles = {};
                     doc.deliveredAnswerBubbles[task.input.answerEntryId] = i + 1;
                   }, ctx);
+                  if (i + 1 < bubbles.length && replyBubbleDelayMs > 0) {
+                    await options.messenger.sendPresence?.(
+                      chatId,
+                      "typing",
+                      undefined,
+                      Math.min(15_000, Math.max(4_000, replyBubbleDelayMs + 2_000)),
+                    );
+                    await sleepFn(replyBubbleDelayMs, ctx);
+                  }
                 }
               }
               if (!isInteractiveChat) {
@@ -2824,6 +2867,8 @@ export class AskBotAgent {
         sharedVoiceReplyMode = mode;
       },
       options.routineModel,
+      replyBubbleDelayMs,
+      sleepFn,
     );
   }
 
@@ -2890,8 +2935,12 @@ export class AskBotAgent {
     context: Context = BACKGROUND_CONTEXT,
   ): Promise<boolean> {
     const finalText = trimVisibly(text, 900);
-    for (const bubble of splitReplyParagraphs(finalText)) {
-      await this.#messenger.sendText(chatId, bubble);
+    const bubbles = splitReplyParagraphs(finalText);
+    for (let i = 0; i < bubbles.length; i++) {
+      await this.#messenger.sendText(chatId, bubbles[i]!);
+      if (i + 1 < bubbles.length && this.#replyBubbleDelayMs > 0) {
+        await this.#sleep(this.#replyBubbleDelayMs, context);
+      }
     }
     await this.#harness.commit(async (tx) => {
       const doc = await tx.doc(BotStateDoc);
