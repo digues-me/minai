@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
-import { inflateRawSync } from "node:zlib";
+import { gunzipSync, inflateRawSync } from "node:zlib";
 
 export const REALTIME_HEADER_BYTES = 21;
 export const REALTIME_MAX_BYTES = 128_000;
@@ -10,8 +10,12 @@ export const FRAME_TYPE_CONTROL = 0x01;
 export const MAX_AVATAR_JSON_BYTES = 8_192;
 export const MAX_AVATAR_STATES = 8;
 export const MAX_AVATAR_LOTTIE_BYTES = 256 * 1024;
+export const MAX_AVATAR_VIDEO_BYTES = 1_536 * 1024;
 export const MAX_AVATAR_POSTER_BYTES = 512 * 1024;
 export const MAX_AVATAR_ARCHIVE_BYTES = 1024 * 1024;
+export const MAX_AVATAR_VIDEO_ARCHIVE_BYTES = 8 * 1024 * 1024;
+export const MAX_AVATAR_IMAGE_SIDE = 512;
+export const MAX_AVATAR_STATE_FRAMES = 32;
 
 export type PresenceKind =
   | "typing"
@@ -213,44 +217,175 @@ function extractZipEntry(buf: Buffer, entry: ZipEntryInfo, maxBytes: number): Bu
   return null;
 }
 
+function inspectPng(data: Buffer): { width: number; height: number; animated: boolean } | null {
+  if (
+    data.length < 24 ||
+    data[0] !== 0x89 ||
+    data[1] !== 0x50 ||
+    data[2] !== 0x4e ||
+    data[3] !== 0x47 ||
+    data[4] !== 0x0d ||
+    data[5] !== 0x0a ||
+    data[6] !== 0x1a ||
+    data[7] !== 0x0a ||
+    data.subarray(12, 16).toString("ascii") !== "IHDR"
+  ) {
+    return null;
+  }
+  const width = data.readUInt32BE(16);
+  const height = data.readUInt32BE(20);
+  if (width < 1 || height < 1) return null;
+
+  let animated = false;
+  let offset = 8;
+  while (offset + 12 <= data.length) {
+    const chunkLen = data.readUInt32BE(offset);
+    const chunkType = data.subarray(offset + 4, offset + 8).toString("ascii");
+    if (chunkType === "acTL") {
+      animated = true;
+      break;
+    }
+    if (chunkType === "IEND") break;
+    const nextOffset = offset + 12 + chunkLen;
+    if (nextOffset <= offset || nextOffset > data.length) return null;
+    offset = nextOffset;
+  }
+  return { width, height, animated };
+}
+
+function inspectWebp(data: Buffer): { width: number; height: number; frames: number } | null {
+  if (
+    data.length < 20 ||
+    data.subarray(0, 4).toString("ascii") !== "RIFF" ||
+    data.subarray(8, 12).toString("ascii") !== "WEBP"
+  ) {
+    return null;
+  }
+  const chunk = data.subarray(12, 16).toString("ascii");
+  if (chunk === "VP8 " && data.length >= 30) {
+    if (data[23] !== 0x9d || data[24] !== 0x01 || data[25] !== 0x2a) return null;
+    const width = data.readUInt16LE(26) & 0x3fff;
+    const height = data.readUInt16LE(28) & 0x3fff;
+    return width >= 1 && height >= 1 ? { width, height, frames: 1 } : null;
+  }
+  if (chunk === "VP8L" && data.length >= 25) {
+    if (data[20] !== 0x2f) return null;
+    const bits = data.readUInt32LE(21);
+    const width = (bits & 0x3fff) + 1;
+    const height = ((bits >>> 14) & 0x3fff) + 1;
+    return width >= 1 && height >= 1 ? { width, height, frames: 1 } : null;
+  }
+  if (chunk === "VP8X" && data.length >= 30) {
+    const flags = data[20]!;
+    const width = 1 + (data[24]! | (data[25]! << 8) | (data[26]! << 16));
+    const height = 1 + (data[27]! | (data[28]! << 8) | (data[29]! << 16));
+    if (width < 1 || height < 1) return null;
+    const isAnimated = (flags & 0x02) !== 0;
+    let frames = 0;
+    let offset = 12;
+    while (offset + 8 <= data.length) {
+      const fourcc = data.subarray(offset, offset + 4).toString("ascii");
+      const size = data.readUInt32LE(offset + 4);
+      if (fourcc === "ANMF") frames += 1;
+      const padded = size + (size & 1);
+      offset += 8 + padded;
+      if (offset > data.length) break;
+    }
+    if (frames > 0) return { width, height, frames };
+    return isAnimated ? null : { width, height, frames: 1 };
+  }
+  return null;
+}
+
+const EXTERNAL_URL_RE = /^(?:https?:|\/\/|javascript:|data:)/i;
+
+function isSafeLottieJson(rawJson: string): boolean {
+  try {
+    const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray(parsed.layers)) {
+      return false;
+    }
+    if (Array.isArray(parsed.assets)) {
+      for (const asset of parsed.assets) {
+        if (!asset || typeof asset !== "object" || Array.isArray(asset)) continue;
+        const rec = asset as Record<string, unknown>;
+        for (const field of ["u", "p"]) {
+          const val = rec[field];
+          if (typeof val === "string" && EXTERNAL_URL_RE.test(val.trim())) return false;
+        }
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function hasValidPosterSignature(data: Buffer, filename: string): boolean {
   if (filename.endsWith(".png")) {
-    return (
-      data.length >= 24 &&
-      data[0] === 0x89 &&
-      data[1] === 0x50 &&
-      data[2] === 0x4e &&
-      data[3] === 0x47 &&
-      data[4] === 0x0d &&
-      data[5] === 0x0a &&
-      data[6] === 0x1a &&
-      data[7] === 0x0a
-    );
+    const info = inspectPng(data);
+    return info !== null && !info.animated && info.width <= MAX_AVATAR_IMAGE_SIDE && info.height <= MAX_AVATAR_IMAGE_SIDE;
   }
   if (filename.endsWith(".webp")) {
+    const info = inspectWebp(data);
     return (
-      data.length >= 16 &&
-      data.subarray(0, 4).toString("ascii") === "RIFF" &&
-      data.subarray(8, 12).toString("ascii") === "WEBP"
+      info !== null &&
+      info.frames === 1 &&
+      info.width <= MAX_AVATAR_IMAGE_SIDE &&
+      info.height <= MAX_AVATAR_IMAGE_SIDE
     );
   }
   return false;
 }
 
+function hasValidVideoSignature(data: Buffer, filename: string): boolean {
+  if (filename.endsWith(".mov")) {
+    return data.length >= 12 && data.subarray(4, 8).toString("ascii") === "ftyp";
+  }
+  if (filename.endsWith(".webm")) {
+    return (
+      data.length >= 16 &&
+      data[0] === 0x1a &&
+      data[1] === 0x45 &&
+      data[2] === 0xdf &&
+      data[3] === 0xa3
+    );
+  }
+  return false;
+}
+
+function isVideoFilename(name: string): boolean {
+  return name.endsWith(".mov") || name.endsWith(".webm");
+}
+
 function hasValidStatePayload(data: Buffer, filename: string): boolean {
   if (filename.endsWith(".tgs")) {
-    return data.length > 18 && data[0] === 0x1f && data[1] === 0x8b && data[2] === 0x08;
-  }
-  if (filename.endsWith(".json")) {
+    if (data.length <= 18 || data[0] !== 0x1f || data[1] !== 0x8b || data[2] !== 0x08) return false;
     try {
-      const parsed = JSON.parse(data.toString("utf8")) as Record<string, unknown>;
-      return Boolean(parsed && typeof parsed === "object" && !Array.isArray(parsed) && Array.isArray(parsed.layers));
+      const inflated = gunzipSync(data, { maxOutputLength: MAX_AVATAR_LOTTIE_BYTES * 4 });
+      return isSafeLottieJson(inflated.toString("utf8"));
     } catch {
       return false;
     }
   }
-  if (filename.endsWith(".webp") || filename.endsWith(".png")) {
-    return hasValidPosterSignature(data, filename);
+  if (filename.endsWith(".json")) {
+    return isSafeLottieJson(data.toString("utf8"));
+  }
+  if (filename.endsWith(".png")) {
+    const info = inspectPng(data);
+    return info !== null && !info.animated && info.width <= MAX_AVATAR_IMAGE_SIDE && info.height <= MAX_AVATAR_IMAGE_SIDE;
+  }
+  if (filename.endsWith(".webp")) {
+    const info = inspectWebp(data);
+    return (
+      info !== null &&
+      info.frames <= MAX_AVATAR_STATE_FRAMES &&
+      info.width <= MAX_AVATAR_IMAGE_SIDE &&
+      info.height <= MAX_AVATAR_IMAGE_SIDE
+    );
+  }
+  if (filename.endsWith(".mov") || filename.endsWith(".webm")) {
+    return hasValidVideoSignature(data, filename);
   }
   return false;
 }
@@ -268,15 +403,18 @@ export function validateBotAvatarXdcFile(
       ok: true;
       filename: string;
       rev: number;
+      presentation: "floating" | "circle";
       stateCount: number;
       posterFilename: string;
       posterBytes: Buffer;
+      flatFilename?: string;
+      flatBytes?: Buffer;
     }
   | { ok: false; error: string } {
   if (!filePath || !existsSync(filePath)) return { ok: false, error: `Avatar pack not found: ${filePath}` };
   const st = statSync(filePath);
-  if (!st.isFile() || st.size > MAX_AVATAR_ARCHIVE_BYTES) {
-    return { ok: false, error: "Avatar pack must be a file <= 1 MB" };
+  if (!st.isFile() || st.size > MAX_AVATAR_VIDEO_ARCHIVE_BYTES) {
+    return { ok: false, error: "Avatar pack must be a file <= 8 MB" };
   }
   const buf = readFileSync(filePath);
   const entries = readZipCentralDirectory(buf);
@@ -292,8 +430,8 @@ export function validateBotAvatarXdcFile(
       return { ok: false, error: `Duplicate zip path: ${e.name}` };
     }
     totalUncompressed += e.uncompressedSize;
-    if (totalUncompressed > MAX_AVATAR_ARCHIVE_BYTES) {
-      return { ok: false, error: "Uncompressed size exceeds 1 MB" };
+    if (totalUncompressed > MAX_AVATAR_VIDEO_ARCHIVE_BYTES) {
+      return { ok: false, error: "Uncompressed size exceeds 8 MB" };
     }
     byName.set(e.name, e);
   }
@@ -331,6 +469,13 @@ export function validateBotAvatarXdcFile(
   if (avatarJson.v !== 1 || typeof avatarJson.rev !== "number" || !Number.isInteger(avatarJson.rev) || avatarJson.rev < 1) {
     return { ok: false, error: "avatar.json requires v: 1 and rev >= 1" };
   }
+  let presentation: "floating" | "circle" = "circle";
+  if (avatarJson.presentation !== undefined) {
+    if (avatarJson.presentation !== "floating" && avatarJson.presentation !== "circle") {
+      return { ok: false, error: "Invalid presentation value" };
+    }
+    presentation = avatarJson.presentation;
+  }
   if (!isSafeFilename(avatarJson.poster, [".png", ".webp"])) {
     return { ok: false, error: "Invalid poster filename" };
   }
@@ -343,6 +488,24 @@ export function validateBotAvatarXdcFile(
     return { ok: false, error: "Invalid poster bytes" };
   }
 
+  let flatFilename: string | undefined;
+  let flatBytes: Buffer | undefined;
+  if (avatarJson.flat !== undefined) {
+    if (!isSafeFilename(avatarJson.flat, [".png", ".webp"])) {
+      return { ok: false, error: "Invalid flat filename" };
+    }
+    const flatEntry = byName.get(avatarJson.flat);
+    if (!flatEntry || flatEntry.uncompressedSize <= 0 || flatEntry.uncompressedSize > MAX_AVATAR_POSTER_BYTES) {
+      return { ok: false, error: "Invalid flat size" };
+    }
+    const flatData = extractZipEntry(buf, flatEntry, MAX_AVATAR_POSTER_BYTES);
+    if (!flatData || !hasValidPosterSignature(flatData, avatarJson.flat)) {
+      return { ok: false, error: "Invalid flat bytes" };
+    }
+    flatFilename = avatarJson.flat;
+    flatBytes = flatData;
+  }
+
   const states = avatarJson.states;
   if (!states || typeof states !== "object" || Array.isArray(states)) {
     return { ok: false, error: "Missing states" };
@@ -351,22 +514,41 @@ export function validateBotAvatarXdcFile(
   if (stateEntries.length < 1 || stateEntries.length > MAX_AVATAR_STATES) {
     return { ok: false, error: "states must have 1..8 entries" };
   }
+  const stateExts = [".tgs", ".json", ".webp", ".png", ".mov", ".webm"];
+  let hasVideo = false;
   for (const [key, val] of stateEntries) {
     if (!ALLOWED_AVATAR_STATES.has(key) || !val || typeof val !== "object" || Array.isArray(val)) {
       return { ok: false, error: `Invalid state ${key}` };
     }
     const rec = val as Record<string, unknown>;
-    if (!isSafeFilename(rec.file, [".tgs", ".json", ".webp", ".png"]) || typeof rec.loop !== "boolean") {
+    if (!isSafeFilename(rec.file, stateExts) || typeof rec.loop !== "boolean") {
       return { ok: false, error: `Invalid state entry ${key}` };
     }
-    const fileEntry = byName.get(rec.file);
-    if (!fileEntry || fileEntry.uncompressedSize <= 0 || fileEntry.uncompressedSize > MAX_AVATAR_LOTTIE_BYTES) {
-      return { ok: false, error: `Invalid state file ${rec.file}` };
+    const filesToCheck: string[] = [rec.file];
+    if (rec.fallback !== undefined) {
+      if (!isSafeFilename(rec.fallback, stateExts)) {
+        return { ok: false, error: `Invalid fallback for state ${key}` };
+      }
+      filesToCheck.push(rec.fallback);
     }
-    const fileData = extractZipEntry(buf, fileEntry, MAX_AVATAR_LOTTIE_BYTES);
-    if (!fileData || !hasValidStatePayload(fileData, rec.file)) {
-      return { ok: false, error: `Invalid state payload ${rec.file}` };
+    for (const f of filesToCheck) {
+      const video = isVideoFilename(f);
+      if (video) hasVideo = true;
+      const maxFileBytes = video ? MAX_AVATAR_VIDEO_BYTES : MAX_AVATAR_LOTTIE_BYTES;
+      const fileEntry = byName.get(f);
+      if (!fileEntry || fileEntry.uncompressedSize <= 0 || fileEntry.uncompressedSize > maxFileBytes) {
+        return { ok: false, error: `Invalid state file ${f}` };
+      }
+      const fileData = extractZipEntry(buf, fileEntry, maxFileBytes);
+      if (!fileData || !hasValidStatePayload(fileData, f)) {
+        return { ok: false, error: `Invalid state payload ${f}` };
+      }
     }
+  }
+
+  const archiveCap = hasVideo ? MAX_AVATAR_VIDEO_ARCHIVE_BYTES : MAX_AVATAR_ARCHIVE_BYTES;
+  if (st.size > archiveCap || totalUncompressed > archiveCap) {
+    return { ok: false, error: `Avatar pack exceeds ${hasVideo ? "8 MB" : "1 MB"} limit` };
   }
 
   const base = basename(filePath);
@@ -375,8 +557,10 @@ export function validateBotAvatarXdcFile(
     ok: true,
     filename,
     rev: avatarJson.rev,
+    presentation,
     stateCount: stateEntries.length,
     posterFilename: avatarJson.poster,
     posterBytes: posterData,
+    ...(flatFilename && flatBytes ? { flatFilename, flatBytes } : {}),
   };
 }

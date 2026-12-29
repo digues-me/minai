@@ -587,12 +587,14 @@ export class DeltaChatTransport implements BotMessenger {
     } catch {
       // Best-effort avatar pack caching.
     }
-    // Keep the bot's Delta Chat profile photo in sync with the pack's poster so chat lists and profile match.
+    // Keep the bot's Delta Chat profile photo in sync with `flat` when present (otherwise `poster`) so fallback clients look clean.
     try {
-      const ext = extname(validated.posterFilename) || ".png";
-      const posterPath = join(this.#xdcDir, `bot-avatar-poster${ext}`);
-      writeFileSync(posterPath, validated.posterBytes);
-      await this.#dc.rpc.setConfig(this.#accountId, "selfavatar", posterPath);
+      const selfFilename = validated.flatFilename ?? validated.posterFilename;
+      const selfBytes = validated.flatBytes ?? validated.posterBytes;
+      const ext = extname(selfFilename) || ".png";
+      const avatarPath = join(this.#xdcDir, `bot-avatar-self${ext}`);
+      writeFileSync(avatarPath, selfBytes);
+      await this.#dc.rpc.setConfig(this.#accountId, "selfavatar", avatarPath);
     } catch {
       // Best-effort profile photo sync.
     }

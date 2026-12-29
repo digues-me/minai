@@ -72,7 +72,7 @@ The gate is installed last, after every module, so no other hook can change the 
 - Replies longer than `MAX_REPLY_CHARS` (900 by default) are sent back to the model to be rewritten shorter
 - `ask_user` sends a native question card: one question, or a batch of 2 to 4, each with up to 8 options and optional free text
 - Live `presence` v1 over `webxdc_realtime` (Iroh): automatically shows `Thinking…`, `Searching…`, `Working…`, `Waiting for your reply`, and `Done` using ephemeral realtime frames over a one-time 3 KB `.presence.xdc` anchor per chat (with startup warm-join and retransmit bursts)
-- Animated `bot-avatar` v1 packs (`.avatar.xdc`, with the bundled builder generating animated WebP loops per state): set `BOT_AVATAR_PACK` (generate one with `scripts/build-bot-avatar.py`, e.g. to `assets/minai.avatar.xdc`, supporting `codex`, `openai`, `gemini`, `from-dir`, `custom`, and `procedural`); publishing a pack also attempts to sync Delta Chat's `selfavatar` from its `poster` so chat lists and profile screens match
+- Animated `bot-avatar` v1 packs (`.avatar.xdc`, supporting transparent HEVC+Alpha `.mov` / VP9+Alpha `.webm`, Lottie `.tgs`/`.json`, and WebP/PNG): set `BOT_AVATAR_PACK` (build packs with the shared model-agnostic builder in `webxdc-native/tools/bot-avatar/build-bot-avatar.py`); publishing a pack also syncs Delta Chat's `selfavatar` from its `flat` image when present (falling back to `poster`)
 - `MAX_TURNS` limits how many steps one reply can take, and `MAX_DAILY_COST_USD` caps model spend per conversation each UTC day (built-in provider pricing; custom OpenAI-compatible servers report `$0`)
 
 ### 🧠 Identity and memory
