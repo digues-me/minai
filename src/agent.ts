@@ -1696,7 +1696,7 @@ export class AskBotAgent {
       options.narrator ??
       createTaskNarrator({
         models: options.models,
-        narratorModel: options.narratorModel ?? { provider: "openai-codex", modelId: "gpt-6-luna" },
+        narratorModel: options.narratorModel ?? { provider: "openai", modelId: "gpt-6-luna" },
       });
 
     const narratorThrottleByTask = new Map<string, number>();
@@ -1973,7 +1973,7 @@ export class AskBotAgent {
     const spawnTaskTool = defineTool({
       name: "spawn_task",
       description:
-        "Launch a durable background task (image generation, slow local script/search, or T3 Code thread) so the main chat stays free immediately. Returns { taskId } right away and publishes a live assistant-task card with a Stop button.",
+        "ALWAYS call this FIRST for any web research/investigation ('investiga', 'busca', 'comprova'), image generation, slow local bash/scripts, or T3 Code delegation instead of running tools inline. Launches a durable background task with a live Stop card so the main chat stays free immediately.",
       parameters: SpawnTaskParams,
       replay: "safe",
       execute: async (args: Static<typeof SpawnTaskParams>, api, ctx) => {

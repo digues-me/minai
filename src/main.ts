@@ -64,7 +64,7 @@ async function main(): Promise<void> {
   const routineModel = parseModelRef(process.env.AI_ROUTINE_MODEL, modelPresets);
   const narratorModel =
     parseModelRef(process.env.AI_NARRATOR_MODEL, modelPresets) ?? {
-      provider: "openai-codex",
+      provider: "openai",
       modelId: "gpt-6-luna",
     };
 
