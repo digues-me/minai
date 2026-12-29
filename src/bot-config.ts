@@ -189,16 +189,6 @@ export function buildBotConfigEnvelope(
   return env;
 }
 
-export function formatCommandsForStatus(commands: readonly BotConfigCommand[]): string {
-  const lines: string[] = [];
-  for (const cmd of commands) {
-    if (!ID_RE.test(cmd.name)) continue;
-    const desc = cmd.description ? sanitizeText(cmd.description, { min: 0, max: 100 }) : "";
-    lines.push(desc ? `/${cmd.name} - ${desc}` : `/${cmd.name}`);
-  }
-  return lines.join("\n");
-}
-
 export function sanitizeBotConfigCommands(rawCommands?: readonly BotConfigCommand[]): BotConfigCommand[] {
   const commands: BotConfigCommand[] = [];
   const seenNames = new Set<string>();

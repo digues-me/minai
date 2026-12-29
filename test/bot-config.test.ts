@@ -7,7 +7,6 @@ import {
   applyBotConfigAction,
   buildBotConfigEnvelope,
   buildWorkspaceConfigSnapshot,
-  formatCommandsForStatus,
   getBotConfigXdcBuffer,
   MAX_BOT_CONFIG_UPDATE_BYTES,
   parseIncomingBotConfigAction,
@@ -155,10 +154,6 @@ describe("minai bot-config v1", () => {
         args: "<alias|provider/model>",
         options: ["gpt", "glimmer"],
       });
-      assert.equal(
-        formatCommandsForStatus(snapWithCmds.commands ?? []),
-        "/model - Switch active AI model\n/config - Open bot settings",
-      );
 
       const toggleWithCmds = parseIncomingBotConfigAction(
         { v: 1, seq: 1, action: "toggle_routine", id: "daily-checkin", enabled: false },

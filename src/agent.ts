@@ -1045,6 +1045,11 @@ function buildAgentSlashCommands(
     });
   }
   commands.push({
+    name: "stop",
+    description: "Stop a running background task",
+    args: "[#n|id]",
+  });
+  commands.push({
     name: "compact",
     description: "Summarize older chat history to save context & quota",
     args: "[focus]",

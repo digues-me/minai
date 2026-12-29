@@ -115,7 +115,6 @@ export interface BotMessenger {
   republishAnchors?(chatId: number): Promise<{ presenceMsgId: number; avatarMsgId: number | null }>;
   getDisplayName?(): Promise<string | null>;
   setDisplayName?(name: string): Promise<void>;
-  setStatus?(status: string): Promise<void>;
 }
 
 export interface DeltaChatConfig {
@@ -380,11 +379,6 @@ export class DeltaChatTransport implements BotMessenger {
       throw new Error("Display name cannot be empty");
     }
     await this.#dc.rpc.setConfig(this.#accountId, "displayname", trimmed);
-  }
-
-  async setStatus(status: string): Promise<void> {
-    if (!this.#accountId) return;
-    await this.#dc.rpc.setConfig(this.#accountId, "selfstatus", status);
   }
 
   async getAddress(): Promise<string | null> {
