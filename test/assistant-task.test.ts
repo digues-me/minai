@@ -7,7 +7,7 @@ import {
   getAssistantTaskXdcBuffer,
   isIncomingTaskStopAction,
 } from "../src/assistant-task.ts";
-import { createTaskNarrator } from "../src/narrator.ts";
+import { classifyToolCategory, createTaskNarrator, initialTaskPhrases } from "../src/narrator.ts";
 
 describe("assistant-task v1 helpers", () => {
   it("loads the vendored assistant-task-v1.task.xdc pack", () => {
@@ -67,8 +67,12 @@ describe("task narrator", () => {
     const fakeModels = { getModel: () => undefined } as any;
     const narrator = createTaskNarrator({
       models: fakeModels,
-      narratorModel: { provider: "openai-codex", modelId: "gpt-6-luna" },
+      narratorModel: { provider: "openai", modelId: "gpt-6-luna" },
     });
+
+    assert.ok(initialTaskPhrases("local").length >= 2);
+    assert.ok(initialTaskPhrases("image").length >= 2);
+    assert.ok(initialTaskPhrases("t3").length >= 2);
 
     const batch = await narrator.generateBatch({
       kind: "t3",
@@ -83,5 +87,9 @@ describe("task narrator", () => {
       seriousReason: "waiting",
     });
     assert.ok(serious[0]?.includes("Esperant"));
+    assert.equal(
+      classifyToolCategory("mcp_call", { server: "t3-code", tool: "t3_thread_search" }),
+      "t3",
+    );
   });
 });

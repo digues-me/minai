@@ -27,9 +27,21 @@ export interface TaskNarrator {
   generateBatch(input: NarratorInput): Promise<string[]>;
 }
 
-export function classifyToolCategory(toolName: string | undefined): NarratorToolCategory {
+export function classifyToolCategory(
+  toolName: string | undefined,
+  args?: Record<string, unknown>,
+): NarratorToolCategory {
   if (!toolName) return "general";
   const lower = toolName.toLowerCase();
+  if (lower === "mcp_call" && args) {
+    const server = typeof args.server === "string" ? args.server.toLowerCase() : "";
+    const tool = typeof args.tool === "string" ? args.tool.toLowerCase() : "";
+    if (server.includes("t3") || tool.includes("t3_") || tool.includes("delegate") || tool.includes("create_threads")) {
+      return "t3";
+    }
+    if (tool.includes("browser") || tool.includes("preview") || tool.includes("chrome")) return "browser";
+    if (tool.includes("search") || tool.includes("web") || tool.includes("fetch")) return "search";
+  }
   if (lower.includes("t3_") || lower.includes("delegate") || lower.includes("create_threads")) return "t3";
   if (lower.includes("browser") || lower.includes("preview") || lower.includes("chrome")) return "browser";
   if (lower.includes("test")) return "tests";
@@ -44,19 +56,23 @@ const DEFAULT_SARCASTIC_FALLBACKS: Record<NarratorInput["kind"], readonly string
   image: [
     "barrejant píxels a ull, un segon",
     "negociant amb la GPU perquè no es queixi",
-    "donant-li els últims retocs a la imatge",
+    "buscant la millor llum per a la imatge",
   ],
   t3: [
     "encarregant la feina bruta a T3 Code",
     "mirant codi i resant perquè no peti cap test",
-    "revisant que tot quadri abans d'avisar-te",
+    "posant fil a l'agulla al repositori",
   ],
   local: [
-    "remenant fitxers en segon pla",
+    "remenant dades en segon pla",
     "fent la feina pesada sense bloquejar-te el xat",
-    "quasi a punt, un moment",
+    "revisant fonts i lligant caps",
   ],
 };
+
+export function initialTaskPhrases(kind: NarratorInput["kind"]): string[] {
+  return [...DEFAULT_SARCASTIC_FALLBACKS[kind]];
+}
 
 const SERIOUS_WAITING_PHRASES = [
   "Esperant la teva resposta per continuar",

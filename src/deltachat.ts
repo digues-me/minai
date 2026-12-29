@@ -621,6 +621,9 @@ export class DeltaChatTransport implements BotMessenger {
     snapshot: AssistantTaskSnapshot,
     isOpening = false,
   ): Promise<void> {
+    if (snapshot.state === "done" || snapshot.state === "stopped" || snapshot.state === "failed") {
+      this.#lastTaskTickFrameByMsgId.delete(msgId);
+    }
     const envelope = buildAssistantTaskEnvelope(snapshot, { isOpening });
     const serialized = JSON.stringify(envelope);
     const key = `${msgId}:${JSON.stringify(envelope.payload)}`;

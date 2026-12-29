@@ -80,7 +80,8 @@ import {
   type BotConfigSetting,
   type BotConfigSnapshot,
 } from "./bot-config.ts";
-import { classifyToolCategory, createTaskNarrator, type TaskNarrator } from "./narrator.ts";
+import { classifyToolCategory, createTaskNarrator, initialTaskPhrases, type TaskNarrator } from "./narrator.ts";
+import { normalizeChatTypography, stylePrefersNoTrailingPeriods } from "./typography.ts";
 import {
   computeNextRoutineAt,
   createEmptySchedulesState,
@@ -159,6 +160,7 @@ export type StoredBackgroundTask = {
   readonly state: AssistantTaskState;
   readonly seq: number;
   readonly createdAt: number;
+  readonly resultSummary?: string;
 };
 
 export type RecentNotification = {
@@ -1632,11 +1634,25 @@ export class AskBotAgent {
 
           const isInteractiveChat =
             chatId !== undefined && state?.chats[String(chatId)] === runtime.conversationId;
+          const owningBgTask = Object.values(state?.tasksById ?? {}).find(
+            (t) => t.childConversationId === runtime.conversationId && !TERMINAL_TASK_STATES.has(t.state),
+          );
           if (chatId !== undefined) {
             const isNoReply = rawText.trim() === "NO_REPLY";
             if (rawText.length > 0 && !isNoReply) {
-              const finalText = trimVisibly(rawText, maxReplyChars);
-              const bubbles = splitReplyParagraphs(finalText);
+              // Finalize the background task card BEFORE releasing the first reply bubble so the card never
+              // keeps spinning after the answer lands in the chat.
+              if (owningBgTask) {
+                await finalizeTaskCard(owningBgTask.taskId, "done", "Fet", ctx);
+              }
+              const stripTrailingPeriod = stylePrefersNoTrailingPeriods(options.workspaceDir);
+              const normalizedText = normalizeChatTypography(trimVisibly(rawText, maxReplyChars), {
+                stripTrailingPeriod,
+              });
+              const bubbles = splitReplyParagraphs(normalizedText).map((b) =>
+                normalizeChatTypography(b, { stripTrailingPeriod }),
+              );
+              const finalText = bubbles.join("\n\n");
               const alreadySent = state?.deliveredAnswerBubbles?.[task.input.answerEntryId] ?? 0;
               for (let i = alreadySent; i < bubbles.length; i++) {
                 await options.messenger.sendText(chatId, bubbles[i]!);
@@ -1646,7 +1662,7 @@ export class AskBotAgent {
                     if (!doc.deliveredAnswerBubbles) doc.deliveredAnswerBubbles = {};
                     doc.deliveredAnswerBubbles[task.input.answerEntryId] = i + 1;
                   }, ctx);
-                  if (i + 1 < bubbles.length && replyBubbleDelayMs > 0) {
+                  if (i + 1 < bubbles.length && replyBubbleDelayMs > 0 && !owningBgTask) {
                     await options.messenger.sendPresence?.(
                       chatId,
                       "typing",
@@ -1658,12 +1674,30 @@ export class AskBotAgent {
                 }
               }
               if (!isInteractiveChat) {
+                const bgTaskForConv =
+                  owningBgTask ??
+                  Object.values(state?.tasksById ?? {}).find(
+                    (t) => t.childConversationId === runtime.conversationId,
+                  );
                 await harness.commit(async (tx) => {
                   const doc = await tx.doc(BotStateDoc);
                   if (!doc.recentNotificationsByChat) doc.recentNotificationsByChat = {};
                   const key = String(chatId);
                   const list = doc.recentNotificationsByChat[key] ?? [];
-                  list.push({ at: nowFn(), source: "routine", text: finalText.slice(0, 300) });
+                  if (bgTaskForConv) {
+                    const summary = finalText.slice(0, 1_600);
+                    list.push({
+                      at: nowFn(),
+                      source: `task:${bgTaskForConv.taskId}`,
+                      text: `[${bgTaskForConv.title}] ${summary}`,
+                    });
+                    const rec = doc.tasksById?.[bgTaskForConv.taskId];
+                    if (rec) {
+                      doc.tasksById![bgTaskForConv.taskId] = { ...rec, resultSummary: summary };
+                    }
+                  } else {
+                    list.push({ at: nowFn(), source: "routine", text: finalText.slice(0, 600) });
+                  }
                   if (list.length > 5) list.splice(0, list.length - 5);
                   doc.recentNotificationsByChat[key] = list;
                 }, ctx);
@@ -1700,8 +1734,25 @@ export class AskBotAgent {
       });
 
     const narratorThrottleByTask = new Map<string, number>();
+    const narratorLastCategoryByTask = new Map<string, string>();
     const narratorInFlight = new Set<string>();
-    const NARRATOR_THROTTLE_MS = 20_000;
+    const turnDeniedByConv = new Set<ConversationId>();
+    const turnSpawnedTaskByConv = new Set<ConversationId>();
+    const POST_DENIAL_BLOCKED_TOOLS = new Set([
+      "update_style",
+      "memory_log",
+      "memory_propose_update",
+      "update_workspace_doc",
+    ]);
+    const BACKGROUND_TASK_DISALLOWED_TOOLS = new Set([
+      "memory_propose_update",
+      "update_style",
+      "update_workspace_doc",
+      "set_bot_name",
+      "set_bot_avatar_pack",
+      "set_model",
+    ]);
+    const NARRATOR_THROTTLE_MS = 30_000;
     const MAX_RETAINED_TERMINAL_TASKS = 30;
 
     // Atomically claims a single terminal transition in BotStateDoc BEFORE sending over the network,
@@ -1748,6 +1799,7 @@ export class AskBotAgent {
       }, ctx);
 
       narratorThrottleByTask.delete(taskId);
+      narratorLastCategoryByTask.delete(taskId);
       narratorInFlight.delete(taskId);
 
       const toSend = claimed as {
@@ -1791,14 +1843,31 @@ export class AskBotAgent {
             return;
           }
 
+          // Start LLM narration in parallel with card publication so the first bespoke batch arrives early,
+          // while seq 1 already carries curated kind-specific phrases for frame 0.
+          const initialCategory = task.input.kind === "t3" ? "t3" : "general";
+          const shouldKickOffNarrator = !narratorInFlight.has(taskId);
+          let initialNarrationPromise: Promise<string[]> | undefined;
+          if (shouldKickOffNarrator) {
+            narratorThrottleByTask.set(taskId, nowFn());
+            narratorLastCategoryByTask.set(taskId, initialCategory);
+            narratorInFlight.add(taskId);
+            initialNarrationPromise = narrator.generateBatch({
+              kind: task.input.kind,
+              toolCategory: initialCategory,
+            });
+          }
+
           // Publish opening card once per durable taskId (survives restarts without duplicate cards).
           let msgId = existingRec?.msgId;
           if (msgId === undefined && options.messenger.sendAssistantTaskCard) {
+            const seedPhrases = initialTaskPhrases(task.input.kind);
             const initialSnap = buildAssistantTaskSnapshot({
               seq: 1,
               state: "running",
               title: task.input.title,
-              statusLine: "En marxa…",
+              statusLine: seedPhrases[0],
+              phrases: seedPhrases,
               canStop: true,
             });
             msgId = await options.messenger.sendAssistantTaskCard(
@@ -1843,10 +1912,11 @@ export class AskBotAgent {
             if (!doc.tasksById) doc.tasksById = {};
             const cur = doc.tasksById[taskId];
             if (cur && TERMINAL_TASK_STATES.has(cur.state)) return;
+            const finalMsgId = cur?.msgId ?? msgId;
             doc.tasksById[taskId] = {
               taskId,
               chatId: task.input.chatId,
-              msgId: cur?.msgId ?? msgId,
+              ...(finalMsgId !== undefined ? { msgId: finalMsgId } : {}),
               childConversationId: cur?.childConversationId ?? childConv!.id,
               kind: task.input.kind,
               title: task.input.title,
@@ -1854,7 +1924,6 @@ export class AskBotAgent {
               seq: cur?.seq ?? 1,
               createdAt: cur?.createdAt ?? nowFn(),
             };
-            const finalMsgId = doc.tasksById[taskId]!.msgId;
             if (finalMsgId !== undefined) {
               if (!doc.taskByMsgId) doc.taskByMsgId = {};
               doc.taskByMsgId[String(finalMsgId)] = taskId;
@@ -1864,19 +1933,23 @@ export class AskBotAgent {
             doc.interactiveTaskConversations[String(childConv!.id)] = true;
           }, ctx);
 
-          // Kick off initial narrated phrase batch over realtime (non-blocking, allowlisted metadata only).
+          // Deliver the parallel initial narrator batch over realtime once the card exists,
+          // re-checking durable terminal state so late ticks never land after completion.
           const msgIdForTicks = (await harness.snapshot(BotStateDoc, ctx))?.tasksById?.[taskId]?.msgId;
-          if (msgIdForTicks !== undefined && !narratorInFlight.has(taskId)) {
-            narratorThrottleByTask.set(taskId, nowFn());
-            narratorInFlight.add(taskId);
-            void narrator
-              .generateBatch({ kind: task.input.kind, toolCategory: task.input.kind === "t3" ? "t3" : "general" })
-              .then((phrases) => {
-                const tick = buildAssistantTaskTick({ seq: 1, statusLine: phrases[0], phrases });
+          if (initialNarrationPromise) {
+            void initialNarrationPromise
+              .then(async (phrases) => {
+                if (msgIdForTicks === undefined) return;
+                const liveState = (await harness.snapshot(BotStateDoc, ctx))?.tasksById?.[taskId];
+                if (!liveState || TERMINAL_TASK_STATES.has(liveState.state)) return;
+                const tick = buildAssistantTaskTick({
+                  seq: liveState.seq,
+                  statusLine: phrases[0],
+                  phrases,
+                });
                 if (tick) {
-                  return options.messenger.sendAssistantTaskTick?.(task.input.chatId, msgIdForTicks, tick);
+                  await options.messenger.sendAssistantTaskTick?.(task.input.chatId, msgIdForTicks, tick);
                 }
-                return undefined;
               })
               .catch(() => {})
               .finally(() => {
@@ -1973,7 +2046,7 @@ export class AskBotAgent {
     const spawnTaskTool = defineTool({
       name: "spawn_task",
       description:
-        "ALWAYS call this FIRST for any web research/investigation ('investiga', 'busca', 'comprova'), image generation, slow local bash/scripts, or T3 Code delegation instead of running tools inline. Launches a durable background task with a live Stop card so the main chat stays free immediately.",
+        "Call this FIRST for web research/investigation, image/media generation, multi-step local bash/scripts, or T3 Code delegation so the main chat stays free with a live Stop card (a single quick read or lookup may run inline). After calling this, reply with exact NO_REPLY so the live card itself serves as the confirmation.",
       parameters: SpawnTaskParams,
       replay: "safe",
       execute: async (args: Static<typeof SpawnTaskParams>, api, ctx) => {
@@ -2019,7 +2092,12 @@ export class AskBotAgent {
           output: [
             {
               type: "text",
-              text: JSON.stringify({ taskId: idStr, status: "running", title: cleanTitle }),
+              text: JSON.stringify({
+                taskId: idStr,
+                status: "running",
+                title: cleanTitle,
+                instruction: "The live task card is already shown in chat. Reply with exact NO_REPLY.",
+              }),
             },
           ],
         };
@@ -2123,7 +2201,7 @@ export class AskBotAgent {
     const askUserTool = defineTool({
       name: "ask_user",
       description:
-        "Send a native tappable question card to resolve a real choice between alternatives blocking progress: either 1 question (prompt + 2-8 short options) or a 2-4 question batch via questions[]. Use instead of ending a turn waiting for a reply in chat. Set allowFreeText: true unless closed. Keep option labels short; put detail in description. Do NOT use for ideas, suggestions, or informative lists where no action depends on a tap—reply in plain text instead. Never use for yes/no tool permission: call the tool directly and its approval card asks.",
+        "Send a native tappable question card to resolve a real choice between alternatives blocking progress: either 1 question (prompt + 2-8 short options) or a 2-4 question batch via questions[]. Use instead of ending a turn waiting for a reply in chat. Set allowFreeText: true unless closed. Keep option labels short; put detail in description. Do NOT use for ideas, suggestions, or informative lists where no action depends on a tap; reply in plain text instead. Never use for yes/no tool permission: call the tool directly and its approval card asks.",
       parameters: AskUserParams,
       replay: "safe",
       execute: async (args: Static<typeof AskUserParams>, api, ctx) => {
@@ -2680,7 +2758,10 @@ export class AskBotAgent {
         const lines = items.map(
           (n: RecentNotification) => `- ${formatClockPrefix(n.at, timeZone)} [${n.source}] ${n.text}`,
         );
-        return `Recent background alerts delivered to this chat:\n${lines.join("\n")}`;
+        return [
+          "Recent background task results and alerts delivered to this chat (a short yes from the user right after a task proposal refers to that proposal):",
+          ...lines,
+        ].join("\n");
       },
       { tag: false },
     );
@@ -2759,7 +2840,7 @@ export class AskBotAgent {
             await api.memo("askbot.rewritten", true, ctx);
             return {
               kind: "continue",
-              continue: `Too long for mobile chat. Rewrite in under ${maxReplyChars} characters, direct and plain, no filler.`,
+              continue: `<harness>Output exceeded ${maxReplyChars} characters for mobile chat. Rewrite concisely in under ${maxReplyChars} characters, direct and plain, no filler.</harness>`,
             };
           },
           afterRun: async (run) => {
@@ -2769,6 +2850,8 @@ export class AskBotAgent {
             };
           },
           onRunEnd: async (end, api) => {
+            turnDeniedByConv.delete(api.conversationId);
+            turnSpawnedTaskByConv.delete(api.conversationId);
             if (end.kind === "answered") {
               const state = await api.snapshot(BotStateDoc, BACKGROUND_CONTEXT);
               const harness = getHarness();
@@ -3035,11 +3118,27 @@ export class AskBotAgent {
             if (globalCost - globalBaseline >= maxDailyCostUsd) {
               return { block: "Daily spend limit reached" };
             }
+            const isInteractiveBgTask = Boolean(
+              docSnapForCost?.interactiveTaskConversations?.[String(api.conversationId)],
+            );
             const isInteractiveConv =
               (activeChatId !== undefined && docSnapForCost?.chats[String(activeChatId)] === api.conversationId) ||
-              Boolean(docSnapForCost?.interactiveTaskConversations?.[String(api.conversationId)]);
+              isInteractiveBgTask;
             if (!isInteractiveConv && (docSnapForCost?.backgroundSpendByDay?.[day] ?? 0) >= maxBackgroundCostUsd) {
               return { block: "Daily background spend limit reached" };
+            }
+            if (isInteractiveBgTask && BACKGROUND_TASK_DISALLOWED_TOOLS.has(call.name)) {
+              return {
+                block: `Tool "${call.name}" is disabled inside background tasks. Return any proposed memory, style, or workspace changes as plain text in your final answer.`,
+              };
+            }
+            if (turnDeniedByConv.has(api.conversationId) && POST_DENIAL_BLOCKED_TOOLS.has(call.name)) {
+              return {
+                block: "An approval was already denied in this turn. Accept the denial in plain text without silently writing to STYLE.md, MEMORY.md, or workspace docs.",
+              };
+            }
+            if (call.name === "spawn_task") {
+              turnSpawnedTaskByConv.add(api.conversationId);
             }
 
             // Default-deny: any tool without an explicit "read" risk requires approval.
@@ -3077,6 +3176,11 @@ export class AskBotAgent {
               computeRisk(),
               ctx,
             );
+            if (risk === "confirm" && turnSpawnedTaskByConv.has(api.conversationId)) {
+              return {
+                block: "Do not mix a blocking approval card with spawn_task in the same turn. Let the background task run and reply with NO_REPLY; handle approvals in a separate turn.",
+              };
+            }
             if (risk === "read") {
               if (activeChatId !== undefined) {
                 const bgTask = Object.values(docSnapForCost?.tasksById ?? {}).find(
@@ -3085,35 +3189,41 @@ export class AskBotAgent {
                 if (bgTask && bgTask.msgId !== undefined) {
                   const prevAt = narratorThrottleByTask.get(bgTask.taskId) ?? 0;
                   const now = api.now();
+                  const category = classifyToolCategory(call.name, argsObj);
+                  const isWaitingTool = call.name === "ask_user";
+                  const categoryChanged = narratorLastCategoryByTask.get(bgTask.taskId) !== category;
                   const shouldNarrate =
-                    !narratorInFlight.has(bgTask.taskId) && now - prevAt >= NARRATOR_THROTTLE_MS;
+                    !narratorInFlight.has(bgTask.taskId) &&
+                    (isWaitingTool || (categoryChanged && now - prevAt >= NARRATOR_THROTTLE_MS));
                   if (shouldNarrate) {
                     narratorThrottleByTask.set(bgTask.taskId, now);
+                    narratorLastCategoryByTask.set(bgTask.taskId, category);
                     narratorInFlight.add(bgTask.taskId);
                     const msgIdForTick = bgTask.msgId;
-                    const seqForTick = bgTask.seq;
-                    const isWaitingTool = call.name === "ask_user";
                     void narrator
                       .generateBatch({
                         kind: bgTask.kind,
-                        toolCategory: classifyToolCategory(call.name),
+                        toolCategory: category,
                         serious: isWaitingTool,
                         seriousReason: isWaitingTool ? "waiting" : undefined,
                       })
-                      .then((phrases) => {
+                      .then(async (phrases) => {
+                        const liveState = (await getHarness().snapshot(BotStateDoc, ctx))?.tasksById?.[
+                          bgTask.taskId
+                        ];
+                        if (!liveState || TERMINAL_TASK_STATES.has(liveState.state)) return;
                         const tick = buildAssistantTaskTick({
-                          seq: seqForTick,
+                          seq: liveState.seq,
                           statusLine: phrases[0],
                           phrases,
                         });
                         if (tick) {
-                          return options.messenger.sendAssistantTaskTick?.(
+                          await options.messenger.sendAssistantTaskTick?.(
                             activeChatId,
                             msgIdForTick,
                             tick,
                           );
                         }
-                        return undefined;
                       })
                       .catch(() => {})
                       .finally(() => {
@@ -3298,6 +3408,7 @@ export class AskBotAgent {
               return { block: "Approval cancelled" };
             }
 
+            turnDeniedByConv.add(api.conversationId);
             await closeCardAndEcho(
               signalKey,
               { state: "answered", options: ["deny"] },
