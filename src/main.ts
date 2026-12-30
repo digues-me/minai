@@ -21,7 +21,6 @@ import { ensureWorkspaceSeeded, type BotModule } from "./modules/types.ts";
 import { createVoiceModule } from "./modules/voice.ts";
 import { createSpeechClientFromEnv, parseVoiceReplyMode } from "./speech.ts";
 import { SecretManager, type SecretsVaultBackend } from "./secrets.ts";
-import { ScreenManager } from "./screen.ts";
 import { FormManager } from "./form.ts";
 import { TerminalManager, TmuxTerminalAdapter } from "./terminal.ts";
 import { createExampleTools, type RegisteredBotTool } from "./tools.ts";
@@ -227,14 +226,6 @@ async function main(): Promise<void> {
     );
   }
 
-  const screens = new ScreenManager();
-  screens.attachSink({
-    sendSnapshot: (chatId, msgId, snapshot, isOpening) =>
-      dc.sendScreenUpdate(chatId, msgId, snapshot, isOpening),
-    sendRealtimeData: (msgId, frame) => dc.sendScreenRealtimeData(msgId, frame),
-  });
-  screens.startSweeper();
-
   const forms = new FormManager({
     sink: {
       sendSnapshot: (chatId, msgId, snapshot, isOpening) =>
@@ -281,7 +272,6 @@ async function main(): Promise<void> {
     defaultVoiceReplyMode,
     imageProcessor,
     secrets,
-    screens,
     forms,
     terminals,
   });
@@ -297,10 +287,7 @@ async function main(): Promise<void> {
         await agent.handleWebxdcUpdate(u.chatId, u.msgId, u.serial, u.payload);
       },
       onWebxdcRealtimeData: async (msgId, data) => {
-        const handledScreen = await screens.handleRealtimeData(msgId, data);
-        if (!handledScreen) {
-          await terminals.handleRealtimeData(msgId, data);
-        }
+        await terminals.handleRealtimeData(msgId, data);
       },
     },
     openCards,
@@ -317,7 +304,6 @@ async function main(): Promise<void> {
   const shutdown = async () => {
     forms.stopSweeper();
     await terminals.stopAll();
-    screens.stopSweeper();
     secrets.stop();
     await agent.close();
     await dc.close();

@@ -32,14 +32,12 @@ import {
   getBotConfigXdcBuffer,
   type BotConfigSnapshot,
 } from "./bot-config.ts";
-import type { FormSnapshot, ScreenSnapshot, SecretSnapshot, TerminalSnapshot } from "agent-chat-controls";
+import type { FormSnapshot, SecretSnapshot, TerminalSnapshot } from "agent-chat-controls";
 import {
   buildFormEnvelope,
-  buildScreenEnvelope,
   buildSecretEnvelope,
   buildTerminalEnvelope,
   getFormXdcBuffer,
-  getScreenXdcBuffer,
   getSecretXdcBuffer,
   getTerminalXdcBuffer,
 } from "webxdc-native";
@@ -112,9 +110,6 @@ export interface BotMessenger {
   sendAskUpdate(chatId: number, msgId: number, snapshot: AskSnapshot, isOpening: boolean): Promise<void>;
   sendSecretCard?(chatId: number, cardId: string, openSnapshot: SecretSnapshot): Promise<number>;
   sendSecretUpdate?(chatId: number, msgId: number, snapshot: SecretSnapshot, isOpening: boolean): Promise<void>;
-  sendScreenCard?(chatId: number, cardId: string, openSnapshot: ScreenSnapshot): Promise<number>;
-  sendScreenUpdate?(chatId: number, msgId: number, snapshot: ScreenSnapshot, isOpening: boolean): Promise<void>;
-  sendScreenRealtimeData?(msgId: number, frame: Uint8Array): Promise<void>;
   sendFormCard?(chatId: number, cardId: string, openSnapshot: FormSnapshot): Promise<number>;
   sendFormUpdate?(chatId: number, msgId: number, snapshot: FormSnapshot, isOpening: boolean): Promise<void>;
   sendTerminalCard?(chatId: number, cardId: string, openSnapshot: TerminalSnapshot): Promise<number>;
@@ -628,47 +623,6 @@ export class DeltaChatTransport implements BotMessenger {
       serialized,
       envelope.summary,
     );
-  }
-
-  async sendScreenCard(
-    chatId: number,
-    cardId: string,
-    openSnapshot: ScreenSnapshot,
-  ): Promise<number> {
-    const safeId = cardId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48);
-    const xdcPath = join(this.#xdcDir, `${safeId}.screen.xdc`);
-    writeFileSync(xdcPath, getScreenXdcBuffer());
-
-    const msgId = await this.#dc.rpc.sendMsg(this.#accountId, chatId, {
-      ...this.#emptyMessageData(),
-      file: xdcPath,
-      filename: `${safeId}.screen.xdc`,
-    });
-    await this.sendScreenUpdate(chatId, msgId, openSnapshot, true);
-    await this.#dc.rpc.sendWebxdcRealtimeAdvertisement(this.#accountId, msgId).catch(() => {});
-    return msgId;
-  }
-
-  async sendScreenUpdate(
-    _chatId: number,
-    msgId: number,
-    snapshot: ScreenSnapshot,
-    isOpening: boolean,
-  ): Promise<void> {
-    const envelope = buildScreenEnvelope(snapshot, { isOpening });
-    const serialized = JSON.stringify(envelope);
-    const key = `${msgId}:${JSON.stringify(envelope.payload)}`;
-    this.#selfUpdatePayloads.set(key, (this.#selfUpdatePayloads.get(key) ?? 0) + 1);
-    await this.#dc.rpc.sendWebxdcStatusUpdate(
-      this.#accountId,
-      msgId,
-      serialized,
-      envelope.summary,
-    );
-  }
-
-  async sendScreenRealtimeData(msgId: number, frame: Uint8Array): Promise<void> {
-    await this.#dc.rpc.sendWebxdcRealtimeData(this.#accountId, msgId, Array.from(frame));
   }
 
   async sendFormCard(
