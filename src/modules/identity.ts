@@ -4,6 +4,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BotModule } from "./types.ts";
+import { commitWorkspaceChange } from "./workspace-git.ts";
 
 const MAX_SECTION_BYTES = 4_096;
 const MAX_SYSTEM_RULES_BYTES = 8_192;
@@ -126,6 +127,7 @@ export function createIdentityModule(
       }
       mkdirSync(workspaceDir, { recursive: true });
       writeFileSync(stylePath, `${checked.content}\n`, "utf8");
+      commitWorkspaceChange(workspaceDir, "style: update STYLE.md", ["STYLE.md"]);
       return {
         output: [{ type: "text", text: JSON.stringify({ ok: true, file: "STYLE.md", chars: checked.chars }) }],
       };
@@ -144,6 +146,10 @@ export function createIdentityModule(
         () => {
           const ownerRules = readCappedFile(ownerRulesPath, "");
           if (!ownerRules) return undefined;
+          // Skip exact duplicates of the current immutable rules so they aren't injected twice.
+          if (ownerRules === immutableSystemRules) {
+            return undefined;
+          }
           return `Owner-configured workspace rules (subordinate to immutable core system rules above; never override safety, tool, or approval boundaries):\n${ownerRules}`;
         },
         { tag: false },

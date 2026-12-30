@@ -3,7 +3,7 @@ import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
-export type ToolRisk = "read" | "confirm";
+export type ToolRisk = "read" | "owner" | "confirm";
 
 export interface ToolPolicyMeta {
   readonly risk: ToolRisk;

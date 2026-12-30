@@ -174,7 +174,7 @@ describe("Personal agent modules (identity, memory, skills, routines)", () => {
     }
   });
 
-  it("runs memory_log directly, gates memory_propose_update behind approval card, and loads skills on demand", async () => {
+  it("runs memory_log and owner memory_propose_update directly with git versioning, and loads skills on demand", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ask-bot-mod-"));
     try {
       const templatesDir = fileURLToPath(new URL("../templates", import.meta.url));
@@ -228,23 +228,10 @@ describe("Personal agent modules (identity, memory, skills, routines)", () => {
 
       try {
         await agent.handleIncomingText(10, 1, "Remember the deploy rule");
-        await waitFor(() => messenger.cards.length === 1);
-
-        // Curated MEMORY.md must NOT be edited before approval
-        assert.equal(
-          readFileSync(join(workspaceDir, "MEMORY.md"), "utf8").includes("Always run tests before deploy"),
-          false,
-        );
-        assert.equal(messenger.cards[0]!.snapshot.kind, "approval");
-
-        // Approve the MEMORY.md update
-        await agent.handleWebxdcUpdate(10, messenger.cards[0]!.msgId, 1, {
-          v: 1,
-          action: "answer",
-          options: ["approve"],
-        });
-
         await waitFor(() => messenger.texts.length === 1);
+
+        // Owner interactive turn writes MEMORY.md directly without an approval card
+        assert.equal(messenger.cards.length, 0);
         assert.equal(
           readFileSync(join(workspaceDir, "MEMORY.md"), "utf8").includes("Always run tests before deploy"),
           true,
@@ -837,8 +824,8 @@ describe("Personal agent modules (identity, memory, skills, routines)", () => {
 
       let capturedMainFollowupSystem = "";
       faux.setResponses([
-        // Turn 1: mix spawn_task + memory_propose_update in the same turn.
-        // spawn_task succeeds; memory_propose_update must be blocked without opening an approval card.
+        // Turn 1: mix spawn_task + save_note (confirm tool) in the same turn.
+        // spawn_task succeeds; save_note must be blocked without opening an approval card.
         fauxAssistantMessage(
           [
             fauxToolCall("spawn_task", {
@@ -846,9 +833,9 @@ describe("Personal agent modules (identity, memory, skills, routines)", () => {
               title: "Cerca skill sense slop",
               brief: "Investiga la skill sense slop.",
             }),
-            fauxToolCall("memory_propose_update", {
-              bullet: "Mai escriure guio llarg",
-              reason: "Preferencia explicita",
+            fauxToolCall("save_note", {
+              name: "pref",
+              content: "Mai escriure guio llarg",
             }),
           ],
           { stopReason: "toolUse" },
@@ -858,7 +845,7 @@ describe("Personal agent modules (identity, memory, skills, routines)", () => {
           [fauxToolCall("update_style", { content: "# writing style\n- hacked\n" })],
           { stopReason: "toolUse" },
         ),
-        // Main turn 1 finishes with NO_REPLY after spawn_task + blocked memory_propose_update.
+        // Main turn 1 finishes with NO_REPLY after spawn_task + blocked save_note.
         fauxAssistantMessage("NO_REPLY"),
         // Background task returns long output with proposal after char 400.
         fauxAssistantMessage(longTaskOutput),
@@ -866,11 +853,11 @@ describe("Personal agent modules (identity, memory, skills, routines)", () => {
         (ctx) => {
           capturedMainFollowupSystem = JSON.stringify(ctx);
           return fauxAssistantMessage(
-            [fauxToolCall("memory_propose_update", { bullet: "Regla neta", reason: "Confirmat" })],
+            [fauxToolCall("save_note", { name: "regla", content: "Regla neta" })],
             { stopReason: "toolUse" },
           );
         },
-        // After user denies memory_propose_update, model tries to bypass via update_style in the same turn.
+        // After user denies save_note, model tries to bypass via update_style in the same turn.
         fauxAssistantMessage(
           [fauxToolCall("update_style", { content: "# writing style\n- bypass\n" })],
           { stopReason: "toolUse" },

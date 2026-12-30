@@ -3,6 +3,7 @@ import { lit, num, obj, opt, str, union, type Static } from "@earendil-works/pi-
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BotModule } from "./types.ts";
+import { commitWorkspaceChange } from "./workspace-git.ts";
 
 const MAX_CURATED_MEMORY_BYTES = 4_096;
 const MAX_RECENT_LOGS_BYTES = 8_192;
@@ -181,6 +182,7 @@ export function createMemoryModule(workspaceDir: string, opts?: { now?: () => nu
         };
       }
       writeFileSync(memoryFile, next, "utf8");
+      commitWorkspaceChange(workspaceDir, `memory: ${cleanBullet.slice(0, 72)}`, ["MEMORY.md"]);
       return { output: [{ type: "text", text: `Added to MEMORY.md: ${cleanBullet}` }] };
     },
   });
@@ -204,7 +206,7 @@ export function createMemoryModule(workspaceDir: string, opts?: { now?: () => nu
       memory_recent_logs: { risk: "read" },
       memory_log: { risk: "read" },
       memory_propose_update: {
-        risk: "confirm",
+        risk: "owner",
         allowAlways: false,
         approvalTitle: "Update MEMORY.md",
         formatApproval: (args) => ({

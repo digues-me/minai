@@ -51,6 +51,8 @@ function key(server: string, target: Target) {
 export class T3Settlement {
   readonly #path: string;
   readonly #owned = new Set<string>();
+  readonly #ownedConversation = new Map<string, number>();
+  readonly #readOnce = new Set<string>();
   readonly #reviews = new Map<string, { runId: string; updatedAt: string; conversationId: number; checking?: boolean }>();
 
   constructor(path: string) {
@@ -79,7 +81,9 @@ export class T3Settlement {
         const environmentId = record(record(args.threads[index]).target).environmentId;
         if (environmentId != null && typeof environmentId !== "string") continue;
         if (typeof entry.threadId === "string" && entry.threadId.trim() && "runId" in entry) {
-          this.#owned.add(key(server, { threadId: entry.threadId, environmentId: environmentId ?? undefined }));
+          const k = key(server, { threadId: entry.threadId, environmentId: environmentId ?? undefined });
+          this.#owned.add(k);
+          this.#ownedConversation.set(k, conversationId);
         }
       }
       this.#save();
@@ -92,13 +96,17 @@ export class T3Settlement {
     if (tool === "t3_thread_launch") {
       if (typeof data.projectId !== "string" || !data.projectId || !("runId" in data)) return;
       this.#owned.add(id);
+      this.#ownedConversation.set(id, conversationId);
       this.#save();
-      return "Follow this launch through completion. Read its final answer with t3_thread_read before reporting success.";
+      return "Follow this launch through completion. Wait for it with t3_wait_run, read its final answer with t3_thread_read before reporting success, and call verify_t3_completion when verified.";
     }
     if (!this.#owned.has(id)) return;
     this.#reviews.delete(id);
     if (tool === "t3_thread_wait" && data.status === "completed" && data.timedOut === false && !data.next) {
       return "Read the final answer with t3_thread_read and verify the whole assignment. A finished run alone is insufficient.";
+    }
+    if (tool === "t3_thread_read") {
+      this.#readOnce.add(id);
     }
     if (tool !== "t3_thread_read" || args.textOffset || !Array.isArray(data.items)) return;
     const thread = record(data.thread);
@@ -156,6 +164,18 @@ export class T3Settlement {
         after.settled !== true || after.archived !== false || after.activeRunId !== null || after.status !== "completed") throw Error("T3 settle could not be verified.");
     this.#reviews.delete(id);
     this.#owned.delete(id);
+    this.#ownedConversation.delete(id);
+    this.#readOnce.delete(id);
     this.#save();
+  }
+
+  hasPendingLaunchForConversation(conversationId: number): boolean {
+    if (!conversationId) return false;
+    for (const [id, convId] of this.#ownedConversation.entries()) {
+      if (convId === conversationId && this.#owned.has(id) && !this.#readOnce.has(id)) {
+        return true;
+      }
+    }
+    return false;
   }
 }

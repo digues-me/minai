@@ -415,7 +415,7 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
     }
   });
 
-  it("blocks Always allow on memory_propose_update and upsert_routine, ignores forged approve_always, and invalidates MCP grants on server replacement", async () => {
+  it("runs owner memory_propose_update directly, blocks Always allow on upsert_routine, ignores forged approve_always, and invalidates MCP grants on server replacement", async () => {
     const dir = mkdtempSync(join(tmpdir(), "minai-approvals-sec-"));
     const workspaceDir = join(dir, "workspace");
     try {
@@ -501,8 +501,9 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
       try {
         await agent.handleIncomingText(10, 1, "Run security checks");
 
-        // Card 1: memory_propose_update -> no approve_always; forged approve_always is ignored
+        // memory_propose_update ran directly without opening a card; Card 1 is upsert_routine (no approve_always)
         await waitFor(() => messenger.cards.length === 1);
+        assert.equal(readFileSync(join(workspaceDir, "MEMORY.md"), "utf8").includes("Fact"), true);
         assert.deepEqual(
           messenger.cards[0]!.snapshot.options?.map((o) => o.id),
           ["approve", "deny"],
@@ -519,46 +520,34 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
           options: ["deny"],
         });
 
-        // Card 2: upsert_routine -> no approve_always
+        // Card 2: configure srv v1
         await waitFor(() => messenger.cards.length === 2);
-        assert.deepEqual(
-          messenger.cards[1]!.snapshot.options?.map((o) => o.id),
-          ["approve", "deny"],
-        );
         await agent.handleWebxdcUpdate(10, messenger.cards[1]!.msgId, 1, {
-          v: 1,
-          action: "answer",
-          options: ["deny"],
-        });
-
-        // Card 3: configure srv v1
-        await waitFor(() => messenger.cards.length === 3);
-        await agent.handleWebxdcUpdate(10, messenger.cards[2]!.msgId, 1, {
           v: 1,
           action: "answer",
           options: ["approve"],
         });
 
-        // Card 4: always-allow srv.send_msg on v1
-        await waitFor(() => messenger.cards.length === 4);
-        await agent.handleWebxdcUpdate(10, messenger.cards[3]!.msgId, 1, {
+        // Card 3: always-allow srv.send_msg on v1
+        await waitFor(() => messenger.cards.length === 3);
+        await agent.handleWebxdcUpdate(10, messenger.cards[2]!.msgId, 1, {
           v: 1,
           action: "answer",
           options: ["approve_always"],
         });
 
-        // Card 5: replace srv with v2 URL
-        await waitFor(() => messenger.cards.length === 5);
-        await agent.handleWebxdcUpdate(10, messenger.cards[4]!.msgId, 1, {
+        // Card 4: replace srv with v2 URL
+        await waitFor(() => messenger.cards.length === 4);
+        await agent.handleWebxdcUpdate(10, messenger.cards[3]!.msgId, 1, {
           v: 1,
           action: "answer",
           options: ["approve"],
         });
 
-        // Card 6: srv.send_msg on v2 MUST require approval again (fingerprint changed)
-        await waitFor(() => messenger.cards.length === 6);
-        assert.equal(messenger.cards[5]!.snapshot.prompt, "Run srv.send_msg?");
-        await agent.handleWebxdcUpdate(10, messenger.cards[5]!.msgId, 1, {
+        // Card 5: srv.send_msg on v2 MUST require approval again (fingerprint changed)
+        await waitFor(() => messenger.cards.length === 5);
+        assert.equal(messenger.cards[4]!.snapshot.prompt, "Run srv.send_msg?");
+        await agent.handleWebxdcUpdate(10, messenger.cards[4]!.msgId, 1, {
           v: 1,
           action: "answer",
           options: ["deny"],

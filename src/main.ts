@@ -225,7 +225,7 @@ async function main(): Promise<void> {
     askTimeoutMs: Number(process.env.ASK_TIMEOUT_SECONDS ?? "3600") * 1000,
     maxReplyChars: Number(process.env.MAX_REPLY_CHARS ?? "900"),
     replyBubbleDelayMs,
-    maxTurns: Number(process.env.MAX_TURNS ?? "8"),
+    maxTurns: Number(process.env.MAX_TURNS ?? "24"),
     maxDailyCostUsd,
     maxBackgroundCostUsd,
     compactThresholdTokens,

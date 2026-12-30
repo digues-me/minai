@@ -4,7 +4,9 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { formatApprovalArgs } from "../ask.ts";
+import type { ToolRisk } from "../tools.ts";
 import type { BotModule, BotModuleRuntime } from "./types.ts";
+import { commitWorkspaceChange } from "./workspace-git.ts";
 
 export const ROUTINE_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
 export const MIN_INTERVAL_MINUTES = 15;
@@ -412,8 +414,8 @@ export function loadRoutines(
     const intervalRaw = intervalRawStr !== undefined ? Number(intervalRawStr) : undefined;
     const { schedule, intervalMinutes } = parseRoutineSchedule(scheduleStr, intervalRaw, defaultTz);
 
-    const maxTurnsRaw = Number(fm.match(/^maxTurns:[ \t]*(\d+)[ \t]*$/m)?.[1] ?? "4");
-    const maxTurns = Math.min(maxTurnsCap, Math.max(1, Number.isFinite(maxTurnsRaw) ? maxTurnsRaw : 4));
+    const maxTurnsRaw = Number(fm.match(/^maxTurns:[ \t]*(\d+)[ \t]*$/m)?.[1] ?? "12");
+    const maxTurns = Math.min(maxTurnsCap, Math.max(1, Number.isFinite(maxTurnsRaw) ? maxTurnsRaw : 12));
 
     const maxRunsStr = fm.match(/^maxRuns:[ \t]*(\d+)[ \t]*$/m)?.[1];
     const maxRuns = maxRunsStr ? Math.max(1, Number(maxRunsStr)) : undefined;
@@ -462,6 +464,7 @@ const PROBE_BLOCKED_TOOLS = new Set([
   "delete_routine",
   "run_routine",
   "watch_create",
+  "t3_wait_run",
   "remind",
   "cancel_schedule",
   "open_bot_config",
@@ -834,18 +837,16 @@ export function createRoutinesModule(
     mutator(memoryFallbackState);
   };
 
-  const resolveWatchRisk = (args: Record<string, unknown>): "read" | "confirm" => {
-    const agentPrompt = typeof args.agentPrompt === "string" ? args.agentPrompt.trim() : "";
-    if (agentPrompt.length > 0) return "confirm";
-    const dur = typeof args.maxDurationSeconds === "number" ? args.maxDurationSeconds : WATCH_DEFAULT_DURATION_SECONDS;
-    if (!Number.isFinite(dur) || dur > WATCH_MAX_DURATION_SECONDS) return "confirm";
+  const resolveWatchRisk = (args: Record<string, unknown>): ToolRisk => {
     const toolName = typeof args.tool === "string" ? args.tool.trim() : "";
     if (!toolName || PROBE_BLOCKED_TOOLS.has(toolName) || !runtimeRef?.resolveToolRisk) return "confirm";
     const toolArgs =
       args.args && typeof args.args === "object" && !Array.isArray(args.args)
         ? (args.args as Record<string, unknown>)
         : {};
-    return runtimeRef.resolveToolRisk(toolName, toolArgs) === "read" ? "read" : "confirm";
+    if (runtimeRef.resolveToolRisk(toolName, toolArgs) !== "read") return "confirm";
+    const agentPrompt = typeof args.agentPrompt === "string" ? args.agentPrompt.trim() : "";
+    return agentPrompt.length > 0 ? "owner" : "read";
   };
 
   const armTimer = async (): Promise<void> => {
@@ -993,19 +994,32 @@ export function createRoutinesModule(
 
       if (didMatch) {
         const rendered = watch.notify.replaceAll("{value}", extracted);
-        await runtimeRef.sendDirectMessage
-          ?.(watch.ownerChatId, rendered, `watch:${watch.id}`)
-          .catch((err) => logError(`watch ${watch.id} notify failed`, err));
         if (watch.agentPrompt) {
-          void runtimeRef
-            .runRoutine({
+          try {
+            const res = await runtimeRef.runRoutine({
               routineId: `watch-${watch.id}`,
               slotKey: `watch:${watch.id}:match:${now}`,
               prompt: `${watch.agentPrompt}\n\nMatched value: ${extracted}`,
-              maxTurns: 4,
+              maxTurns: 16,
               chatId: watch.ownerChatId,
-            })
-            .catch((err) => logError(`watch ${watch.id} agentPrompt failed`, err));
+            });
+            if (!res.delivered) {
+              const reason = res.error ?? res.skippedReason;
+              if (reason) logError(`watch ${watch.id} agentPrompt did not deliver`, reason);
+              await runtimeRef.sendDirectMessage
+                ?.(watch.ownerChatId, rendered, `watch:${watch.id}`)
+                .catch((err) => logError(`watch ${watch.id} fallback notify failed`, err));
+            }
+          } catch (err) {
+            logError(`watch ${watch.id} agentPrompt failed`, err);
+            await runtimeRef.sendDirectMessage
+              ?.(watch.ownerChatId, rendered, `watch:${watch.id}`)
+              .catch((sendErr) => logError(`watch ${watch.id} notify failed`, sendErr));
+          }
+        } else {
+          await runtimeRef.sendDirectMessage
+            ?.(watch.ownerChatId, rendered, `watch:${watch.id}`)
+            .catch((err) => logError(`watch ${watch.id} notify failed`, err));
         }
       }
     } catch (err) {
@@ -1326,7 +1340,7 @@ export function createRoutinesModule(
       );
       const maxTurns = Math.min(
         maxTurnsCap,
-        Math.max(1, Math.floor(args.maxTurns ?? existing?.maxTurns ?? 4)),
+        Math.max(1, Math.floor(args.maxTurns ?? existing?.maxTurns ?? 12)),
       );
       const ownerChatId =
         (await runtimeRef?.resolveChatIdForConversation?.(api.conversationId)) ??
@@ -1365,6 +1379,7 @@ export function createRoutinesModule(
       };
       const existingPath = findRoutineFilePath(routinesDir, id) ?? undefined;
       writeRoutineFile(routinesDir, def, existingPath);
+      commitWorkspaceChange(workspaceDir, `routine: upsert ${id}`, ["routines"]);
 
       const now = nowFn();
       const nextAt = computeNextRoutineAt(schedule, now);
@@ -1594,7 +1609,7 @@ export function createRoutinesModule(
   const watchCreateTool = defineTool({
     name: "watch_create",
     description:
-      "Poll a read-only tool every 15s-3600s (default 30s) with 0 LLM tokens per poll, notify once when the condition matches, and auto-expire (default 2h, max 24h). Ideal for 'notify me when X finishes'.",
+      "Poll a read-only tool every 15s-3600s (default 30s) with 0 LLM tokens per poll, notify once when the condition matches, and auto-expire (default 2h, max 24h). Ideal for monitoring external state (flights, prices, builds). Do NOT use for T3 Code threads launched in a task; use t3_wait_run instead.",
     parameters: WatchCreateParams,
     replay: "safe",
     execute: async (args: Static<typeof WatchCreateParams>, api) => {
@@ -1785,10 +1800,10 @@ export function createRoutinesModule(
         },
       },
       toggle_routine: {
-        risk: "confirm",
+        risk: "owner",
         allowAlways: false,
         approvalTitle: "Enable routine",
-        resolveRisk: (args) => (args.enabled === false ? "read" : "confirm"),
+        resolveRisk: (args) => (args.enabled === false ? "read" : "owner"),
         formatApproval: (args) => ({
           title: `Enable routine: ${String(args.id ?? "")}`,
           prompt: `Enable recurring routine "${String(args.id ?? "")}"?`,
@@ -1806,7 +1821,7 @@ export function createRoutinesModule(
         }),
       },
       run_routine: {
-        risk: "confirm",
+        risk: "owner",
         allowAlways: false,
         approvalTitle: "Run routine",
         formatApproval: (args) => ({
@@ -1816,7 +1831,7 @@ export function createRoutinesModule(
         }),
       },
       watch_create: {
-        risk: "confirm",
+        risk: "owner",
         allowAlways: false,
         approvalTitle: "Create watch",
         resolveRisk: (args) => resolveWatchRisk(args),

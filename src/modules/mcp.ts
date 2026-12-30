@@ -919,6 +919,125 @@ export function createMcpModule(workspaceDir: string, opts: McpModuleOptions = {
   const settlement = new T3Settlement(join(workspaceDir, ".t3-launches.json"));
   const serverKey = (name: string) => JSON.stringify([name, manager.getServerFingerprint(name)]);
 
+  const waitRunParams = obj({
+    server: str({ description: "MCP server name (e.g. t3-code)" }),
+    threadId: str({ description: "T3 thread ID returned by t3_thread_launch or create_threads" }),
+    runId: opt(str({ description: "Optional run ID returned by t3_thread_launch" })),
+    environmentId: opt(str({ description: "Optional environment ID if targeting a remote environment" })),
+    maxMinutes: opt(num({ description: "Maximum minutes to wait before returning (1-30, default 15)" })),
+  });
+  const t3WaitRun = defineTool({
+    name: "t3_wait_run",
+    description:
+      "Wait for a launched T3 Code thread run to finish in-task (polls t3_thread_wait internally in chunks with zero extra LLM turns, never needing watch_create). After it completes, call t3_thread_read to read and verify the final answer, deliver results to the user, and call verify_t3_completion.",
+    parameters: waitRunParams,
+    replay: "safe",
+    execute: async (args: Static<typeof waitRunParams>, api, ctx) => {
+      const maxMinutes = Math.min(30, Math.max(1, Math.floor(args.maxMinutes ?? 15)));
+      const deadline = Date.now() + maxMinutes * 60_000;
+      const chunkTimeoutMs = 45_000;
+      const baseCallArgs: Record<string, unknown> = {
+        threadId: args.threadId,
+        ...(args.runId ? { runId: args.runId } : {}),
+        ...(args.environmentId ? { environmentId: args.environmentId } : {}),
+        untilDelegatedWorkSettled: true,
+        timeoutMs: chunkTimeoutMs,
+      };
+      let polls = 0;
+      let lastRaw = "";
+      try {
+        while (Date.now() < deadline) {
+          if (ctx.abortSignal?.aborted) {
+            return {
+              output: [{ type: "text", text: JSON.stringify({ status: "aborted", threadId: args.threadId, polls }) }],
+            };
+          }
+          const remainingMs = Math.max(1_000, deadline - Date.now());
+          const chunkMs = Math.min(chunkTimeoutMs, remainingMs);
+          const callArgs = { ...baseCallArgs, timeoutMs: chunkMs };
+          const pollStart = Date.now();
+          const client = await manager.connectServer(args.server);
+          const result = await client.callTool("t3_thread_wait", callArgs, {
+            signal: ctx.abortSignal,
+            timeoutMs: chunkMs + 15_000,
+          });
+          polls += 1;
+          const textBlock = result.content?.find((c): c is { type: "text"; text: string } => c.type === "text");
+          lastRaw = textBlock?.text ?? JSON.stringify(result.structuredContent ?? {});
+          if (result.isError) {
+            return { isError: true, output: [{ type: "text", text: lastRaw || "t3_thread_wait failed" }] };
+          }
+          let parsed: Record<string, unknown> = {};
+          if (result.structuredContent && typeof result.structuredContent === "object" && !Array.isArray(result.structuredContent)) {
+            parsed = result.structuredContent as Record<string, unknown>;
+          } else if (textBlock?.text) {
+            try {
+              const objParsed = JSON.parse(textBlock.text);
+              if (objParsed && typeof objParsed === "object" && !Array.isArray(objParsed)) {
+                parsed = objParsed as Record<string, unknown>;
+              }
+            } catch {
+              // Non-JSON response; return immediately.
+              return { output: [{ type: "text", text: lastRaw }] };
+            }
+          }
+          const timedOut = parsed.timedOut === true;
+          if (!timedOut) {
+            const note = settlement.observe(
+              serverKey(args.server),
+              "t3_thread_wait",
+              callArgs,
+              result,
+              api.conversationId,
+              Buffer.byteLength(lastRaw, "utf8"),
+            );
+            const finalText = note ? `${lastRaw}\n\n[t3 settlement: ${note}]` : lastRaw;
+            return { output: [{ type: "text", text: finalText }] };
+          }
+          // Guard against tight polling if the server returned timedOut early.
+          const elapsedMs = Date.now() - pollStart;
+          const minPollMs = 2_000;
+          if (elapsedMs < minPollMs && Date.now() < deadline && !ctx.abortSignal?.aborted) {
+            const delayMs = Math.min(minPollMs - elapsedMs, Math.max(0, deadline - Date.now()));
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(() => {
+                ctx.abortSignal?.removeEventListener("abort", onAbort);
+                resolve();
+              }, delayMs);
+              const onAbort = () => {
+                clearTimeout(timer);
+                resolve();
+              };
+              ctx.abortSignal?.addEventListener("abort", onAbort, { once: true });
+            });
+          }
+        }
+        return {
+          output: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                timedOut: true,
+                threadId: args.threadId,
+                polls,
+                waitedMinutes: maxMinutes,
+                note: "T3 run is still working after waiting. Read current progress with t3_thread_read or report that it is still running.",
+              }),
+            },
+          ],
+        };
+      } catch (err) {
+        if (err instanceof McpSessionExpiredError || err instanceof McpConnectionClosedError) {
+          await manager.disconnectServer(args.server);
+        }
+        return {
+          isError: true,
+          output: [{ type: "text", text: `t3_wait_run error: ${err instanceof Error ? err.message : String(err)}` }],
+        };
+      }
+    },
+  });
+
   const verificationParams = obj({
     server: str(),
     threadId: str(),
@@ -1194,6 +1313,7 @@ function stageMcpImageOutputs(
       mcpListServers,
       mcpListTools,
       mcpCall,
+      t3WaitRun,
       verifyCompletion,
       mcpConfigureServer,
       mcpRemoveServer,
@@ -1205,9 +1325,22 @@ function stageMcpImageOutputs(
   return {
     name: "mcp",
     extension,
+    hasPendingT3Launch: (conversationId: number) => settlement.hasPendingLaunchForConversation(conversationId),
     policies: {
       mcp_list_servers: { risk: "read" },
       mcp_list_tools: { risk: "read" },
+      t3_wait_run: {
+        risk: "confirm",
+        resolveRisk: (args) => {
+          const server = typeof args.server === "string" ? args.server : "";
+          return server && manager.resolveToolRisk(server, "t3_thread_wait") === "read" ? "read" : "confirm";
+        },
+        approvalTitle: "Wait for T3 run",
+        formatApproval: (args) => ({
+          prompt: `Wait for T3 thread ${String(args.threadId ?? "")} on ${String(args.server ?? "")}?`,
+          details: formatApprovalArgs(args),
+        }),
+      },
       mcp_reload: {
         risk: "confirm",
         allowAlways: false,

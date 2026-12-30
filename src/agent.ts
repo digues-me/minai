@@ -106,14 +106,15 @@ import {
 } from "./media.ts";
 import { parseVoiceReplyMode, type SpeechClient, type VoiceReplyMode } from "./speech.ts";
 import type { BotModule, BotModuleRuntime } from "./modules/types.ts";
-import type { RegisteredBotTool, ToolPolicyMeta } from "./tools.ts";
+import { commitWorkspaceChange } from "./modules/workspace-git.ts";
+import type { RegisteredBotTool, ToolPolicyMeta, ToolRisk } from "./tools.ts";
 
 export const CONFIRM_TOOL_DESCRIPTION_HINT =
   "Call directly to propose this action; an approval card opens automatically before anything runs. Never ask for permission first.";
 export const CONDITIONAL_CONFIRM_TOOL_DESCRIPTION_HINT =
   "Call directly; if confirmation is needed, an approval card opens automatically before anything runs. Never ask for permission first.";
 const INTERACTIVE_THINKING_LEVEL = "low" as const;
-const ROUTINE_THINKING_LEVEL = "off" as const;
+const ROUTINE_THINKING_LEVEL = "low" as const;
 
 export function annotateConfirmToolDescription<T extends ToolRegistration>(
   tool: T,
@@ -252,13 +253,14 @@ const AUTOMATED_BLOCKED_TOOL_NAMES = new Set([
   "remind",
   "react_to_message",
   "send_gif",
-  "send_file",
   "send_voice",
   "bash",
   "cancel_schedule",
   "open_bot_config",
   "update_workspace_doc",
   "update_style",
+  "set_model",
+  "set_bot_name",
   "spawn_task",
   "task_status",
   "task_steer",
@@ -1455,7 +1457,7 @@ export class AskBotAgent {
         ? Math.max(0, Math.floor(options.replyBubbleDelayMs))
         : DEFAULT_REPLY_BUBBLE_DELAY_MS;
     const sleepFn = options.sleep ?? sleepWithContext;
-    const maxTurns = options.maxTurns ?? 8;
+    const maxTurns = options.maxTurns ?? 24;
     const maxDailyCostUsd = options.maxDailyCostUsd ?? 0.5;
     const maxBackgroundCostUsd = options.maxBackgroundCostUsd ?? Number((maxDailyCostUsd * 0.4).toFixed(4));
     const compactThresholdTokens =
@@ -1807,6 +1809,7 @@ export class AskBotAgent {
       "set_bot_name",
       "set_bot_avatar_pack",
       "set_model",
+      "watch_create",
     ]);
     const NARRATOR_THROTTLE_MS = 30_000;
     const MAX_RETAINED_TERMINAL_TASKS = 30;
@@ -1954,7 +1957,7 @@ export class AskBotAgent {
                 agent: {
                   model: desiredModel,
                   thinkingLevel: INTERACTIVE_THINKING_LEVEL,
-                  maxTurns: Math.max(maxTurns, 16),
+                  maxTurns: Math.max(maxTurns, 32),
                   tools: { remove: [spawnTaskTool, taskStatusTool, taskSteerTool, taskStopTool] },
                 },
               },
@@ -2020,20 +2023,43 @@ export class AskBotAgent {
 
           try {
             const clock = formatClockPrefix(nowFn(), timeZone);
+            const t3Hint =
+              task.input.kind === "t3"
+                ? " For T3 Code launches, wait in-task with t3_wait_run (never watch_create), read the final answer with t3_thread_read, deliver verified results to the user, and call verify_t3_completion when complete."
+                : "";
             const sub = await childConv.submit(
               {
                 type: "input",
                 content:
                   `${clock} [Background task (${task.input.kind}): ${task.input.title}]\n${task.input.brief}\n\n` +
-                  `[Execution requirements: verify everything with real tools before answering; for web search, stores/Amazon, or JS-rendered pages use the chrome-devtools browser MCP (not raw curl); when results are visual and seeing each item helps the user decide (products, places, designs, screenshots, charts), attach up to 3-4 key images via send_file with each item's concise details in caption (and finish with NO_REPLY if those bubbles cover the whole answer, never spamming images or sending broken/logo placeholders); if blocked by a concrete technical issue like CAPTCHA, login wall, or error, state that exact blocker plainly.]`,
+                  `[Execution requirements: verify everything with real tools before answering; for web search, stores/Amazon, or JS-rendered pages use the chrome-devtools browser MCP (not raw curl); when results are visual and seeing each item helps the user decide (products, places, designs, screenshots, charts), attach up to 3-4 key images via send_file with each item's concise details in caption (and finish with NO_REPLY if those bubbles cover the whole answer, never spamming images or sending broken/logo placeholders); if blocked by a concrete technical issue like CAPTCHA, login wall, or error, state that exact blocker plainly.${t3Hint}]`,
                 requestId: `bgtask:${taskId}`,
               },
               ctx,
             );
-            const settled = await sub.wait(ctx);
+            let settled = await sub.wait(ctx);
             if (runtime.signal.aborted) {
               // Abort handler owns finalizing the card and terminating the task.
               return;
+            }
+            // Grace summary turn on turn_limit so collected findings are delivered instead of silently discarded.
+            if (settled.status === "unanswered" && settled.reason === "turn_limit") {
+              await childConv.configure({ maxTurns: 1 }, ctx);
+              try {
+                const grace = await childConv.submit(
+                  {
+                    type: "input",
+                    content:
+                      "Turn limit reached. Do NOT call any tools. Reply directly in the user's language summarizing what you verified so far, any concrete blocker, and what remains.",
+                    requestId: `bgtask:${taskId}:grace`,
+                  },
+                  ctx,
+                );
+                settled = await grace.wait(ctx);
+              } finally {
+                await childConv.configure({ maxTurns: Math.max(maxTurns, 32) }, ctx).catch(() => {});
+              }
+              if (runtime.signal.aborted) return;
             }
             if (settled.status === "unanswered" && settled.reason === "aborted") {
               await finalizeTaskCard(taskId, "stopped", "Aturada", ctx);
@@ -2727,6 +2753,7 @@ export class AskBotAgent {
         }
         mkdirSync(options.workspaceDir, { recursive: true });
         writeFileSync(targetPath, `${content}\n`, "utf8");
+        commitWorkspaceChange(options.workspaceDir, `workspace: update ${args.file}`, [args.file]);
         return {
           output: [{ type: "text", text: JSON.stringify({ ok: true, file: args.file, chars: content.length }) }],
         };
@@ -2913,6 +2940,23 @@ export class AskBotAgent {
             return { messages: expanded };
           },
           onYield: async (answer, api, ctx) => {
+            // If a background task launched a T3 thread and tries to finish without reading it,
+            // intercept BEFORE yield/delivery so no premature "still running" message or Done card is sent.
+            if (modules.some((m) => m.hasPendingT3Launch?.(api.conversationId))) {
+              const doc = await getHarness().snapshot(BotStateDoc, ctx);
+              const isBgTask = Boolean(doc?.interactiveTaskConversations?.[String(api.conversationId)]);
+              if (isBgTask) {
+                const alreadyNudged = await api.memo<boolean>("askbot.t3.nudged", ctx);
+                if (!alreadyNudged) {
+                  await api.memo("askbot.t3.nudged", true, ctx);
+                  return {
+                    kind: "continue",
+                    continue:
+                      "<harness>You launched a T3 Code thread in this task that has not been read yet. Call t3_wait_run to wait for it, then t3_thread_read to inspect the final answer, deliver the verified results to the user, and call verify_t3_completion if complete.</harness>",
+                  };
+                }
+              }
+            }
             const text = extractAssistantText(answer);
             if (Array.from(text).length <= maxReplyChars) return undefined;
 
@@ -3210,9 +3254,11 @@ export class AskBotAgent {
               return { block: "Daily background spend limit reached" };
             }
             if (isInteractiveBgTask && BACKGROUND_TASK_DISALLOWED_TOOLS.has(call.name)) {
-              return {
-                block: `Tool "${call.name}" is disabled inside background tasks. Return any proposed memory, style, or workspace changes as plain text in your final answer.`,
-              };
+              const reason =
+                call.name === "watch_create"
+                  ? `Tool "watch_create" is disabled inside background tasks. Wait in-task directly (use t3_wait_run for T3 Code threads) and deliver the final result here.`
+                  : `Tool "${call.name}" is disabled inside background tasks. Return any proposed memory, style, or workspace changes as plain text in your final answer.`;
+              return { block: reason };
             }
             if (turnDeniedByConv.has(api.conversationId) && POST_DENIAL_BLOCKED_TOOLS.has(call.name)) {
               return {
@@ -3241,7 +3287,7 @@ export class AskBotAgent {
             };
             const approvalScope = resolveApprovalScope();
             const computeRisk = (): "read" | "confirm" => {
-              let resolved = policy?.risk ?? "confirm";
+              let resolved: ToolRisk = policy?.risk ?? "confirm";
               if (policy?.resolveRisk) {
                 try {
                   resolved = policy.resolveRisk(argsObj);
@@ -3250,6 +3296,7 @@ export class AskBotAgent {
                 }
               }
               if (resolved === "read") return "read";
+              if (resolved === "owner") return isInteractiveConv ? "read" : "confirm";
               if (isInteractiveConv && approvalScope && approvals.has(approvalScope.key)) return "read";
               return "confirm";
             };
@@ -3622,17 +3669,17 @@ export class AskBotAgent {
     this.#harness.resume();
   }
 
-  #resolveToolRisk(toolName: string, args: Record<string, unknown>): "read" | "confirm" {
+  #resolveToolRisk(toolName: string, args: Record<string, unknown>): ToolRisk {
     const policy = this.#policyByTool.get(toolName);
     if (!policy) return "confirm";
     if (policy.resolveRisk) {
       try {
-        return policy.resolveRisk(args) === "read" ? "read" : "confirm";
+        return policy.resolveRisk(args);
       } catch {
         return "confirm";
       }
     }
-    return policy.risk === "read" ? "read" : "confirm";
+    return policy.risk;
   }
 
   async #invokeReadTool(
@@ -3640,7 +3687,13 @@ export class AskBotAgent {
     args: Record<string, unknown>,
     timeoutMs = 5_000,
   ): Promise<{ ok: boolean; text: string; isError?: boolean }> {
-    if (AUTOMATED_BLOCKED_TOOL_NAMES.has(toolName) || toolName === "memory_log" || toolName === "ask_user" || toolName === "set_model") {
+    if (
+      AUTOMATED_BLOCKED_TOOL_NAMES.has(toolName) ||
+      toolName === "memory_log" ||
+      toolName === "ask_user" ||
+      toolName === "set_model" ||
+      toolName === "t3_wait_run"
+    ) {
       return { ok: false, text: `Tool "${toolName}" is not allowed as a probe`, isError: true };
     }
     if (this.#resolveToolRisk(toolName, args) !== "read") {
@@ -3959,7 +4012,26 @@ export class AskBotAgent {
         },
         context,
       );
-      const settled = await sub.wait(context);
+      let settled = await sub.wait(context);
+      if (settled.status === "unanswered" && settled.reason === "turn_limit") {
+        await conv.configure({ maxTurns: 1 }, context);
+        try {
+          const grace = await conv.submit(
+            {
+              type: "input",
+              content:
+                "Turn limit reached. Do NOT call any tools. Reply directly in the user's language summarizing what you verified so far, any concrete blocker, and what remains (or NO_REPLY if nothing is worth reporting).",
+              requestId: `${params.slotKey}:grace`,
+            },
+            context,
+          );
+          settled = await grace.wait(context);
+        } catch {
+          // Keep original turn_limit settled result if grace summary fails.
+        } finally {
+          await conv.configure({ maxTurns: effectiveMaxTurns }, context).catch(() => {});
+        }
+      }
       const usageAfter = totalUsageCost(await this.#harness.snapshot(UsageDoc, conv.id, context));
       const deltaCost = Math.max(0, usageAfter - usageBefore);
       if (deltaCost > 0) {
