@@ -81,7 +81,11 @@ import {
   type BotConfigSnapshot,
 } from "./bot-config.ts";
 import { classifyToolCategory, createTaskNarrator, initialTaskPhrases, type TaskNarrator } from "./narrator.ts";
-import { formatBotDiagnostics, summarizeBackgroundTaskDiagnostics } from "./diagnostics.ts";
+import {
+  formatBotDiagnostics,
+  summarizeBackgroundTaskDeliveredMedia,
+  summarizeBackgroundTaskDiagnostics,
+} from "./diagnostics.ts";
 import { normalizeChatTypography, stylePrefersNoTrailingPeriods } from "./typography.ts";
 import {
   computeNextRoutineAt,
@@ -1717,6 +1721,43 @@ export class AskBotAgent {
                   doc.recentNotificationsByChat[key] = list;
                 }, ctx);
               }
+            } else if (!isInteractiveChat) {
+              const bgTaskForConv =
+                owningBgTask ??
+                Object.values(state?.tasksById ?? {}).find(
+                  (t) => t.childConversationId === runtime.conversationId,
+                );
+              if (bgTaskForConv && conv) {
+                let mediaSummary: string | undefined;
+                let taskTrace: string | undefined;
+                try {
+                  const view = await conv.context(ctx);
+                  mediaSummary = summarizeBackgroundTaskDeliveredMedia(view.messages);
+                  taskTrace = summarizeBackgroundTaskDiagnostics(view.messages);
+                } catch {
+                  // Best-effort diagnostics; never block delivery.
+                }
+                if (mediaSummary) {
+                  await harness.commit(async (tx) => {
+                    const doc = await tx.doc(BotStateDoc);
+                    if (!doc.recentNotificationsByChat) doc.recentNotificationsByChat = {};
+                    const key = String(chatId);
+                    const list = doc.recentNotificationsByChat[key] ?? [];
+                    const traceSuffix = taskTrace ? `\n[task trace: ${taskTrace}]` : "";
+                    list.push({
+                      at: nowFn(),
+                      source: `task:${bgTaskForConv.taskId}`,
+                      text: `[${bgTaskForConv.title}] ${mediaSummary}${traceSuffix}`,
+                    });
+                    const rec = doc.tasksById?.[bgTaskForConv.taskId];
+                    if (rec) {
+                      doc.tasksById![bgTaskForConv.taskId] = { ...rec, resultSummary: mediaSummary };
+                    }
+                    if (list.length > 5) list.splice(0, list.length - 5);
+                    doc.recentNotificationsByChat[key] = list;
+                  }, ctx);
+                }
+              }
             }
             if (isInteractiveChat || !isNoReply) {
               await options.messenger.sendPresence?.(chatId, "done", undefined, 4000);
@@ -1984,7 +2025,7 @@ export class AskBotAgent {
                 type: "input",
                 content:
                   `${clock} [Background task (${task.input.kind}): ${task.input.title}]\n${task.input.brief}\n\n` +
-                  `[Execution requirements: verify everything with real tools before answering; for web search, stores/Amazon, or JS-rendered pages use the chrome-devtools browser MCP (not raw curl); if blocked by a concrete technical issue like CAPTCHA, login wall, or error, state that exact blocker plainly.]`,
+                  `[Execution requirements: verify everything with real tools before answering; for web search, stores/Amazon, or JS-rendered pages use the chrome-devtools browser MCP (not raw curl); when results are visual and seeing each item helps the user decide (products, places, designs, screenshots, charts), attach up to 3-4 key images via send_file with each item's concise details in caption (and finish with NO_REPLY if those bubbles cover the whole answer, never spamming images or sending broken/logo placeholders); if blocked by a concrete technical issue like CAPTCHA, login wall, or error, state that exact blocker plainly.]`,
                 requestId: `bgtask:${taskId}`,
               },
               ctx,

@@ -178,3 +178,71 @@ export function summarizeBackgroundTaskDiagnostics(messages: readonly unknown[])
   }
   return clampSingleLine(parts.join("; "), 360);
 }
+
+/**
+ * Extracts a compact summary of files/images successfully delivered via `send_file`
+ * inside a background task, so the main interactive chat retains context even when
+ * the task finishes with `NO_REPLY`.
+ */
+export function summarizeBackgroundTaskDeliveredMedia(messages: readonly unknown[]): string | undefined {
+  const callsById = new Map<string, { caption?: string; filename?: string }>();
+  const pendingQueue: Array<{ caption?: string; filename?: string }> = [];
+  const delivered: string[] = [];
+
+  for (const raw of messages) {
+    if (!raw || typeof raw !== "object") continue;
+    const msg = raw as Record<string, unknown>;
+
+    if (msg.role === "assistant" && Array.isArray(msg.content)) {
+      for (const part of msg.content) {
+        if (!part || typeof part !== "object") continue;
+        const p = part as Record<string, unknown>;
+        if (p.type !== "toolCall" || p.name !== "send_file") continue;
+        const args = (p.arguments && typeof p.arguments === "object" ? p.arguments : {}) as Record<string, unknown>;
+        const meta = {
+          caption: typeof args.caption === "string" && args.caption.trim() ? args.caption.trim() : undefined,
+          filename: typeof args.filename === "string" && args.filename.trim() ? args.filename.trim() : undefined,
+        };
+        if (typeof p.id === "string" && p.id) {
+          callsById.set(p.id, meta);
+        } else {
+          pendingQueue.push(meta);
+        }
+      }
+      continue;
+    }
+
+    if (msg.role === "toolResult" && msg.toolName === "send_file") {
+      const id = typeof msg.toolCallId === "string" && msg.toolCallId ? msg.toolCallId : undefined;
+      const meta = id ? callsById.get(id) : pendingQueue.shift();
+      if (msg.isError === true) continue;
+
+      let resultFilename: string | undefined;
+      const text = extractToolResultText(msg.content).trim();
+      if (text) {
+        try {
+          const parsed = JSON.parse(text) as Record<string, unknown>;
+          if (typeof parsed.filename === "string" && parsed.filename.trim()) {
+            resultFilename = parsed.filename.trim();
+          }
+        } catch {
+          // ignore non-JSON tool result text
+        }
+      }
+
+      const label = meta?.caption
+        ? clampSingleLine(meta.caption, 280)
+        : (resultFilename ?? meta?.filename ?? "attachment");
+      delivered.push(label);
+    }
+  }
+
+  if (delivered.length === 0) return undefined;
+  const header = delivered.length === 1 ? "Sent 1 attachment:" : `Sent ${delivered.length} attachments:`;
+  const lines = [header, ...delivered.slice(0, 6).map((item) => `- ${item}`)];
+  if (delivered.length > 6) {
+    lines.push(`- (+${delivered.length - 6} more)`);
+  }
+  const joined = lines.join("\n");
+  return joined.length <= 1_200 ? joined : `${joined.slice(0, 1_199).trimEnd()}…`;
+}

@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import {
   formatBotDiagnostics,
   readDeployedCommit,
+  summarizeBackgroundTaskDeliveredMedia,
   summarizeBackgroundTaskDiagnostics,
 } from "../src/diagnostics.ts";
 
@@ -49,6 +50,63 @@ describe("bot diagnostics and deployed commit metadata", () => {
     assert.ok(trace.includes("mcp:chrome-devtools/new_page:1"));
     assert.ok(trace.includes("errors=1 (mcp_call: navigation timeout after 15s)"));
     assert.ok(trace.includes("empty_or_blocked=1"));
+  });
+
+  it("summarizes successful send_file media deliveries for background tasks that finish with NO_REPLY", () => {
+    assert.equal(summarizeBackgroundTaskDeliveredMedia([]), undefined);
+
+    const summary = summarizeBackgroundTaskDeliveredMedia([
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "call-1",
+            name: "send_file",
+            arguments: { url: "https://example.com/a.jpg", caption: "Logitech MX Vertical - 89 EUR [Amazon](https://amazon.es/dp/A)" },
+          },
+          {
+            type: "toolCall",
+            id: "call-2",
+            name: "send_file",
+            arguments: { url: "https://example.com/bad.jpg", caption: "Broken item" },
+          },
+          {
+            type: "toolCall",
+            id: "call-3",
+            name: "send_file",
+            arguments: { path: "outbox/chart.png" },
+          },
+        ],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "call-1",
+        toolName: "send_file",
+        isError: false,
+        content: [{ type: "text", text: JSON.stringify({ ok: true, msgId: 101, filename: "a.jpg", bytes: 4096 }) }],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "call-2",
+        toolName: "send_file",
+        isError: true,
+        content: [{ type: "text", text: "Failed to download file (HTTP 404)" }],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "call-3",
+        toolName: "send_file",
+        isError: false,
+        content: [{ type: "text", text: JSON.stringify({ ok: true, msgId: 102, filename: "chart.png", bytes: 8192 }) }],
+      },
+    ]);
+
+    assert.ok(summary);
+    assert.ok(summary.includes("Sent 2 attachments:"));
+    assert.ok(summary.includes("Logitech MX Vertical - 89 EUR"));
+    assert.ok(summary.includes("chart.png"));
+    assert.equal(summary.includes("Broken item"), false);
   });
 
   it("reads .deployed-commit and formats active model, rules, style, and skills", () => {

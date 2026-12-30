@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { BotModule } from "./types.ts";
 
 const MAX_SECTION_BYTES = 4_096;
+const MAX_SYSTEM_RULES_BYTES = 8_192;
 export const MAX_STYLE_BYTES = 2_048;
 export const MAX_STYLE_CHARS = 2_000;
 const DEFAULT_SYSTEM_RULES_PATH = fileURLToPath(new URL("../../templates/RULES.md", import.meta.url));
@@ -84,9 +85,9 @@ function loadImmutableSystemRules(rulesPath: string): string {
   if (!raw) {
     throw new Error(`Immutable system rules file is empty: ${rulesPath}`);
   }
-  if (Buffer.byteLength(raw, "utf8") <= MAX_SECTION_BYTES) return raw;
-  const suffix = "\n... [truncated to 4 KB]";
-  const budget = Math.max(64, MAX_SECTION_BYTES - Buffer.byteLength(suffix, "utf8"));
+  if (Buffer.byteLength(raw, "utf8") <= MAX_SYSTEM_RULES_BYTES) return raw;
+  const suffix = "\n... [truncated to 8 KB]";
+  const budget = Math.max(64, MAX_SYSTEM_RULES_BYTES - Buffer.byteLength(suffix, "utf8"));
   return `${truncateUtf8Bytes(raw, budget).trimEnd()}${suffix}`;
 }
 
