@@ -140,17 +140,55 @@ export function buildAssistantTaskTick(input: {
   };
 }
 
+const MAX_TASK_ENVELOPE_BYTES = 8192;
+
+function fitAssistantTaskEnvelope(env: {
+  payload: AssistantTaskSnapshot;
+  summary: string;
+  document?: string;
+}): { payload: AssistantTaskSnapshot; summary: string; document?: string } {
+  if (Buffer.byteLength(JSON.stringify(env), "utf8") <= MAX_TASK_ENVELOPE_BYTES) return env;
+  let payload: AssistantTaskSnapshot = { ...env.payload };
+  const rebuild = (p: AssistantTaskSnapshot) => ({ ...env, payload: p });
+  if (payload.phrases) {
+    const { phrases: _phrases, ...rest } = payload;
+    payload = rest;
+    if (Buffer.byteLength(JSON.stringify(rebuild(payload)), "utf8") <= MAX_TASK_ENVELOPE_BYTES) {
+      return rebuild(payload);
+    }
+  }
+  if (payload.resultSummary) {
+    const { resultSummary: _summary, ...rest } = payload;
+    payload = rest;
+    if (Buffer.byteLength(JSON.stringify(rebuild(payload)), "utf8") <= MAX_TASK_ENVELOPE_BYTES) {
+      return rebuild(payload);
+    }
+  }
+  if (payload.steps) {
+    const { steps: _steps, ...rest } = payload;
+    payload = rest;
+    if (Buffer.byteLength(JSON.stringify(rebuild(payload)), "utf8") <= MAX_TASK_ENVELOPE_BYTES) {
+      return rebuild(payload);
+    }
+  }
+  if (payload.statusLine) {
+    const { statusLine: _line, ...rest } = payload;
+    payload = rest;
+  }
+  return rebuild(payload);
+}
+
 export function buildAssistantTaskEnvelope(
   snapshot: AssistantTaskSnapshot,
   opts: { isOpening?: boolean } = {},
 ): { payload: AssistantTaskSnapshot; summary: string; document?: string } {
   const detail = snapshot.statusLine ?? snapshot.phrases?.[0] ?? snapshot.state;
   const summary = clampSingleLine(`${snapshot.title}: ${detail}`, 160, snapshot.title);
-  return {
+  return fitAssistantTaskEnvelope({
     payload: snapshot,
     summary,
     ...(opts.isOpening ? { document: snapshot.title } : {}),
-  };
+  });
 }
 
 export function isIncomingTaskStopAction(payload: unknown): boolean {
