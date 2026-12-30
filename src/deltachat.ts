@@ -32,12 +32,14 @@ import {
   getBotConfigXdcBuffer,
   type BotConfigSnapshot,
 } from "./bot-config.ts";
-import type { FormSnapshot, SecretSnapshot } from "agent-chat-controls";
+import type { FormSnapshot, SecretSnapshot, TerminalSnapshot } from "agent-chat-controls";
 import {
   buildFormEnvelope,
   buildSecretEnvelope,
+  buildTerminalEnvelope,
   getFormXdcBuffer,
   getSecretXdcBuffer,
+  getTerminalXdcBuffer,
 } from "webxdc-native";
 import {
   buildPresenceEvent,
@@ -110,6 +112,9 @@ export interface BotMessenger {
   sendSecretUpdate?(chatId: number, msgId: number, snapshot: SecretSnapshot, isOpening: boolean): Promise<void>;
   sendFormCard?(chatId: number, cardId: string, openSnapshot: FormSnapshot): Promise<number>;
   sendFormUpdate?(chatId: number, msgId: number, snapshot: FormSnapshot, isOpening: boolean): Promise<void>;
+  sendTerminalCard?(chatId: number, cardId: string, openSnapshot: TerminalSnapshot): Promise<number>;
+  sendTerminalUpdate?(chatId: number, msgId: number, snapshot: TerminalSnapshot, isOpening: boolean): Promise<void>;
+  sendTerminalRealtimeData?(msgId: number, frame: Uint8Array): Promise<void>;
   fetchWebxdcUpdates(msgId: number, lastKnownSerial: number): Promise<Array<{ serial: number; payload: unknown }>>;
   sendPresence?(chatId: number, kind: PresenceKind, label?: string, ttlMs?: number): Promise<void>;
   sendBotAvatarPack?(chatId: number, filePath: string): Promise<number | null>;
@@ -654,6 +659,47 @@ export class DeltaChatTransport implements BotMessenger {
       serialized,
       envelope.summary,
     );
+  }
+
+  async sendTerminalCard(
+    chatId: number,
+    cardId: string,
+    openSnapshot: TerminalSnapshot,
+  ): Promise<number> {
+    const safeId = cardId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48);
+    const xdcPath = join(this.#xdcDir, `${safeId}.terminal.xdc`);
+    writeFileSync(xdcPath, getTerminalXdcBuffer());
+
+    const msgId = await this.#dc.rpc.sendMsg(this.#accountId, chatId, {
+      ...this.#emptyMessageData(),
+      file: xdcPath,
+      filename: `${safeId}.terminal.xdc`,
+    });
+    await this.sendTerminalUpdate(chatId, msgId, openSnapshot, true);
+    await this.#dc.rpc.sendWebxdcRealtimeAdvertisement(this.#accountId, msgId).catch(() => {});
+    return msgId;
+  }
+
+  async sendTerminalUpdate(
+    _chatId: number,
+    msgId: number,
+    snapshot: TerminalSnapshot,
+    isOpening: boolean,
+  ): Promise<void> {
+    const envelope = buildTerminalEnvelope(snapshot, { isOpening });
+    const serialized = JSON.stringify(envelope);
+    const key = `${msgId}:${JSON.stringify(envelope.payload)}`;
+    this.#selfUpdatePayloads.set(key, (this.#selfUpdatePayloads.get(key) ?? 0) + 1);
+    await this.#dc.rpc.sendWebxdcStatusUpdate(
+      this.#accountId,
+      msgId,
+      serialized,
+      envelope.summary,
+    );
+  }
+
+  async sendTerminalRealtimeData(msgId: number, frame: Uint8Array): Promise<void> {
+    await this.#dc.rpc.sendWebxdcRealtimeData(this.#accountId, msgId, Array.from(frame));
   }
 
   async sendBotConfigCard(chatId: number, snapshot: BotConfigSnapshot): Promise<number> {
