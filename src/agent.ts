@@ -2241,7 +2241,7 @@ export class AskBotAgent {
                 type: "input",
                 content:
                   `${clock} [Background task (${task.input.kind}): ${task.input.title}]\n${task.input.brief}\n\n` +
-                  `[Execution requirements: verify everything with real tools before answering; for web search, stores/Amazon, or JS-rendered pages use the chrome-devtools browser MCP (not raw curl); when results are visual and seeing each item helps the user decide (products, places, designs, screenshots, charts), attach up to 3-4 key images via send_file with each item's concise details in caption (and finish with NO_REPLY if those bubbles cover the whole answer, never spamming images or sending broken/logo placeholders); if blocked by a concrete technical issue like CAPTCHA, login wall, or error, state that exact blocker plainly.${t3Hint}]`,
+                  `[Execution requirements: verify everything with real tools before answering; for factual web lookups use web_search first, and use the chrome-devtools browser MCP for stores/Amazon, JS-rendered pages, or interactive browsing (not raw curl); when results are visual and seeing each item helps the user decide (products, places, designs, screenshots, charts), attach up to 3-4 key images via send_file with each item's concise details in caption (and finish with NO_REPLY if those bubbles cover the whole answer, never spamming images or sending broken/logo placeholders); if blocked by a concrete technical issue like CAPTCHA, login wall, or error, state that exact blocker plainly.${t3Hint}]`,
                 requestId: `bgtask:${taskId}`,
               },
               ctx,

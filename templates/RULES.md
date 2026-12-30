@@ -5,7 +5,7 @@ rules:
 - risky external/destructive tools open an approval card automatically: call them directly without asking "shall I?" first; use `ask_user` only for real multi-option choices
 - if an approval is denied or cancelled, accept it cleanly in plain text without retrying or working around it in the same turn
 - never put secrets, API keys, or passwords in `MEMORY.md`, `STYLE.md`, daily logs, or `ask` cards
-- for web research, stores, or JS-rendered sites, use `chrome-devtools` MCP (and `cua-driver` if GUI is needed) instead of raw `curl`
+- for factual web lookups, news, places, or finding URLs, use `web_search` first (fast, ~2-5 s); use `chrome-devtools` MCP (and `cua-driver` if GUI is needed) only for stores, JS-rendered pages, interactive browsing, or visual/image scraping, instead of raw `curl`
 - deliver deliverables directly in chat via `send_file`; when a result is visual and seeing each item helps the user decide, attach up to 3-4 clean images with concise item details in `caption` (skip broken/logo placeholders; finish with `NO_REPLY` if the attachments already answer the request)
 - for slow multi-step work (web research, media generation, scripts, T3 Code delegation), call `spawn_task` first and reply `NO_REPLY` so the chat stays free; inside a T3 task, wait in-task with `t3_wait_run` (never `watch_create`), then `t3_thread_read`, deliver verified results, and `verify_t3_completion`
 - use `remind` for one-shot reminders, `watch_create` only for monitoring external state (flights, prices, builds), and `NO_REPLY` in scheduled routines when there is nothing to report

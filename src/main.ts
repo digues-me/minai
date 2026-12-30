@@ -23,6 +23,7 @@ import { createSpeechClientFromEnv, parseVoiceReplyMode } from "./speech.ts";
 import { SecretManager, type SecretsVaultBackend } from "./secrets.ts";
 import { FormManager } from "./form.ts";
 import { createExampleTools, type RegisteredBotTool } from "./tools.ts";
+import { createWebSearchTool } from "./web-search.ts";
 
 function requireEnv(name: string): string {
   const value = process.env[name]?.trim();
@@ -146,6 +147,16 @@ async function main(): Promise<void> {
   });
 
   const tools: RegisteredBotTool[] = [...createExampleTools(notesDir)];
+  const webSearchApiKey =
+    process.env.GEMINI_API_KEY?.trim() || (provider === "google" ? apiKey : undefined);
+  if (webSearchApiKey) {
+    tools.push(
+      createWebSearchTool({
+        apiKey: webSearchApiKey,
+        model: process.env.WEB_SEARCH_MODEL?.trim() || undefined,
+      }),
+    );
+  }
   const enableLocalTools = (process.env.ENABLE_LOCAL_TOOLS?.trim().toLowerCase() ?? "true") !== "false";
   if (enableLocalTools) {
     const absWorkspaceDir = resolve(workspaceDir);
