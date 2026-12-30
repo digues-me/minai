@@ -28,7 +28,7 @@ minai is a personal AI agent you talk to over encrypted Delta Chat. It works wit
 
 It is built on [pi-durable](https://github.com/earendil-works/pi), so conversations, open cards and pending approvals are stored in SQLite and survive restarts
 
-Interactive cards (questions, approvals, background task progress, live settings, activity status and animated avatars) are webxdc mini-app messages whose state updates in place, built with [chat-primitives](https://github.com/digues-me/chat-primitives) and [webxdc-native](https://github.com/digues-me/webxdc-native). [Digues](https://github.com/digues-me/digues-ios) renders them natively, and [Parla](https://github.com/trufae/parla) and [Delta Chat](https://delta.chat) run the bundled HTML version
+Interactive cards (questions, approvals, background task progress, live settings, activity status and animated avatars) are webxdc mini-app messages whose state updates in place, built with [agent-chat-controls](https://github.com/digues-me/agent-chat-controls) and [webxdc-native](https://github.com/digues-me/webxdc-native). [Digues](https://github.com/digues-me/digues-ios) renders them natively, and [Parla](https://github.com/trufae/parla) and [Delta Chat](https://delta.chat) run the bundled HTML version
 
 ### Meet Minai
 
@@ -48,8 +48,8 @@ Interactive cards (questions, approvals, background task progress, live settings
 ## How the repos fit
 
 ```text
-chat-primitives       what an interactive card contains and how its state changes, for any chat app
-webxdc-native         how those cards travel over Delta Chat, as webxdc (.xdc) messages
+agent-chat-controls   how an agent asks, reports and hands control to a human, for any chat app
+webxdc-native         how those controls travel over Delta Chat, as webxdc (.xdc) messages
 webxdc-native-bridge  a CLI and MCP server so an agent you already use can send them
 minai                 a complete personal agent built on them
 ```
@@ -171,7 +171,7 @@ npm run test:smoke   # real Delta Chat round trip
 
 Made by Marc Güell Segarra in Valls with ❤️ and the help of AI ([ondori.dev](https://ondori.dev/))
 
-Built on [pi-durable](https://github.com/earendil-works/pi) by Earendil Works, [chat-primitives](https://github.com/digues-me/chat-primitives) and [webxdc-native](https://github.com/digues-me/webxdc-native). The messaging layer is [chatmail core](https://github.com/chatmail/core) via `@deltachat/stdio-rpc-server`, by the chatmail and [Delta Chat](https://delta.chat) contributors
+Built on [pi-durable](https://github.com/earendil-works/pi) by Earendil Works, [agent-chat-controls](https://github.com/digues-me/agent-chat-controls) and [webxdc-native](https://github.com/digues-me/webxdc-native). The messaging layer is [chatmail core](https://github.com/chatmail/core) via `@deltachat/stdio-rpc-server`, by the chatmail and [Delta Chat](https://delta.chat) contributors
 
 minai is independent and not affiliated with Delta Chat
 

@@ -24,8 +24,8 @@
     "@earendil-works/pi-durable": "1.12.0",
     "@earendil-works/pi-mcp": "1.12.0",
     "@earendil-works/pi-schema": "1.12.0",
-    "chat-primitives": "github:digues-me/chat-primitives#v0.3.0",
-    "webxdc-native": "github:digues-me/webxdc-native#v0.3.0"
+    "agent-chat-controls": "github:digues-me/agent-chat-controls#v0.4.0",
+    "webxdc-native": "github:digues-me/webxdc-native#v0.4.0"
   },
   "devDependencies": {
     "@types/node": "22.15.3",

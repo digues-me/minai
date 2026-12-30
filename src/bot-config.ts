@@ -19,7 +19,7 @@ import {
   type BotConfigRoutineScheduleSpec,
   type BotConfigSetting,
   type BotConfigSnapshot,
-} from "chat-primitives/primitives";
+} from "agent-chat-controls";
 import {
   MAX_UPDATE_BYTES as MAX_BOT_CONFIG_UPDATE_BYTES,
   buildBotConfigEnvelope,

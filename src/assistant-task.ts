@@ -7,7 +7,7 @@ import {
   type AssistantTaskStep,
   type AssistantTaskStepState,
   type AssistantTaskTick,
-} from "chat-primitives/primitives";
+} from "agent-chat-controls";
 import {
   buildAssistantTaskEnvelope as buildBaseEnvelope,
   getAssistantTaskXdcBuffer,

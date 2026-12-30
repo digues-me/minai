@@ -1,4 +1,4 @@
-import { codePointLength } from "chat-primitives/primitives";
+import { codePointLength } from "agent-chat-controls";
 
 export {
   MAX_BATCH_TEXT_CODE_POINTS,
@@ -27,7 +27,7 @@ export {
   type BatchQuestionItemInput,
   type QuestionCardInput,
   type TerminalOutcome,
-} from "chat-primitives/primitives";
+} from "agent-chat-controls";
 
 export {
   MAX_UPDATE_BYTES,

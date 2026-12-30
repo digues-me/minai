@@ -9,8 +9,8 @@
 - `ensureDeltaChatAccount` in `src/deltachat.ts` must never overwrite an existing non-empty Delta Chat `displayname` or `selfavatar` on startup/restart (for either configured or unconfigured accounts). `DC_BOT_NAME` is only an initial seed when no display name is set yet.
 - Any runtime rename (`set_bot_name`) must persist to Delta Chat `displayname`, update the live bot name in memory, and refresh open `bot-config` card titles so the name stays consistent immediately and across restarts/deploys.
 
-## `chat-primitives` + `webxdc-native` ecosystem parity
-- `minai` consumes `chat-primitives` (transport-agnostic primitives) and `webxdc-native` (WebXDC transport binding + canonical `.xdc` packs), both pinned by git tag. Do not re-introduce a `vendor/` tree.
+## `agent-chat-controls` + `webxdc-native` ecosystem parity
+- `minai` consumes `agent-chat-controls` (transport-agnostic primitives) and `webxdc-native` (WebXDC transport binding + canonical `.xdc` packs), both pinned by git tag. Do not re-introduce a `vendor/` tree.
 - Whenever you change protocol or binding behavior, bump the git tags in `minai` and `/Volumes/development/projects/webxdc-native-bridge`, and run `./scripts/deploy-vm.sh --install` on the next VM deploy so `node_modules` updates.
 
 ## Live deployment (Lima VM `minai`)
