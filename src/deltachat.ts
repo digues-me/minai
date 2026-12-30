@@ -32,6 +32,8 @@ import {
   getBotConfigXdcBuffer,
   type BotConfigSnapshot,
 } from "./bot-config.ts";
+import type { ScreenSnapshot } from "agent-chat-controls";
+import { buildScreenEnvelope, getScreenXdcBuffer } from "webxdc-native";
 import {
   buildPresenceEvent,
   encodeControlFrame,
@@ -99,6 +101,9 @@ export interface BotMessenger {
   sendFile?(chatId: number, filePath: string, opts?: SendFileOptions): Promise<number>;
   sendAskCard(chatId: number, cardId: string, openSnapshot: AskSnapshot): Promise<number>;
   sendAskUpdate(chatId: number, msgId: number, snapshot: AskSnapshot, isOpening: boolean): Promise<void>;
+  sendScreenCard?(chatId: number, cardId: string, openSnapshot: ScreenSnapshot): Promise<number>;
+  sendScreenUpdate?(chatId: number, msgId: number, snapshot: ScreenSnapshot, isOpening: boolean): Promise<void>;
+  sendScreenRealtimeData?(msgId: number, frame: Uint8Array): Promise<void>;
   fetchWebxdcUpdates(msgId: number, lastKnownSerial: number): Promise<Array<{ serial: number; payload: unknown }>>;
   sendPresence?(chatId: number, kind: PresenceKind, label?: string, ttlMs?: number): Promise<void>;
   sendBotAvatarPack?(chatId: number, filePath: string): Promise<number | null>;
@@ -131,6 +136,7 @@ export interface DeltaChatHandlers {
   onTextMessage?(msg: IncomingTextMessage): Promise<void>;
   onMessage?(msg: IncomingMessage): Promise<void>;
   onWebxdcUpdate(update: IncomingWebxdcUpdate): Promise<void>;
+  onWebxdcRealtimeData?(msgId: number, data: Uint8Array): Promise<void>;
 }
 
 export interface EnsureAccountRpc {
@@ -402,6 +408,10 @@ export class DeltaChatTransport implements BotMessenger {
     events.on("WebxdcStatusUpdate", (ev) => {
       this.#enqueueWebxdcEvent(ev.msgId, ev.statusUpdateSerial, handlers);
     });
+    events.on("WebxdcRealtimeData", (ev) => {
+      if (!handlers.onWebxdcRealtimeData) return;
+      void handlers.onWebxdcRealtimeData(ev.msgId, new Uint8Array(ev.data)).catch(() => {});
+    });
     events.on("WebxdcRealtimeAdvertisementReceived", (ev) => {
       const taskFrame = this.#lastTaskTickFrameByMsgId.get(ev.msgId);
       if (taskFrame) {
@@ -578,6 +588,47 @@ export class DeltaChatTransport implements BotMessenger {
     });
     await this.sendBotConfigUpdate(chatId, msgId, snapshot, true);
     return msgId;
+  }
+
+  async sendScreenCard(
+    chatId: number,
+    cardId: string,
+    openSnapshot: ScreenSnapshot,
+  ): Promise<number> {
+    const safeId = cardId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48);
+    const xdcPath = join(this.#xdcDir, `${safeId}.screen.xdc`);
+    writeFileSync(xdcPath, getScreenXdcBuffer());
+
+    const msgId = await this.#dc.rpc.sendMsg(this.#accountId, chatId, {
+      ...this.#emptyMessageData(),
+      file: xdcPath,
+      filename: `${safeId}.screen.xdc`,
+    });
+    await this.sendScreenUpdate(chatId, msgId, openSnapshot, true);
+    await this.#dc.rpc.sendWebxdcRealtimeAdvertisement(this.#accountId, msgId).catch(() => {});
+    return msgId;
+  }
+
+  async sendScreenUpdate(
+    _chatId: number,
+    msgId: number,
+    snapshot: ScreenSnapshot,
+    isOpening: boolean,
+  ): Promise<void> {
+    const envelope = buildScreenEnvelope(snapshot, { isOpening });
+    const serialized = JSON.stringify(envelope);
+    const key = `${msgId}:${JSON.stringify(envelope.payload)}`;
+    this.#selfUpdatePayloads.set(key, (this.#selfUpdatePayloads.get(key) ?? 0) + 1);
+    await this.#dc.rpc.sendWebxdcStatusUpdate(
+      this.#accountId,
+      msgId,
+      serialized,
+      envelope.summary,
+    );
+  }
+
+  async sendScreenRealtimeData(msgId: number, frame: Uint8Array): Promise<void> {
+    await this.#dc.rpc.sendWebxdcRealtimeData(this.#accountId, msgId, Array.from(frame));
   }
 
   async sendBotConfigUpdate(
