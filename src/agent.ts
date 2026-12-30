@@ -44,7 +44,7 @@ import {
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { arr, bool, lit, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
+import { arr, bool, lit, num, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
