@@ -92,3 +92,89 @@ export function formatBotDiagnostics(input: BotDiagnosticsInput): string {
   ];
   return lines.join("\n");
 }
+
+const ANTI_BOT_OUTPUT_RE = /captcha|robot check|enablejs|<title>\s*&nbsp;|access denied|attention required|verify you are human/i;
+
+function extractToolResultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string"
+      ? (part as { text: string }).text
+      : ""))
+    .join(" ");
+}
+
+function clampSingleLine(text: string, maxLen: number): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
+}
+
+/**
+ * Summarizes the tool execution trace of a background task conversation so the
+ * main interactive chat can see what tools actually ran, if none ran, or what
+ * concrete technical errors/blockers happened (internal context only).
+ */
+export function summarizeBackgroundTaskDiagnostics(messages: readonly unknown[]): string {
+  const toolCounts = new Map<string, number>();
+  let totalCalls = 0;
+  const errors: string[] = [];
+  let emptyOrBlockedCount = 0;
+
+  for (const raw of messages) {
+    if (!raw || typeof raw !== "object") continue;
+    const msg = raw as Record<string, unknown>;
+    const role = msg.role;
+
+    if (role === "assistant" && Array.isArray(msg.content)) {
+      for (const part of msg.content) {
+        if (!part || typeof part !== "object") continue;
+        const p = part as Record<string, unknown>;
+        if (p.type !== "toolCall" || typeof p.name !== "string") continue;
+        totalCalls += 1;
+        let label = p.name;
+        if (p.name === "mcp_call" && p.arguments && typeof p.arguments === "object") {
+          const args = p.arguments as Record<string, unknown>;
+          const server = typeof args.server === "string" ? args.server : "";
+          const tool = typeof args.tool === "string" ? args.tool : "";
+          if (server && tool) label = `mcp:${server}/${tool}`;
+          else if (server) label = `mcp:${server}`;
+        }
+        toolCounts.set(label, (toolCounts.get(label) ?? 0) + 1);
+      }
+      continue;
+    }
+
+    if (role === "toolResult") {
+      const toolName = typeof msg.toolName === "string" ? msg.toolName : "tool";
+      const text = extractToolResultText(msg.content).trim();
+      if (msg.isError === true) {
+        if (errors.length < 3) {
+          errors.push(`${toolName}: ${clampSingleLine(text || "error", 90)}`);
+        }
+      } else if (text.length === 0 || ANTI_BOT_OUTPUT_RE.test(text)) {
+        emptyOrBlockedCount += 1;
+      }
+    }
+  }
+
+  if (totalCalls === 0) {
+    return "tools=0 (no tools executed)";
+  }
+
+  const topTools = [...toolCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([name, count]) => `${name}:${count}`)
+    .join(", ");
+
+  const parts = [`tools=${totalCalls} (${topTools})`];
+  if (errors.length > 0) {
+    parts.push(`errors=${errors.length} (${errors.join("; ")})`);
+  }
+  if (emptyOrBlockedCount > 0) {
+    parts.push(`empty_or_blocked=${emptyOrBlockedCount}`);
+  }
+  return clampSingleLine(parts.join("; "), 360);
+}

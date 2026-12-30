@@ -3,9 +3,54 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { formatBotDiagnostics, readDeployedCommit } from "../src/diagnostics.ts";
+import {
+  formatBotDiagnostics,
+  readDeployedCommit,
+  summarizeBackgroundTaskDiagnostics,
+} from "../src/diagnostics.ts";
 
 describe("bot diagnostics and deployed commit metadata", () => {
+  it("summarizes background task tool traces, errors, anti-bot walls, and zero-tool runs", () => {
+    assert.equal(
+      summarizeBackgroundTaskDiagnostics([
+        { role: "user", content: "find links" },
+        { role: "assistant", content: [{ type: "text", text: "could not verify" }] },
+      ]),
+      "tools=0 (no tools executed)",
+    );
+
+    const trace = summarizeBackgroundTaskDiagnostics([
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", name: "bash", arguments: { command: "curl amazon.es" } },
+          {
+            type: "toolCall",
+            name: "mcp_call",
+            arguments: { server: "chrome-devtools", tool: "new_page" },
+          },
+        ],
+      },
+      {
+        role: "toolResult",
+        toolName: "bash",
+        isError: false,
+        content: [{ type: "text", text: "<title>&nbsp;</title>" }],
+      },
+      {
+        role: "toolResult",
+        toolName: "mcp_call",
+        isError: true,
+        content: [{ type: "text", text: "navigation timeout after 15s" }],
+      },
+    ]);
+    assert.ok(trace.includes("tools=2"));
+    assert.ok(trace.includes("bash:1"));
+    assert.ok(trace.includes("mcp:chrome-devtools/new_page:1"));
+    assert.ok(trace.includes("errors=1 (mcp_call: navigation timeout after 15s)"));
+    assert.ok(trace.includes("empty_or_blocked=1"));
+  });
+
   it("reads .deployed-commit and formats active model, rules, style, and skills", () => {
     const dir = mkdtempSync(join(tmpdir(), "minai-diag-"));
     try {

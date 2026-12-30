@@ -81,7 +81,7 @@ import {
   type BotConfigSnapshot,
 } from "./bot-config.ts";
 import { classifyToolCategory, createTaskNarrator, initialTaskPhrases, type TaskNarrator } from "./narrator.ts";
-import { formatBotDiagnostics } from "./diagnostics.ts";
+import { formatBotDiagnostics, summarizeBackgroundTaskDiagnostics } from "./diagnostics.ts";
 import { normalizeChatTypography, stylePrefersNoTrailingPeriods } from "./typography.ts";
 import {
   computeNextRoutineAt,
@@ -1684,17 +1684,27 @@ export class AskBotAgent {
                   Object.values(state?.tasksById ?? {}).find(
                     (t) => t.childConversationId === runtime.conversationId,
                   );
+                let taskTrace: string | undefined;
+                if (bgTaskForConv && conv) {
+                  try {
+                    const view = await conv.context(ctx);
+                    taskTrace = summarizeBackgroundTaskDiagnostics(view.messages);
+                  } catch {
+                    // Best-effort diagnostics; never block delivery.
+                  }
+                }
                 await harness.commit(async (tx) => {
                   const doc = await tx.doc(BotStateDoc);
                   if (!doc.recentNotificationsByChat) doc.recentNotificationsByChat = {};
                   const key = String(chatId);
                   const list = doc.recentNotificationsByChat[key] ?? [];
                   if (bgTaskForConv) {
-                    const summary = finalText.slice(0, 1_600);
+                    const summary = finalText.slice(0, 1_400);
+                    const traceSuffix = taskTrace ? `\n[task trace: ${taskTrace}]` : "";
                     list.push({
                       at: nowFn(),
                       source: `task:${bgTaskForConv.taskId}`,
-                      text: `[${bgTaskForConv.title}] ${summary}`,
+                      text: `[${bgTaskForConv.title}] ${summary}${traceSuffix}`,
                     });
                     const rec = doc.tasksById?.[bgTaskForConv.taskId];
                     if (rec) {
@@ -1972,7 +1982,9 @@ export class AskBotAgent {
             const sub = await childConv.submit(
               {
                 type: "input",
-                content: `${clock} [Background task (${task.input.kind}): ${task.input.title}]\n${task.input.brief}`,
+                content:
+                  `${clock} [Background task (${task.input.kind}): ${task.input.title}]\n${task.input.brief}\n\n` +
+                  `[Execution requirements: verify everything with real tools before answering; for web search, stores/Amazon, or JS-rendered pages use the chrome-devtools browser MCP (not raw curl); if blocked by a concrete technical issue like CAPTCHA, login wall, or error, state that exact blocker plainly.]`,
                 requestId: `bgtask:${taskId}`,
               },
               ctx,
