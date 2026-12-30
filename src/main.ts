@@ -4,13 +4,6 @@ import { fileURLToPath } from "node:url";
 import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
 import { createBashTool, createReadTool } from "@earendil-works/pi-durable/tools";
 import {
-  AcpBotBridge,
-  DEFAULT_ACP_MODEL,
-  DEFAULT_ACP_ROUTINE_MODEL,
-  DEFAULT_ACP_ROUTINE_THOUGHT_LEVEL,
-  DEFAULT_ACP_THOUGHT_LEVEL,
-} from "./acp-bridge.ts";
-import {
   AskBotAgent,
   createConfiguredModels,
   parseFallbackModels,
@@ -234,54 +227,6 @@ async function main(): Promise<void> {
     );
   }
 
-  const engine = (process.env.MINAI_ENGINE?.trim() || "pi").toLowerCase();
-  if (engine === "acp") {
-    ensureWorkspaceSeeded(templatesDir, workspaceDir);
-    const acpBridge = await AcpBotBridge.open({
-      messenger: dc,
-      dataDir,
-      workspaceDir,
-      systemRulesPath: fileURLToPath(new URL("../templates/RULES.md", import.meta.url)),
-      botName: (await dc.getDisplayName())?.trim() || process.env.DC_BOT_NAME?.trim() || "Minai",
-      model: process.env.ACP_MODEL?.trim() || DEFAULT_ACP_MODEL,
-      thoughtLevel: process.env.ACP_THOUGHT_LEVEL?.trim() || DEFAULT_ACP_THOUGHT_LEVEL,
-      routineModel: process.env.ACP_ROUTINE_MODEL?.trim() || DEFAULT_ACP_ROUTINE_MODEL,
-      routineThoughtLevel: process.env.ACP_ROUTINE_THOUGHT_LEVEL?.trim() || DEFAULT_ACP_ROUTINE_THOUGHT_LEVEL,
-      timeZone,
-      sandbox: (process.env.ACP_SANDBOX?.trim().toLowerCase() ?? "true") !== "false",
-      processPerSession: (process.env.ACP_PROCESS_PER_SESSION?.trim().toLowerCase() ?? "true") !== "false",
-      askTimeoutMs: Number(process.env.ASK_TIMEOUT_SECONDS ?? "3600") * 1000,
-      agyCommand: process.env.ACP_AGY_COMMAND?.trim() || "agy",
-      mcpConfigPath: process.env.MCP_CONFIG_PATH?.trim() || undefined,
-    });
-
-    await dc.startIoAndCatchUp(
-      {
-        onMessage: (msg) => acpBridge.handleIncomingMessage(msg),
-        onWebxdcUpdate: async (u) => {
-          await acpBridge.handleWebxdcUpdate(u.chatId, u.msgId, u.serial, u.payload);
-        },
-      },
-      [],
-    );
-    acpBridge.startScheduler();
-
-    const addr = await dc.getAddress();
-    const qr = await dc.getInviteQr();
-    console.log(`minai online (engine=acp) as ${addr ?? "unknown"}`);
-    console.log(`Invite URI: ${qr}`);
-
-    const shutdown = async () => {
-      secrets.stop();
-      await acpBridge.close();
-      await dc.close();
-      process.exit(0);
-    };
-    process.once("SIGINT", () => void shutdown());
-    process.once("SIGTERM", () => void shutdown());
-    return;
-  }
-
   const screens = new ScreenManager();
   screens.attachSink({
     sendSnapshot: (chatId, msgId, snapshot, isOpening) =>
@@ -309,7 +254,6 @@ async function main(): Promise<void> {
     isControlAllowed: () => remoteShellEnabled,
   });
   terminals.startSweeper();
-
   const agent = await AskBotAgent.open({
     sqlitePath: join(dataDir, "bot.sqlite"),
     models,
