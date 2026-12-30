@@ -342,6 +342,43 @@ function filenameFromContentDisposition(header: string | null): string | undefin
   return undefined;
 }
 
+const DOWNLOAD_USER_AGENT = "MinaiBot/1.0 (+https://github.com/digues-me/minai)";
+const MAX_DOWNLOAD_RETRIES = 2;
+const hostDownloadQueues = new Map<string, Promise<void>>();
+
+async function withHostDownloadSlot<T>(host: string, fn: () => Promise<T>): Promise<T> {
+  const prev = hostDownloadQueues.get(host) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => current);
+  hostDownloadQueues.set(host, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (hostDownloadQueues.get(host) === tail) {
+      hostDownloadQueues.delete(host);
+    }
+  }
+}
+
+function parseRetryAfterMs(header: string | null, attempt: number): number {
+  const fallback = Math.min(10_000, 1_500 * (attempt + 1));
+  if (!header) return fallback;
+  const secs = Number(header.trim());
+  if (Number.isFinite(secs) && secs >= 0) {
+    return Math.min(10_000, Math.max(500, Math.round(secs * 1000)));
+  }
+  const dateMs = Date.parse(header);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(10_000, Math.max(500, dateMs - Date.now()));
+  }
+  return fallback;
+}
+
 async function downloadFileFromUrl(
   rawUrl: string,
   maxBytes: number,
@@ -357,56 +394,73 @@ async function downloadFileFromUrl(
     throw new Error("Only http:// and https:// URLs are supported");
   }
 
-  for (let hop = 0; hop <= MAX_FILE_REDIRECTS; hop++) {
-    const res = await fetchImpl(current, {
-      redirect: "manual",
-      signal: AbortSignal.timeout(30_000),
-    });
+  return withHostDownloadSlot(current.hostname.toLowerCase(), async () => {
+    let retries = 0;
+    for (let hop = 0; hop <= MAX_FILE_REDIRECTS; hop++) {
+      const res = await fetchImpl(current, {
+        redirect: "manual",
+        headers: { "User-Agent": DOWNLOAD_USER_AGENT },
+        signal: AbortSignal.timeout(30_000),
+      });
 
-    if (res.status >= 300 && res.status < 400) {
-      const location = res.headers.get("location");
-      try {
-        await res.body?.cancel();
-      } catch {
-        // ignore cancel errors
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get("location");
+        try {
+          await res.body?.cancel();
+        } catch {
+          // ignore cancel errors
+        }
+        if (!location || hop === MAX_FILE_REDIRECTS) {
+          throw new Error("Too many redirects while downloading file");
+        }
+        const next = new URL(location, current);
+        if (next.protocol !== "http:" && next.protocol !== "https:") {
+          throw new Error("Disallowed redirect protocol");
+        }
+        current = next;
+        continue;
       }
-      if (!location || hop === MAX_FILE_REDIRECTS) {
-        throw new Error("Too many redirects while downloading file");
+
+      if ((res.status === 429 || res.status === 503) && retries < MAX_DOWNLOAD_RETRIES) {
+        const delayMs = parseRetryAfterMs(res.headers.get("retry-after"), retries);
+        try {
+          await res.body?.cancel();
+        } catch {
+          // ignore cancel errors
+        }
+        retries += 1;
+        hop -= 1;
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
       }
-      const next = new URL(location, current);
-      if (next.protocol !== "http:" && next.protocol !== "https:") {
-        throw new Error("Disallowed redirect protocol");
+
+      if (!res.ok) {
+        try {
+          await res.body?.cancel();
+        } catch {
+          // ignore cancel errors
+        }
+        throw new Error(`Failed to download file (HTTP ${res.status})`);
       }
-      current = next;
-      continue;
+
+      const buf = await readStreamWithLimit(res, maxBytes);
+      if (!buf) {
+        throw new Error(`Downloaded file is empty or exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`);
+      }
+
+      const headerName = filenameFromContentDisposition(res.headers.get("content-disposition"));
+      const pathName = sanitizeOutgoingFilename(
+        current.pathname && current.pathname !== "/" ? decodeURIComponent(basename(current.pathname)) : undefined,
+      );
+      return {
+        buf,
+        filename: headerName ?? pathName,
+        contentType: res.headers.get("content-type") ?? undefined,
+      };
     }
 
-    if (!res.ok) {
-      try {
-        await res.body?.cancel();
-      } catch {
-        // ignore cancel errors
-      }
-      throw new Error(`Failed to download file (HTTP ${res.status})`);
-    }
-
-    const buf = await readStreamWithLimit(res, maxBytes);
-    if (!buf) {
-      throw new Error(`Downloaded file is empty or exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`);
-    }
-
-    const headerName = filenameFromContentDisposition(res.headers.get("content-disposition"));
-    const pathName = sanitizeOutgoingFilename(
-      current.pathname && current.pathname !== "/" ? decodeURIComponent(basename(current.pathname)) : undefined,
-    );
-    return {
-      buf,
-      filename: headerName ?? pathName,
-      contentType: res.headers.get("content-type") ?? undefined,
-    };
-  }
-
-  throw new Error("Failed to download file");
+    throw new Error("Failed to download file");
+  });
 }
 
 function decodeBase64Input(raw: string): { buf: Buffer; dataUriMime?: string } {

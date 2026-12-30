@@ -98,12 +98,12 @@ export class T3Settlement {
       this.#owned.add(id);
       this.#ownedConversation.set(id, conversationId);
       this.#save();
-      return "Follow this launch through completion. Wait for it with t3_wait_run, read its final answer with t3_thread_read before reporting success, and call verify_t3_completion when verified.";
+      return "Follow this launch through completion. Wait for it with t3_wait_run, read its final answer in one call with t3_thread_read passing maxCharsPerItem: 15000 (without itemId) before reporting success, and call verify_t3_completion when verified.";
     }
     if (!this.#owned.has(id)) return;
     this.#reviews.delete(id);
     if (tool === "t3_thread_wait" && data.status === "completed" && data.timedOut === false && !data.next) {
-      return "Read the final answer with t3_thread_read and verify the whole assignment. A finished run alone is insufficient.";
+      return "Read the full final answer with t3_thread_read passing maxCharsPerItem: 15000 (without itemId) and verify the whole assignment. A finished run alone is insufficient.";
     }
     if (tool === "t3_thread_read") {
       this.#readOnce.add(id);
@@ -115,10 +115,18 @@ export class T3Settlement {
         !ready(thread, target, runId)) return;
     const last = data.items.map(record).sort((a, b) => Number(b.position) - Number(a.position))[0];
     if (textBytes > MCP_OUTPUT_MAX_BYTES || last?.textTruncated) {
-      return "The answer may be truncated. Read a smaller page with sufficient maxCharsPerItem before verifying.";
+      return "The answer may be truncated. Call t3_thread_read with threadId and maxCharsPerItem: 15000 (without itemId) before verifying.";
     }
-    if (data.hasMore !== false || args.itemId || args.beforePosition != null) {
-      return "Read through the latest messages with t3_thread_read before verifying completion.";
+    const itemIdMatchesFinalAnswer =
+      typeof args.itemId === "string" &&
+      data.hasMore === false &&
+      args.beforePosition == null &&
+      last?.itemId === args.itemId &&
+      last?.runId === runId &&
+      last?.type === "assistant_message" &&
+      last?.nextTextOffset == null;
+    if ((data.hasMore !== false || args.beforePosition != null) || (args.itemId && !itemIdMatchesFinalAnswer)) {
+      return "Read the latest messages with t3_thread_read passing threadId and maxCharsPerItem: 15000 (without itemId or beforePosition) before calling verify_t3_completion.";
     }
     if (!last || last.runId !== runId || last.type !== "assistant_message" ||
         (last.sourceThreadId !== undefined && last.sourceThreadId !== threadId) ||

@@ -72,7 +72,12 @@ describe("task narrator", () => {
 
     assert.ok(initialTaskPhrases("local").length >= 2);
     assert.ok(initialTaskPhrases("image").length >= 2);
-    assert.ok(initialTaskPhrases("t3").length >= 2);
+    const t3Initial = initialTaskPhrases("t3");
+    assert.ok(t3Initial.length >= 2);
+    assert.ok(
+      t3Initial.every((p) => !/repositori|\btest\b/i.test(p)),
+      "t3 initial phrases should stay neutral and not assume a git repository",
+    );
 
     const batch = await narrator.generateBatch({
       kind: "t3",
@@ -91,5 +96,7 @@ describe("task narrator", () => {
       classifyToolCategory("mcp_call", { server: "t3-code", tool: "t3_thread_search" }),
       "t3",
     );
+    assert.equal(classifyToolCategory("mcp_list_tools", { server: "t3-code" }), "t3");
+    assert.equal(classifyToolCategory("send_file"), "media");
   });
 });

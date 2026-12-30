@@ -85,7 +85,13 @@ import {
   type BotConfigSetting,
   type BotConfigSnapshot,
 } from "./bot-config.ts";
-import { classifyToolCategory, createTaskNarrator, initialTaskPhrases, type TaskNarrator } from "./narrator.ts";
+import {
+  classifyToolCategory,
+  createTaskNarrator,
+  initialTaskPhrases,
+  type NarratorToolCategory,
+  type TaskNarrator,
+} from "./narrator.ts";
 import {
   formatBotDiagnostics,
   summarizeBackgroundTaskDeliveredMedia,
@@ -2137,20 +2143,39 @@ export class AskBotAgent {
 
           // Deliver the parallel initial narrator batch over realtime once the card exists,
           // re-checking durable terminal state so late ticks never land after completion.
+          // Re-emit the initial tick once after a short delay to beat the client Iroh realtime join race.
           const msgIdForTicks = (await harness.snapshot(BotStateDoc, ctx))?.tasksById?.[taskId]?.msgId;
+          let initialReemitTimer: ReturnType<typeof setTimeout> | undefined;
+          let periodicNarratorTimer: ReturnType<typeof setInterval> | undefined;
+          let latestTickSentAt = 0;
+
+          const sendTickIfLive = async (phrases: string[]): Promise<boolean> => {
+            if (msgIdForTicks === undefined || runtime.signal.aborted) return false;
+            const liveState = (await harness.snapshot(BotStateDoc, ctx))?.tasksById?.[taskId];
+            if (!liveState || TERMINAL_TASK_STATES.has(liveState.state)) return false;
+            const tick = buildAssistantTaskTick({
+              seq: liveState.seq,
+              statusLine: phrases[0],
+              phrases,
+            });
+            if (!tick) return false;
+            await options.messenger.sendAssistantTaskTick?.(task.input.chatId, msgIdForTicks, tick);
+            latestTickSentAt = nowFn();
+            return true;
+          };
+
           if (initialNarrationPromise) {
             void initialNarrationPromise
               .then(async (phrases) => {
-                if (msgIdForTicks === undefined) return;
-                const liveState = (await harness.snapshot(BotStateDoc, ctx))?.tasksById?.[taskId];
-                if (!liveState || TERMINAL_TASK_STATES.has(liveState.state)) return;
-                const tick = buildAssistantTaskTick({
-                  seq: liveState.seq,
-                  statusLine: phrases[0],
-                  phrases,
-                });
-                if (tick) {
-                  await options.messenger.sendAssistantTaskTick?.(task.input.chatId, msgIdForTicks, tick);
+                const sent = await sendTickIfLive(phrases);
+                if (sent && !runtime.signal.aborted) {
+                  const sentAt = latestTickSentAt;
+                  initialReemitTimer = setTimeout(() => {
+                    initialReemitTimer = undefined;
+                    if (runtime.signal.aborted || latestTickSentAt !== sentAt) return;
+                    void sendTickIfLive(phrases).catch(() => {});
+                  }, 4_000);
+                  initialReemitTimer.unref();
                 }
               })
               .catch(() => {})
@@ -2159,7 +2184,48 @@ export class AskBotAgent {
               });
           }
 
+          // Periodically refresh narrated phrases during long-running tool calls (e.g. t3_wait_run)
+          // so the task card never freezes on a stale batch.
+          if (msgIdForTicks !== undefined && options.messenger.sendAssistantTaskTick) {
+            periodicNarratorTimer = setInterval(() => {
+              if (runtime.signal.aborted || narratorInFlight.has(taskId)) return;
+              const now = nowFn();
+              const prevAt = narratorThrottleByTask.get(taskId) ?? 0;
+              if (now - prevAt < NARRATOR_THROTTLE_MS) return;
+              const category =
+                (narratorLastCategoryByTask.get(taskId) as NarratorToolCategory | undefined) ??
+                initialCategory;
+              narratorThrottleByTask.set(taskId, now);
+              narratorInFlight.add(taskId);
+              void narrator
+                .generateBatch({
+                  kind: task.input.kind,
+                  toolCategory: category,
+                })
+                .then(async (phrases) => {
+                  await sendTickIfLive(phrases);
+                })
+                .catch(() => {})
+                .finally(() => {
+                  narratorInFlight.delete(taskId);
+                });
+            }, NARRATOR_THROTTLE_MS);
+            periodicNarratorTimer.unref();
+          }
+
+          const clearNarratorTimers = () => {
+            if (initialReemitTimer) {
+              clearTimeout(initialReemitTimer);
+              initialReemitTimer = undefined;
+            }
+            if (periodicNarratorTimer) {
+              clearInterval(periodicNarratorTimer);
+              periodicNarratorTimer = undefined;
+            }
+          };
+
           const onAbort = () => {
+            clearNarratorTimers();
             void childConv?.abort(ctx).catch(() => {});
           };
           runtime.signal.addEventListener("abort", onAbort, { once: true });
@@ -2168,7 +2234,7 @@ export class AskBotAgent {
             const clock = formatClockPrefix(nowFn(), timeZone);
             const t3Hint =
               task.input.kind === "t3"
-                ? " For T3 Code launches, wait in-task with t3_wait_run (never watch_create), read the final answer with t3_thread_read, deliver verified results to the user, and call verify_t3_completion when complete."
+                ? " For T3 Code launches, call mcp_call directly with tool 't3_thread_launch' (skip mcp_list_tools and orchestrator_capabilities unless an error requires checking schemas or models; pass title, message, scratch: true or projectId, and optional modelSelection). Wait in-task with t3_wait_run (never watch_create), then read the full final answer in one call with t3_thread_read passing maxCharsPerItem: 15000 (without itemId), deliver verified results to the user, and call verify_t3_completion when complete."
                 : "";
             const sub = await childConv.submit(
               {
@@ -2239,6 +2305,7 @@ export class AskBotAgent {
               ctx,
             );
           } finally {
+            clearNarratorTimers();
             runtime.signal.removeEventListener("abort", onAbort);
           }
         },
@@ -3496,26 +3563,45 @@ export class AskBotAgent {
     }
 
     const hasIdentityModule = modules.some((m) => m.name === "identity");
-    const recentNotificationsSection = section(
-      "recent_notifications",
-      async (input, ctx) => {
-        const state = await getHarness().snapshot(BotStateDoc, ctx);
-        const chatId = state?.chatByConversation[input.conversationId];
-        if (chatId === undefined || state?.chats[String(chatId)] !== input.conversationId) {
-          return undefined;
-        }
-        const items = state?.recentNotificationsByChat?.[String(chatId)] ?? [];
-        if (items.length === 0) return undefined;
+    // Dynamic chat runtime context (active tasks + recent notifications) is injected into the trailing
+    // user turn in `beforeRequest` instead of mutating the static system prompt prefix, keeping provider
+    // prompt caches warm across turns (especially around `spawn_task` + `NO_REPLY`).
+    const buildDynamicChatContext = async (
+      conversationId: number,
+      ctx: Context,
+    ): Promise<string | undefined> => {
+      const state = await getHarness().snapshot(BotStateDoc, ctx);
+      const chatId = state?.chatByConversation[conversationId];
+      if (chatId === undefined || state?.chats[String(chatId)] !== conversationId) {
+        return undefined;
+      }
+      const blocks: string[] = [];
+      const running = Object.values(state?.tasksById ?? {})
+        .filter((t) => t.chatId === chatId && !TERMINAL_TASK_STATES.has(t.state))
+        .sort((a, b) => a.createdAt - b.createdAt);
+      if (running.length > 0) {
+        const lines = running.map((t, i) => `- #${i + 1} [${t.taskId}] (${t.kind}, ${t.state}): ${t.title}`);
+        blocks.push(
+          [
+            "Active background tasks in this chat (user can keep chatting freely; use task_status / task_steer / task_stop if asked):",
+            ...lines,
+          ].join("\n"),
+        );
+      }
+      const items = state?.recentNotificationsByChat?.[String(chatId)] ?? [];
+      if (items.length > 0) {
         const lines = items.map(
           (n: RecentNotification) => `- ${formatClockPrefix(n.at, timeZone)} [${n.source}] ${n.text}`,
         );
-        return [
-          "Recent background task results and alerts delivered to this chat (a short yes from the user right after a task proposal refers to that proposal):",
-          ...lines,
-        ].join("\n");
-      },
-      { tag: false },
-    );
+        blocks.push(
+          [
+            "Recent background task results and alerts delivered to this chat (a short yes from the user right after a task proposal refers to that proposal):",
+            ...lines,
+          ].join("\n"),
+        );
+      }
+      return blocks.length > 0 ? blocks.join("\n\n") : undefined;
+    };
     const attachmentsSection = section(
       "incoming-attachments",
       () =>
@@ -3535,51 +3621,44 @@ export class AskBotAgent {
     const annotatedOptionTools = options.tools.map((t) =>
       annotateConfirmToolDescription(t.tool, policyByTool.get(t.tool.name)),
     );
-    const activeTasksSection = section(
-      "active_tasks",
-      async (input, ctx) => {
-        const state = await getHarness().snapshot(BotStateDoc, ctx);
-        const chatId = state?.chatByConversation[input.conversationId];
-        if (chatId === undefined || state?.chats[String(chatId)] !== input.conversationId) {
-          return undefined;
-        }
-        const running = Object.values(state?.tasksById ?? {})
-          .filter((t) => t.chatId === chatId && !TERMINAL_TASK_STATES.has(t.state))
-          .sort((a, b) => a.createdAt - b.createdAt);
-        if (running.length === 0) return undefined;
-        const lines = running.map((t, i) => `- #${i + 1} [${t.taskId}] (${t.kind}, ${t.state}): ${t.title}`);
-        return [
-          "Active background tasks in this chat (user can keep chatting freely; use task_status / task_steer / task_stop if asked):",
-          ...lines,
-        ].join("\n");
-      },
-      { tag: false },
-    );
     const coreExtension = defineExtension({
       name: "askbot.core",
       tools: [...annotatedBuiltInTools, ...annotatedOptionTools],
       tasks: [DeliverReplyTask, BackgroundWorkTask],
       sections: [
         ...(hasIdentityModule ? [] : [section("rules", () => rulesText, { tag: false })]),
-        activeTasksSection,
-        recentNotificationsSection,
         attachmentsSection,
       ],
       hooks: [
         hook(GenerationTask, {
           beforeRequest: async (request, api, ctx) => {
-            if (!inboxDir) return undefined;
-            const agentState = await api.agent(ctx);
-            const activeModel = agentState.model
-              ? api.models.getModel(agentState.model.provider, agentState.model.modelId)
-              : undefined;
-            const expanded = await expandImagesInMessages(request.messages, {
-              inboxDir,
-              model: activeModel,
-              imageProcessor: options.imageProcessor,
-            });
-            if (expanded === request.messages) return undefined;
-            return { messages: expanded };
+            let messages = request.messages;
+            if (inboxDir) {
+              const agentState = await api.agent(ctx);
+              const activeModel = agentState.model
+                ? api.models.getModel(agentState.model.provider, agentState.model.modelId)
+                : undefined;
+              messages = await expandImagesInMessages(messages, {
+                inboxDir,
+                model: activeModel,
+                imageProcessor: options.imageProcessor,
+              });
+            }
+            const lastIdx = messages.length - 1;
+            const lastMsg = lastIdx >= 0 ? messages[lastIdx] : undefined;
+            if (lastMsg && lastMsg.role === "user") {
+              const dynamicContext = await buildDynamicChatContext(api.conversationId, ctx);
+              if (dynamicContext) {
+                const suffix = `\n\n<chat_context>\n${dynamicContext}\n</chat_context>`;
+                const updatedLast =
+                  typeof lastMsg.content === "string"
+                    ? { ...lastMsg, content: `${lastMsg.content}${suffix}` }
+                    : { ...lastMsg, content: [...lastMsg.content, { type: "text" as const, text: suffix }] };
+                messages = [...messages.slice(0, lastIdx), updatedLast];
+              }
+            }
+            if (messages === request.messages) return undefined;
+            return { messages };
           },
           onYield: async (answer, api, ctx) => {
             // If a background task launched a T3 thread and tries to finish without reading it,
@@ -3594,7 +3673,7 @@ export class AskBotAgent {
                   return {
                     kind: "continue",
                     continue:
-                      "<harness>You launched a T3 Code thread in this task that has not been read yet. Call t3_wait_run to wait for it, then t3_thread_read to inspect the final answer, deliver the verified results to the user, and call verify_t3_completion if complete.</harness>",
+                      "<harness>You launched a T3 Code thread in this task that has not been read yet. Call t3_wait_run to wait for it, then t3_thread_read with maxCharsPerItem: 15000 (without itemId) to inspect the final answer, deliver the verified results to the user, and call verify_t3_completion if complete.</harness>",
                   };
                 }
               }

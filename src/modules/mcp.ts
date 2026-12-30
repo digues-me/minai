@@ -944,7 +944,7 @@ export function createMcpModule(workspaceDir: string, opts: McpModuleOptions = {
   const t3WaitRun = defineTool({
     name: "t3_wait_run",
     description:
-      "Wait for a launched T3 Code thread run to finish in-task (polls t3_thread_wait internally in chunks with zero extra LLM turns, never needing watch_create). After it completes, call t3_thread_read to read and verify the final answer, deliver results to the user, and call verify_t3_completion.",
+      "Wait for a launched T3 Code thread run to finish in-task (polls t3_thread_wait internally in chunks with zero extra LLM turns, never needing watch_create). After it completes, call t3_thread_read with maxCharsPerItem: 15000 (without itemId) to read and verify the final answer in one call, deliver results to the user, and call verify_t3_completion.",
     parameters: waitRunParams,
     replay: "safe",
     execute: async (args: Static<typeof waitRunParams>, api, ctx) => {

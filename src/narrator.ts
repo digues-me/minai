@@ -42,11 +42,24 @@ export function classifyToolCategory(
     if (tool.includes("browser") || tool.includes("preview") || tool.includes("chrome")) return "browser";
     if (tool.includes("search") || tool.includes("web") || tool.includes("fetch")) return "search";
   }
+  if (lower === "mcp_list_tools" && args) {
+    const server = typeof args.server === "string" ? args.server.toLowerCase() : "";
+    if (server.includes("t3")) return "t3";
+    if (server.includes("chrome") || server.includes("browser")) return "browser";
+  }
   if (lower.includes("t3_") || lower.includes("delegate") || lower.includes("create_threads")) return "t3";
   if (lower.includes("browser") || lower.includes("preview") || lower.includes("chrome")) return "browser";
   if (lower.includes("test")) return "tests";
   if (lower.includes("search") || lower.includes("web") || lower.includes("fetch")) return "search";
-  if (lower.includes("image") || lower.includes("media") || lower.includes("voice") || lower.includes("gif")) return "media";
+  if (
+    lower === "send_file" ||
+    lower.includes("image") ||
+    lower.includes("media") ||
+    lower.includes("voice") ||
+    lower.includes("gif")
+  ) {
+    return "media";
+  }
   if (lower.includes("bash") || lower.includes("shell")) return "shell";
   if (lower.includes("read") || lower.includes("edit") || lower.includes("write") || lower.includes("file")) return "code";
   return "general";
@@ -59,9 +72,9 @@ const DEFAULT_SARCASTIC_FALLBACKS: Record<NarratorInput["kind"], readonly string
     "buscant la millor llum per a la imatge",
   ],
   t3: [
-    "encarregant la feina bruta a T3 Code",
-    "mirant codi i resant perquè no peti cap test",
-    "posant fil a l'agulla al repositori",
+    "encarregant la feina a T3 Code",
+    "revisant fonts i contrastant dades",
+    "esperant que T3 Code enllesteixi la feina",
   ],
   local: [
     "remenant dades en segon pla",
@@ -141,6 +154,7 @@ export function createTaskNarrator(options: {
       const promptLines = [
         "Escriu entre 3 i 5 frases molt curtes en catala (maxim 65 caracters cadascuna, en minuscules, sense punt final) sobre el que esta fent un assistent en segon pla.",
         "To: ironic, simpatic i lleugerament sarcastic (estil: 'ostres, ara em fa obrir el Chrome, vinga som-hi'), mai ofensiu ni tecnic.",
+        "No assumeixis que es tracta de codi, tests o un repositori tret que l'accio general sigui 'code' o 'tests' (una tasca 't3' pot ser una recerca web o qualsevol encàrrec).",
         "Respon NOMES amb un array JSON de strings, sense text extra.",
         `Tipus de tasca: ${input.kind}`,
         `Accio general: ${category}`,

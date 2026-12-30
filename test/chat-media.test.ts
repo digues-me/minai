@@ -285,4 +285,78 @@ describe("chat-media module (reactions and GIFs)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("sends a descriptive User-Agent, serializes per-host downloads, and retries HTTP 429", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "minai-chat-media-429-"));
+    try {
+      let inFlight = 0;
+      let maxInFlight = 0;
+      let callsForFirst = 0;
+      const seenUserAgents: string[] = [];
+
+      const fetchImpl: typeof fetch = async (input, init) => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          const headers = new Headers(init?.headers);
+          seenUserAgents.push(headers.get("user-agent") ?? "");
+          await new Promise((r) => setTimeout(r, 25));
+          if (url.endsWith("/first.png") && callsForFirst === 0) {
+            callsForFirst += 1;
+            return new Response("Too Many Requests", {
+              status: 429,
+              headers: { "retry-after": "0" },
+            });
+          }
+          return new Response(new Uint8Array(VALID_PNG), {
+            status: 200,
+            headers: { "content-type": "image/png" },
+          });
+        } finally {
+          inFlight -= 1;
+        }
+      };
+
+      const sent: Array<{ filePath: string }> = [];
+      const mod = createChatMediaModule(
+        {
+          getLatestUserMsgId: () => 1,
+          sendReaction: async () => 1,
+          sendGif: async () => 1,
+          sendFile: async (_chatId, filePath) => {
+            sent.push({ filePath });
+            return sent.length;
+          },
+        },
+        {
+          workspaceDir: dir,
+          resolveChatId: () => 10,
+          fetchImpl,
+        },
+      );
+      const sendFile = getTool(mod, "send_file");
+
+      const [r1, r2] = await Promise.all([
+        sendFile.execute(
+          { url: "https://upload.wikimedia.org/first.png" } as never,
+          { conversationId: 1 } as never,
+          {} as never,
+        ),
+        sendFile.execute(
+          { url: "https://upload.wikimedia.org/second.png" } as never,
+          { conversationId: 1 } as never,
+          {} as never,
+        ),
+      ]);
+
+      assert.equal(isErr(r1), false);
+      assert.equal(isErr(r2), false);
+      assert.equal(sent.length, 2);
+      assert.equal(maxInFlight, 1, "concurrent downloads to the same host must be serialized");
+      assert.ok(seenUserAgents.every((ua) => ua.includes("MinaiBot/")), "User-Agent header must be sent");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
