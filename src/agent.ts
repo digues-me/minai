@@ -1,6 +1,7 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { createModels, createProvider, type MutableModels } from "@earendil-works/pi-ai/models";
 import { FileCredentialStore } from "./auth.ts";
+import { ScreenManager } from "./screen.ts";
 import { isSymlinkPath } from "./modules/identity.ts";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
@@ -44,7 +45,7 @@ import {
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { arr, bool, lit, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
+import { arr, bool, lit, num, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -298,6 +299,22 @@ const QuestionSignal = defineSignal({
     text: opt(str()),
     answers: opt(arr(BatchAnswerSignalSchema)),
   }),
+});
+
+const ScreenSignal = defineSignal({
+  name: "askbot.screen",
+  version: 1,
+  schema: obj({
+    outcome: union([lit("returned"), lit("released"), lit("cancelled"), lit("expired")]),
+    origin: opt(str()),
+    path: opt(str()),
+  }),
+});
+
+const RequestTakeoverParams = obj({
+  title: opt(str({ description: "Short card title (1-80 chars, e.g. 'Sign in to GitHub')" })),
+  reason: str({ description: "Why manual control is needed (1-240 chars, e.g. 'CAPTCHA or 2FA prompt')" }),
+  timeoutSeconds: opt(num({ description: "Optional timeout in seconds (30..1800, default 600)" })),
 });
 
 // --- ask_user tool schema (strictly kind: "question", single or 2..4 batch) ---
@@ -1063,6 +1080,14 @@ function buildAgentSlashCommands(
     args: "[#n|id]",
   });
   commands.push({
+    name: "browser",
+    description: "Open a live view of the bot's browser",
+  });
+  commands.push({
+    name: "desktop",
+    description: "Open a live view of the bot's virtual desktop",
+  });
+  commands.push({
     name: "compact",
     description: "Summarize older chat history to save context & quota",
     args: "[focus]",
@@ -1341,6 +1366,7 @@ export interface AskBotOptions {
   readonly defaultVoiceReplyMode?: VoiceReplyMode;
   readonly mediaBurstMs?: number;
   readonly imageProcessor?: ImageProcessor;
+  readonly screens?: ScreenManager;
 }
 
 export class AskBotAgent {
@@ -1358,6 +1384,7 @@ export class AskBotAgent {
   readonly #now: () => number;
   readonly #replyBubbleDelayMs: number;
   readonly #sleep: (ms: number, ctx: Context) => Promise<void>;
+  readonly #screens?: ScreenManager;
   readonly #modules: readonly BotModule[];
   readonly #policyByTool: ReadonlyMap<string, ToolPolicyMeta>;
   readonly #toolExecutors: ReadonlyMap<
@@ -1417,6 +1444,7 @@ export class AskBotAgent {
     routineModel?: ModelRef,
     replyBubbleDelayMs?: number,
     sleep?: (ms: number, ctx: Context) => Promise<void>,
+    screens?: ScreenManager,
   ) {
     this.#harness = harness;
     this.#models = models;
@@ -1432,6 +1460,7 @@ export class AskBotAgent {
     this.#now = now;
     this.#replyBubbleDelayMs = replyBubbleDelayMs ?? DEFAULT_REPLY_BUBBLE_DELAY_MS;
     this.#sleep = sleep ?? sleepWithContext;
+    this.#screens = screens;
     this.#modules = modules;
     this.#policyByTool = policyByTool;
     this.#toolExecutors = toolExecutors;
@@ -2800,8 +2829,99 @@ export class AskBotAgent {
       },
     });
 
+    const screenTools: ToolRegistration[] = [];
+    if (options.screens) {
+      const screenManager = options.screens;
+      const requestTakeoverTool = defineTool({
+        name: "request_takeover",
+        description:
+          "Pause automation and hand live browser control to the user via a native screen card when blocked by a CAPTCHA, manual login, 2FA prompt, or anti-bot gate. While the user controls the browser, all browser tools are locked. Resumes automatically when the user returns control.",
+        parameters: RequestTakeoverParams,
+        replay: "safe",
+        execute: async (args: Static<typeof RequestTakeoverParams>, api, ctx) => {
+          const cardId = `screen:${api.taskId}`;
+          const signalState = await api.readSignal(ScreenSignal, cardId, ctx);
+          const timeoutMs = Math.min(30 * 60 * 1000, Math.max(30_000, (args.timeoutSeconds ?? 600) * 1000));
+          const until = await api.memo(`askbot.scr.until.${cardId}`, api.now() + timeoutMs, ctx);
+
+          if (signalState === undefined) {
+            const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
+            if (chatId === undefined) {
+              return { output: [{ type: "text", text: "Error: no Delta Chat room bound to this conversation." }], isError: true };
+            }
+            if (!options.messenger.sendScreenCard) {
+              return { output: [{ type: "text", text: "Error: transport does not support screen cards." }], isError: true };
+            }
+            if (!screenManager.getByCardId(cardId)) {
+              const created = screenManager.createWaitingSnapshot({
+                intent: "intervention",
+                allowControl: true,
+                title: args.title,
+                reason: args.reason,
+                taskId: String(api.taskId),
+                timeoutSec: Math.max(30, Math.round((until - api.now()) / 1000)),
+              });
+              if (!created.ok) {
+                return { output: [{ type: "text", text: `Invalid screen card: ${created.error}` }], isError: true };
+              }
+              const msgId = await options.messenger.sendScreenCard(chatId, cardId, created.snapshot);
+              const taskIdForSignal = api.taskId;
+              screenManager.registerSession({
+                cardId,
+                chatId,
+                msgId,
+                snapshot: created.snapshot,
+                expiresAtMs: created.expiresAtMs,
+                onSignal: (res) => {
+                  void getHarness().signal(
+                    taskIdForSignal,
+                    ScreenSignal,
+                    cardId,
+                    res,
+                    BACKGROUND_CONTEXT,
+                  );
+                },
+              });
+              void options.messenger.sendPresence?.(chatId, "waiting_for_user", "Waiting for you", 15000);
+            }
+            return {
+              kind: "sleep",
+              signals: [ScreenSignal.key(cardId)],
+              until,
+            };
+          }
+
+          if (signalState.kind === "expired" || signalState.value.outcome === "expired") {
+            return {
+              output: [{ type: "text", text: "The manual takeover request expired before the user completed it. Stop this step and inform the user." }],
+            };
+          }
+          if (signalState.value.outcome === "cancelled") {
+            return {
+              output: [{ type: "text", text: "The user cancelled the takeover request. Do not retry automatically; report what is blocked." }],
+            };
+          }
+
+          const loc = signalState.value.origin
+            ? ` Current page: ${signalState.value.origin}${signalState.value.path ?? ""}.`
+            : "";
+          return {
+            output: [
+              {
+                type: "text",
+                text: `User returned control.${loc} Take a fresh snapshot before acting.`,
+              },
+            ],
+          };
+        },
+      });
+      screenTools.push(requestTakeoverTool);
+      policyByTool.set("request_takeover", { risk: "read" });
+    }
+
     const builtInTools = [
       askUserTool,
+      ...screenTools,
       spawnTaskTool,
       taskStatusTool,
       taskSteerTool,
@@ -3217,7 +3337,18 @@ export class AskBotAgent {
       hooks: [
         hook(ToolTask, {
           beforeTool: async (call, api, ctx) => {
-            if (call.name === "ask_user") return undefined;
+            if (call.name === "ask_user" || call.name === "request_takeover") return undefined;
+
+            if (
+              options.screens?.isUserInControl() &&
+              (call.name.startsWith("chrome-devtools") ||
+                call.name.startsWith("cua-driver") ||
+                call.name.includes("browser"))
+            ) {
+              return {
+                block: "The user currently controls the browser. Wait until control is returned before inspecting or interacting with it.",
+              };
+            }
 
             const activeChatId = await resolveChatIdForConversation(api.conversationId, ctx);
 
@@ -3319,7 +3450,7 @@ export class AskBotAgent {
                   const prevAt = narratorThrottleByTask.get(bgTask.taskId) ?? 0;
                   const now = api.now();
                   const category = classifyToolCategory(call.name, argsObj);
-                  const isWaitingTool = call.name === "ask_user";
+                  const isWaitingTool = call.name === "ask_user" || call.name === "request_takeover";
                   const categoryChanged = narratorLastCategoryByTask.get(bgTask.taskId) !== category;
                   const shouldNarrate =
                     !narratorInFlight.has(bgTask.taskId) &&
@@ -3658,6 +3789,7 @@ export class AskBotAgent {
       options.routineModel,
       replyBubbleDelayMs,
       sleepFn,
+      options.screens,
     );
   }
 
@@ -4989,6 +5121,52 @@ export class AskBotAgent {
       return;
     }
 
+    if (trimmedCmd === "/browser" && this.#screens && this.#messenger.sendScreenCard) {
+      const cardId = `screen:watch:${this.#now()}`;
+      const created = this.#screens.createWaitingSnapshot({
+        intent: "watch",
+        allowControl: true,
+        targetKind: "browser-tab",
+        title: "Live browser",
+        reason: "Watch or take control of the bot's browser",
+        timeoutSec: 600,
+      });
+      if (created.ok) {
+        const screenMsgId = await this.#messenger.sendScreenCard(chatId, cardId, created.snapshot);
+        this.#screens.registerSession({
+          cardId,
+          chatId,
+          msgId: screenMsgId,
+          snapshot: created.snapshot,
+          expiresAtMs: created.expiresAtMs,
+        });
+      }
+      return;
+    }
+
+    if (trimmedCmd === "/desktop" && this.#screens && this.#messenger.sendScreenCard) {
+      const cardId = `screen:desktop:${this.#now()}`;
+      const created = this.#screens.createWaitingSnapshot({
+        intent: "watch",
+        allowControl: true,
+        targetKind: "desktop",
+        title: "Bot desktop",
+        reason: "View or control the bot's virtual desktop",
+        timeoutSec: 600,
+      });
+      if (created.ok) {
+        const screenMsgId = await this.#messenger.sendScreenCard(chatId, cardId, created.snapshot);
+        this.#screens.registerSession({
+          cardId,
+          chatId,
+          msgId: screenMsgId,
+          snapshot: created.snapshot,
+          expiresAtMs: created.expiresAtMs,
+        });
+      }
+      return;
+    }
+
     await this.#submitUserInput(chatId, msgId, text, context);
   }
 
@@ -4999,6 +5177,11 @@ export class AskBotAgent {
     payload: unknown,
     context: Context = BACKGROUND_CONTEXT,
   ): Promise<"delivered" | "ignored" | "duplicate" | "closed"> {
+    if (this.#screens) {
+      const handled = await this.#screens.handleClientAction(chatId, msgId, payload);
+      if (handled) return "delivered";
+    }
+
     const state = await this.#harness.snapshot(BotStateDoc, context);
     if (!state) return "ignored";
 

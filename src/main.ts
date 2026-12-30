@@ -27,6 +27,7 @@ import { createSkillsModule } from "./modules/skills.ts";
 import { ensureWorkspaceSeeded, type BotModule } from "./modules/types.ts";
 import { createVoiceModule } from "./modules/voice.ts";
 import { createSpeechClientFromEnv, parseVoiceReplyMode } from "./speech.ts";
+import { ScreenManager } from "./screen.ts";
 import { createExampleTools, type RegisteredBotTool } from "./tools.ts";
 
 function requireEnv(name: string): string {
@@ -262,6 +263,14 @@ async function main(): Promise<void> {
     return;
   }
 
+  const screens = new ScreenManager();
+  screens.attachSink({
+    sendSnapshot: (chatId, msgId, snapshot, isOpening) =>
+      dc.sendScreenUpdate(chatId, msgId, snapshot, isOpening),
+    sendRealtimeData: (msgId, frame) => dc.sendScreenRealtimeData(msgId, frame),
+  });
+  screens.startSweeper();
+
   const agent = await AskBotAgent.open({
     sqlitePath: join(dataDir, "bot.sqlite"),
     models,
@@ -288,6 +297,7 @@ async function main(): Promise<void> {
     speech,
     defaultVoiceReplyMode,
     imageProcessor,
+    screens,
   });
   getVoiceReplyMode = () => agent.getVoiceReplyMode();
 
@@ -299,6 +309,9 @@ async function main(): Promise<void> {
       onMessage: (msg) => agent.handleIncomingMessage(msg),
       onWebxdcUpdate: async (u) => {
         await agent.handleWebxdcUpdate(u.chatId, u.msgId, u.serial, u.payload);
+      },
+      onWebxdcRealtimeData: async (msgId, data) => {
+        await screens.handleRealtimeData(msgId, data);
       },
     },
     openCards,
@@ -312,6 +325,7 @@ async function main(): Promise<void> {
   console.log(`Invite URI: ${qr}`);
 
   const shutdown = async () => {
+    screens.stopSweeper();
     await agent.close();
     await dc.close();
     process.exit(0);
