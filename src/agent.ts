@@ -50,6 +50,8 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { AlwaysAllowStore, isAlwaysAllowSettingId } from "./approvals.ts";
+import { FormManager } from "./form.ts";
+import { TerminalManager } from "./terminal.ts";
 import {
   buildAssistantTaskSnapshot,
   buildAssistantTaskTick,
@@ -1306,6 +1308,49 @@ function formatTokenCount(tokens: number): string {
   return String(tokens);
 }
 
+const FormSignal = defineSignal({
+  name: "askbot.form",
+  version: 1,
+  schema: obj({
+    outcome: union([lit("submitted"), lit("cancelled"), lit("expired")]),
+    valuesJson: opt(str()),
+  }),
+});
+
+const AskFormFieldSchema = obj({
+  id: str({ description: "1-32 ASCII chars [A-Za-z0-9_-]" }),
+  kind: union([lit("text"), lit("number"), lit("toggle"), lit("choice"), lit("date")]),
+  label: str({ description: "Field label (1-60 chars)" }),
+  hint: opt(str()),
+  required: opt(bool()),
+  multiline: opt(bool()),
+  maxLength: opt(num()),
+  inputHint: opt(union([lit("email"), lit("url"), lit("phone")])),
+  min: opt(union([num(), str()])),
+  max: opt(union([num(), str()])),
+  step: opt(num()),
+  options: opt(arr(obj({ id: str(), label: str(), description: opt(str()) }))),
+  selection: opt(union([lit("single"), lit("multiple")])),
+  withTime: opt(bool()),
+});
+
+const AskFormParams = obj({
+  title: opt(str({ description: "Short form title (1-80 chars)" })),
+  prompt: opt(str({ description: "Optional description (1-500 chars)" })),
+  submitLabel: opt(str({ description: "Optional submit button label (1-30 chars)" })),
+  timeoutSeconds: opt(num({ description: "Optional timeout in seconds (30..86400)" })),
+  fields: arr(AskFormFieldSchema, { minItems: 1, maxItems: 6 }),
+});
+
+const OpenTerminalParams = obj({
+  title: opt(str({ description: "Short terminal title (1-80 chars)" })),
+  command: opt(str({ description: "Optional command to run inside the workspace PTY" })),
+  allowControl: opt(bool({ description: "Allow interactive keyboard input (requires remote shell permission)" })),
+  cols: opt(num({ description: "Initial columns (2..500, default 120)" })),
+  rows: opt(num({ description: "Initial rows (1..300, default 34)" })),
+  timeoutSeconds: opt(num({ description: "Optional timeout in seconds (60..3600)" })),
+});
+
 export interface AskBotOptions {
   readonly storage?: Storage;
   readonly sqlitePath?: string;
@@ -1341,6 +1386,8 @@ export interface AskBotOptions {
   readonly defaultVoiceReplyMode?: VoiceReplyMode;
   readonly mediaBurstMs?: number;
   readonly imageProcessor?: ImageProcessor;
+  readonly forms?: FormManager;
+  readonly terminals?: TerminalManager;
 }
 
 export class AskBotAgent {
@@ -1358,6 +1405,8 @@ export class AskBotAgent {
   readonly #now: () => number;
   readonly #replyBubbleDelayMs: number;
   readonly #sleep: (ms: number, ctx: Context) => Promise<void>;
+  readonly #forms?: FormManager;
+  readonly #terminals?: TerminalManager;
   readonly #modules: readonly BotModule[];
   readonly #policyByTool: ReadonlyMap<string, ToolPolicyMeta>;
   readonly #toolExecutors: ReadonlyMap<
@@ -1417,6 +1466,8 @@ export class AskBotAgent {
     routineModel?: ModelRef,
     replyBubbleDelayMs?: number,
     sleep?: (ms: number, ctx: Context) => Promise<void>,
+    forms?: FormManager,
+    terminals?: TerminalManager,
   ) {
     this.#harness = harness;
     this.#models = models;
@@ -1432,6 +1483,8 @@ export class AskBotAgent {
     this.#now = now;
     this.#replyBubbleDelayMs = replyBubbleDelayMs ?? DEFAULT_REPLY_BUBBLE_DELAY_MS;
     this.#sleep = sleep ?? sleepWithContext;
+    this.#forms = forms;
+    this.#terminals = terminals;
     this.#modules = modules;
     this.#policyByTool = policyByTool;
     this.#toolExecutors = toolExecutors;
@@ -2800,8 +2853,143 @@ export class AskBotAgent {
       },
     });
 
+    const formTools: ToolRegistration[] = [];
+    if (options.forms) {
+      const formManager = options.forms;
+      const askFormTool = defineTool({
+        name: "ask_form",
+        description:
+          "Send a native typed form card (1 to 6 fields: text, number, toggle, choice, date) and wait for the user to submit or dismiss it. Never ask for passwords or secrets with ask_form.",
+        parameters: AskFormParams,
+        replay: "safe",
+        execute: async (args: Static<typeof AskFormParams>, api, ctx) => {
+          const cardId = `form:${api.taskId}`;
+          const signalState = await api.readSignal(FormSignal, cardId, ctx);
+          const timeoutMs = Math.min(24 * 60 * 60 * 1000, Math.max(30_000, (args.timeoutSeconds ?? 3600) * 1000));
+          const until = await api.memo(`askbot.form.until.${cardId}`, api.now() + timeoutMs, ctx);
+
+          if (signalState === undefined) {
+            const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
+            if (chatId === undefined) {
+              return { output: [{ type: "text", text: "Error: no Delta Chat room bound to this conversation." }], isError: true };
+            }
+            if (!options.messenger.sendFormCard) {
+              return { output: [{ type: "text", text: "Error: transport does not support form cards." }], isError: true };
+            }
+            if (!formManager.getByCardId(cardId)) {
+              const created = formManager.createOpenSnapshot({
+                title: args.title,
+                prompt: args.prompt,
+                submitLabel: args.submitLabel,
+                fields: args.fields as unknown as ReadonlyArray<Record<string, unknown>>,
+                timeoutSec: Math.max(30, Math.round((until - api.now()) / 1000)),
+              });
+              if (!created.ok) {
+                return { output: [{ type: "text", text: `Invalid form card: ${created.error}` }], isError: true };
+              }
+              const msgId = await options.messenger.sendFormCard(chatId, cardId, created.snapshot);
+              const taskIdForSignal = api.taskId;
+              formManager.registerPending({
+                cardId,
+                chatId,
+                msgId,
+                snapshot: created.snapshot,
+                expiresAtMs: created.expiresAtMs,
+                onSignal: (res) => {
+                  void getHarness().signal(
+                    taskIdForSignal,
+                    FormSignal,
+                    cardId,
+                    res.outcome === "submitted"
+                      ? { outcome: "submitted", valuesJson: JSON.stringify(res.values ?? {}) }
+                      : { outcome: res.outcome },
+                    BACKGROUND_CONTEXT,
+                  );
+                },
+              });
+              void options.messenger.sendPresence?.(chatId, "waiting_for_user", "Waiting for you", 15000);
+            }
+            return {
+              kind: "sleep",
+              signals: [FormSignal.key(cardId)],
+              until,
+            };
+          }
+
+          if (signalState.kind === "expired" || signalState.value.outcome === "expired") {
+            return { output: [{ type: "text", text: "The form expired before the user submitted it." }] };
+          }
+          if (signalState.value.outcome === "cancelled") {
+            return { output: [{ type: "text", text: "The user dismissed the form." }] };
+          }
+          return {
+            output: [{ type: "text", text: signalState.value.valuesJson ?? "{}" }],
+          };
+        },
+      });
+      formTools.push(askFormTool);
+      policyByTool.set("ask_form", { risk: "read" });
+    }
+
+    const terminalTools: ToolRegistration[] = [];
+    if (options.terminals) {
+      const terminalManager = options.terminals;
+      const openTerminalTool = defineTool({
+        name: "open_terminal",
+        description:
+          "Open a live workspace terminal card over realtime transport so the user can watch command output (view) or attach interactively (control, when enabled). Terminal output is never added to chat history or model context.",
+        parameters: OpenTerminalParams,
+        replay: "safe",
+        execute: async (args: Static<typeof OpenTerminalParams>, api, ctx) => {
+          const cardId = `term:${api.taskId}`;
+          const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
+          if (chatId === undefined) {
+            return { output: [{ type: "text", text: "Error: no Delta Chat room bound to this conversation." }], isError: true };
+          }
+          if (!options.messenger.sendTerminalCard) {
+            return { output: [{ type: "text", text: "Error: transport does not support terminal cards." }], isError: true };
+          }
+          const sendTerminalCard = options.messenger.sendTerminalCard.bind(options.messenger);
+          const opened = await terminalManager.openSession(
+            cardId,
+            chatId,
+            {
+              title: args.title,
+              cwd: options.workspaceDir ?? process.cwd(),
+              command: args.command,
+              allowControl: args.allowControl,
+              cols: args.cols,
+              rows: args.rows,
+              timeoutSec: args.timeoutSeconds,
+            },
+            (snap) => sendTerminalCard(chatId, cardId, snap),
+          );
+          if (!opened.ok) {
+            return { output: [{ type: "text", text: `Could not open terminal: ${opened.error}` }], isError: true };
+          }
+          return {
+            output: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  cardId,
+                  msgId: opened.msgId,
+                  state: opened.snapshot.state,
+                  allowControl: opened.snapshot.allowControl,
+                }),
+              },
+            ],
+          };
+        },
+      });
+      terminalTools.push(openTerminalTool);
+      policyByTool.set("open_terminal", { risk: "read" });
+    }
+
     const builtInTools = [
       askUserTool,
+      ...formTools,
+      ...terminalTools,
       spawnTaskTool,
       taskStatusTool,
       taskSteerTool,
@@ -3658,6 +3846,8 @@ export class AskBotAgent {
       options.routineModel,
       replyBubbleDelayMs,
       sleepFn,
+      options.forms,
+      options.terminals,
     );
   }
 
@@ -4989,6 +5179,40 @@ export class AskBotAgent {
       return;
     }
 
+    if (trimmedCmd === "/terminal" && this.#terminals && this.#messenger.sendTerminalCard) {
+      const cardId = `term:shell:${this.#now()}`;
+      const sendTerminalCard = this.#messenger.sendTerminalCard.bind(this.#messenger);
+      const cwd = this.#workspaceDir ?? process.cwd();
+      const opened = await this.#terminals.openSession(
+        cardId,
+        chatId,
+        {
+          title: "Terminal",
+          cwd,
+          allowControl: true,
+          timeoutSec: 1800,
+        },
+        (snap) => sendTerminalCard(chatId, cardId, snap),
+      );
+      if (!opened.ok) {
+        const viewOpened = await this.#terminals.openSession(
+          cardId,
+          chatId,
+          {
+            title: "Terminal",
+            cwd,
+            allowControl: false,
+            timeoutSec: 1800,
+          },
+          (snap) => sendTerminalCard(chatId, cardId, snap),
+        );
+        if (!viewOpened.ok) {
+          await this.#messenger.sendText(chatId, `Could not open terminal: ${viewOpened.error}`);
+        }
+      }
+      return;
+    }
+
     await this.#submitUserInput(chatId, msgId, text, context);
   }
 
@@ -4999,6 +5223,16 @@ export class AskBotAgent {
     payload: unknown,
     context: Context = BACKGROUND_CONTEXT,
   ): Promise<"delivered" | "ignored" | "duplicate" | "closed"> {
+    if (this.#forms) {
+      const handled = await this.#forms.handleClientAction(chatId, msgId, payload);
+      if (handled) return "delivered";
+    }
+
+    if (this.#terminals) {
+      const handled = await this.#terminals.handleClientAction(chatId, msgId, payload);
+      if (handled) return "delivered";
+    }
+
     const state = await this.#harness.snapshot(BotStateDoc, context);
     if (!state) return "ignored";
 

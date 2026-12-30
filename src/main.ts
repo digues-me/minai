@@ -27,6 +27,8 @@ import { createSkillsModule } from "./modules/skills.ts";
 import { ensureWorkspaceSeeded, type BotModule } from "./modules/types.ts";
 import { createVoiceModule } from "./modules/voice.ts";
 import { createSpeechClientFromEnv, parseVoiceReplyMode } from "./speech.ts";
+import { FormManager } from "./form.ts";
+import { TerminalManager, TmuxTerminalAdapter } from "./terminal.ts";
 import { createExampleTools, type RegisteredBotTool } from "./tools.ts";
 
 function requireEnv(name: string): string {
@@ -262,6 +264,26 @@ async function main(): Promise<void> {
     return;
   }
 
+  const forms = new FormManager({
+    sink: {
+      sendSnapshot: (chatId, msgId, snapshot, isOpening) =>
+        dc.sendFormUpdate(chatId, msgId, snapshot, isOpening),
+    },
+  });
+  forms.startSweeper();
+
+  const remoteShellEnabled = process.env.MINAI_ALLOW_TERMINAL_CONTROL === "1";
+  const terminals = new TerminalManager({
+    adapter: new TmuxTerminalAdapter(),
+    sink: {
+      sendSnapshot: (chatId, msgId, snapshot, isOpening) =>
+        dc.sendTerminalUpdate(chatId, msgId, snapshot, isOpening),
+      sendRealtimeData: (msgId, frame) => dc.sendTerminalRealtimeData(msgId, frame),
+    },
+    isControlAllowed: () => remoteShellEnabled,
+  });
+  terminals.startSweeper();
+
   const agent = await AskBotAgent.open({
     sqlitePath: join(dataDir, "bot.sqlite"),
     models,
@@ -288,6 +310,8 @@ async function main(): Promise<void> {
     speech,
     defaultVoiceReplyMode,
     imageProcessor,
+    forms,
+    terminals,
   });
   getVoiceReplyMode = () => agent.getVoiceReplyMode();
 
@@ -299,6 +323,9 @@ async function main(): Promise<void> {
       onMessage: (msg) => agent.handleIncomingMessage(msg),
       onWebxdcUpdate: async (u) => {
         await agent.handleWebxdcUpdate(u.chatId, u.msgId, u.serial, u.payload);
+      },
+      onWebxdcRealtimeData: async (msgId, data) => {
+        await terminals.handleRealtimeData(msgId, data);
       },
     },
     openCards,
@@ -312,6 +339,8 @@ async function main(): Promise<void> {
   console.log(`Invite URI: ${qr}`);
 
   const shutdown = async () => {
+    forms.stopSweeper();
+    await terminals.stopAll();
     await agent.close();
     await dc.close();
     process.exit(0);
