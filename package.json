@@ -24,7 +24,7 @@
     "@earendil-works/pi-durable": "1.12.0",
     "@earendil-works/pi-mcp": "1.12.0",
     "@earendil-works/pi-schema": "1.12.0",
-    "chat-primitives": "file:../webxdc-native"
+    "chat-primitives": "github:digues-me/chat-primitives#v0.2.0"
   },
   "devDependencies": {
     "@types/node": "22.15.3",
