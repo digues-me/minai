@@ -1526,4 +1526,67 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
       env.cleanup();
     }
   });
+
+  it("queues a one-shot capability update notice across restarts when tools change and clears it after one answered turn", async () => {
+    const env = makeTempEnv();
+    try {
+      const faux1 = fauxProvider();
+      const model1 = faux1.getModel();
+      const models1 = createModels();
+      models1.setProvider(faux1.provider);
+      faux1.setResponses([fauxAssistantMessage("primer torn")]);
+      const messenger = new FakeMessenger();
+
+      const agent1 = await AskBotAgent.open({
+        sqlitePath: env.sqlitePath,
+        models: models1,
+        model: { provider: model1.provider, modelId: model1.id },
+        messenger,
+        tools: createExampleTools(env.notesDir),
+      });
+      try {
+        await agent1.handleIncomingText(88, 1, "Hola");
+        await waitFor(() => messenger.texts.length === 1);
+      } finally {
+        await agent1.close();
+      }
+
+      // Restart with an added tool ("web_search") and verify the one-shot notice is queued and cleared.
+      const faux2 = fauxProvider();
+      const model2 = faux2.getModel();
+      const models2 = createModels();
+      models2.setProvider(faux2.provider);
+      faux2.setResponses([
+        fauxAssistantMessage("segon torn"),
+        fauxAssistantMessage("tercer torn"),
+      ]);
+      const extraTool = {
+        ...createExampleTools(env.notesDir)[0]!,
+        tool: { ...createExampleTools(env.notesDir)[0]!.tool, name: "web_search" },
+      };
+
+      const agent2 = await AskBotAgent.open({
+        sqlitePath: env.sqlitePath,
+        models: models2,
+        model: { provider: model2.provider, modelId: model2.id },
+        messenger,
+        tools: [...createExampleTools(env.notesDir), extraTool],
+      });
+      try {
+        const before = await agent2.harness.snapshot(BotStateDoc, BACKGROUND_CONTEXT);
+        const queuedNotice = before?.pendingCapabilityNoticeByChat?.["88"] ?? "";
+        assert.ok(queuedNotice.includes("added tools: web_search"), `expected added tools notice, got: ${queuedNotice}`);
+
+        await agent2.handleIncomingText(88, 2, "Busca alguna cosa");
+        await waitFor(() => messenger.texts.length === 2);
+
+        const after = await agent2.harness.snapshot(BotStateDoc, BACKGROUND_CONTEXT);
+        assert.equal(after?.pendingCapabilityNoticeByChat?.["88"], undefined, "notice should be cleared after one answered turn");
+      } finally {
+        await agent2.close();
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
 });

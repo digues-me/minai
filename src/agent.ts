@@ -51,8 +51,9 @@ import {
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { arr, bool, lit, map, num, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { AlwaysAllowStore, isAlwaysAllowSettingId } from "./approvals.ts";
 import {
@@ -219,6 +220,11 @@ export type BotState = {
   modelCooldowns?: Record<string, ModelCooldown>;
   fallbackAttemptsByRun?: Record<string, boolean>;
   routineErrorNoticeByDay?: Record<string, boolean>;
+  lastCapabilities?: {
+    rulesHash: string;
+    toolNames: string[];
+  };
+  pendingCapabilityNoticeByChat?: Record<string, string>;
 };
 
 export const BotStateDoc = defineDoc<BotState>({
@@ -282,6 +288,9 @@ const AUTOMATED_BLOCKED_TOOL_NAMES = new Set([
 const MAX_VOICE_DURATION_MS = 10 * 60 * 1000;
 const MAX_AUDIO_DURATION_MS = 15 * 60 * 1000;
 const MAX_IMAGE_BURST_ITEMS = 8;
+
+const AUTO_COMPACT_INSTRUCTIONS =
+  "Preserve durable user facts, personal preferences, active projects, and open tasks. Do not preserve obsolete tool-routing workarounds or tool availability notes that belong to live system rules.";
 
 const MAX_CONCURRENT_BACKGROUND_RUNS = 2;
 
@@ -3576,6 +3585,10 @@ export class AskBotAgent {
         return undefined;
       }
       const blocks: string[] = [];
+      const capabilityNotice = state?.pendingCapabilityNoticeByChat?.[String(chatId)];
+      if (capabilityNotice) {
+        blocks.push(capabilityNotice);
+      }
       const running = Object.values(state?.tasksById ?? {})
         .filter((t) => t.chatId === chatId && !TERMINAL_TASK_STATES.has(t.state))
         .sort((a, b) => a.createdAt - b.createdAt);
@@ -3714,6 +3727,14 @@ export class AskBotAgent {
               const chatId = state?.chatByConversation[api.conversationId];
               const isInteractiveChat =
                 chatId !== undefined && state?.chats[String(chatId)] === api.conversationId;
+              if (isInteractiveChat && state?.pendingCapabilityNoticeByChat?.[String(chatId)]) {
+                await harness.commit(async (tx) => {
+                  const doc = await tx.doc(BotStateDoc);
+                  if (doc.pendingCapabilityNoticeByChat) {
+                    delete doc.pendingCapabilityNoticeByChat[String(chatId)];
+                  }
+                }, BACKGROUND_CONTEXT);
+              }
               if (compactThresholdTokens > 0 && isInteractiveChat) {
                 try {
                   const live = await api.snapshot(LiveDoc, api.conversationId, BACKGROUND_CONTEXT);
@@ -3722,7 +3743,7 @@ export class AskBotAgent {
                     if (conv) {
                       const view = await conv.context(BACKGROUND_CONTEXT);
                       if (estimateConversationMessageTokens(view.messages) >= compactThresholdTokens) {
-                        await conv.compact(undefined, BACKGROUND_CONTEXT);
+                        await conv.compact(AUTO_COMPACT_INSTRUCTIONS, BACKGROUND_CONTEXT);
                       }
                     }
                   }
@@ -4373,6 +4394,55 @@ export class AskBotAgent {
     const initialState = await harness.snapshot(BotStateDoc, context);
     if (initialState?.voiceReplies) {
       sharedVoiceReplyMode = initialState.voiceReplies;
+    }
+
+    // Detect capability or system-rule changes across restarts/deploys and queue a one-shot
+    // runtime notice per active chat so stale tool-routing workarounds in compacted history
+    // are re-evaluated automatically without mutating the static system prompt prefix.
+    const currentToolNames = Array.from(new Set(allRegisteredTools.map((t) => t.name))).sort();
+    const defaultTemplatesRulesPath = fileURLToPath(new URL("../templates/RULES.md", import.meta.url));
+    const templatesRulesText = existsSync(defaultTemplatesRulesPath)
+      ? readFileSync(defaultTemplatesRulesPath, "utf8")
+      : "";
+    const currentRulesHash = createHash("sha256")
+      .update(rulesText)
+      .update("\0")
+      .update(templatesRulesText)
+      .digest("hex")
+      .slice(0, 16);
+    const prevCaps = initialState?.lastCapabilities;
+    const prevToolsSet = new Set(prevCaps?.toolNames ?? []);
+    const curToolsSet = new Set(currentToolNames);
+    const addedTools = prevCaps ? currentToolNames.filter((t) => !prevToolsSet.has(t)) : [];
+    const removedTools = prevCaps ? prevCaps.toolNames.filter((t) => !curToolsSet.has(t)) : [];
+    const rulesChanged = Boolean(prevCaps && prevCaps.rulesHash !== currentRulesHash);
+    const hasExistingChats = Object.keys(initialState?.chats ?? {}).length > 0;
+    const shouldUpdateCaps = !prevCaps || addedTools.length > 0 || removedTools.length > 0 || rulesChanged;
+    if (shouldUpdateCaps) {
+      let notice: string | undefined;
+      if (!prevCaps && hasExistingChats) {
+        notice =
+          `Bot update notice: live system rules and tools were refreshed (available tools include: ${currentToolNames.join(", ")}). ` +
+          `Re-evaluate any older tool-routing workarounds from compacted chat history against the current live tools and system rules.`;
+      } else if (prevCaps && (addedTools.length > 0 || removedTools.length > 0 || rulesChanged)) {
+        const parts: string[] = [];
+        if (addedTools.length > 0) parts.push(`added tools: ${addedTools.join(", ")}`);
+        if (removedTools.length > 0) parts.push(`removed tools: ${removedTools.join(", ")}`);
+        if (rulesChanged) parts.push("system rules updated");
+        notice =
+          `Bot update notice (${parts.join("; ")}). ` +
+          `Re-evaluate any older tool-routing workarounds from compacted chat history against the current live tools and system rules.`;
+      }
+      await harness.commit(async (tx) => {
+        const doc = await tx.doc(BotStateDoc);
+        doc.lastCapabilities = { rulesHash: currentRulesHash, toolNames: currentToolNames };
+        if (notice) {
+          if (!doc.pendingCapabilityNoticeByChat) doc.pendingCapabilityNoticeByChat = {};
+          for (const chatIdKey of Object.keys(doc.chats)) {
+            doc.pendingCapabilityNoticeByChat[chatIdKey] = notice;
+          }
+        }
+      }, context);
     }
 
     return new AskBotAgent(
