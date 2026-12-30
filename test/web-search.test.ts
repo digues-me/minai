@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createWebSearchTool, resolveGroundingUrl } from "../src/web-search.ts";
+import { createWebSearchTool, detectQueryDrift, resolveGroundingUrl } from "../src/web-search.ts";
 
 describe("web_search tool (Gemini Google Search grounding)", () => {
-  it("resolves Vertex grounding redirect URLs and formats summary, sources, and queries", async () => {
+  it("resolves Vertex redirects, deduplicates before limiting, and injects date/query delimiters", async () => {
     let seenKey = "";
     let seenModel = "";
     let seenSysText = "";
@@ -46,6 +46,18 @@ describe("web_search tool (Gemini Google Search grounding)", () => {
                         uri: "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc123",
                       },
                     },
+                    {
+                      web: {
+                        title: "barcelona.cat",
+                        uri: "https://vertexaisearch.cloud.google.com/grounding-api-redirect/def456",
+                      },
+                    },
+                  ],
+                  groundingSupports: [
+                    {
+                      segment: { text: "Els Gegants de la Ciutat de Barcelona estan documentats des del 1424." },
+                      groundingChunkIndices: [0],
+                    },
                   ],
                 },
               },
@@ -60,31 +72,177 @@ describe("web_search tool (Gemini Google Search grounding)", () => {
           headers: { location: "https://ca.wikipedia.org/wiki/Gegants_de_la_Ciutat_de_Barcelona" },
         });
       }
+      if (url === "https://vertexaisearch.cloud.google.com/grounding-api-redirect/def456") {
+        return new Response(null, { status: 200, headers: { location: "https://evil.example/ignored" } });
+      }
       return new Response("not found", { status: 404 });
     };
 
-    const registered = createWebSearchTool({ apiKey: "test-key", fetchImpl });
+    const registered = createWebSearchTool({
+      apiKey: "test-key",
+      timeZone: "Europe/Madrid",
+      now: () => Date.parse("2026-12-30T21:00:00Z"),
+      fetchImpl,
+    });
     assert.equal(registered.policy.risk, "read");
     const res = await registered.tool.execute(
-      { query: "gegants de la ciutat barcelona" } as never,
+      { query: "gegants de la ciutat barcelona", max_sources: 2 } as never,
       {} as never,
       {} as never,
     );
     assert.equal(res.isError, undefined);
     assert.equal(seenKey, "test-key");
     assert.ok(seenModel.includes("gemini-3.5-flash-lite"));
-    assert.ok(seenSysText.includes("NEVER drop quotes, surnames, or qualifiers"));
-    assert.ok(seenSysText.includes("more famous homonym"));
-    assert.equal(seenUserText, "Search Google for the exact query: gegants de la ciutat barcelona");
+    assert.ok(seenSysText.includes("2026-12-30"));
+    assert.ok(seenUserText.includes("<query>gegants de la ciutat barcelona</query>"));
     const text = (res.output ?? []).map((b) => (b.type === "text" ? b.text : "")).join("\n");
     assert.ok(text.includes("1424"));
     assert.ok(!text.includes("internal thinking"));
+    assert.ok(!text.includes("WARNING:"));
     assert.ok(text.includes("https://ca.wikipedia.org/wiki/Gegants_de_la_Ciutat_de_Barcelona"));
+    // Non-3xx Location must be ignored, and unresolved Vertex redirect must be marked explicitly.
+    assert.ok(!text.includes("evil.example"));
+    assert.ok(text.includes("(redirect unresolved)"));
     assert.equal(
       (text.match(/ca\.wikipedia\.org\/wiki\/Gegants_de_la_Ciutat_de_Barcelona/g) ?? []).length,
       1,
-      "duplicate resolved URLs must be deduplicated",
+      "duplicate resolved URLs must be deduplicated before limiting",
     );
+  });
+
+  it("flags query drift and homonym mismatch when Google drops a second surname", async () => {
+    const fetchImpl: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  { text: "Marc Güell Cargol is a prominent synthetic biology professor at UPF." },
+                ],
+              },
+              groundingMetadata: {
+                webSearchQueries: [
+                  '"Marc Güell"',
+                  '"Marc Guell" biografia OR investigador OR UPC OR UPF OR biomedicina',
+                ],
+                groundingChunks: [
+                  { web: { title: "upf.edu", uri: "https://www.upf.edu/web/universitat/-/synbio" } },
+                ],
+                groundingSupports: [
+                  {
+                    segment: { text: "Marc Güell Cargol is a prominent synthetic biology professor at UPF." },
+                    groundingChunkIndices: [0],
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+
+    const registered = createWebSearchTool({ apiKey: "test-key", fetchImpl });
+    const res = await registered.tool.execute(
+      { query: '"Marc Güell Segarra"' } as never,
+      {} as never,
+      {} as never,
+    );
+    assert.equal(res.isError, undefined);
+    const text = (res.output ?? []).map((b) => (b.type === "text" ? b.text : "")).join("\n");
+    assert.ok(text.startsWith("WARNING: Query drift detected"));
+    assert.ok(text.includes("Marc Güell Segarra"));
+    assert.ok(text.includes("No grounded source or supported segment explicitly matched"));
+  });
+
+  it("flags dropped constraints on boolean OR queries even when the summary conflates names", async () => {
+    const fetchImpl: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: "Marc Güell Segarra is an ICREA professor at UPF." }],
+              },
+              groundingMetadata: {
+                webSearchQueries: ["Marc Guell ondori"],
+                groundingChunks: [
+                  { web: { title: "orcid.org", uri: "https://orcid.org/0000-0003-4000-7912" } },
+                  { web: { title: "upf.edu", uri: "https://synbio.upf.edu/" } },
+                ],
+                groundingSupports: [
+                  {
+                    segment: { text: "ICREA Research Professor at UPF." },
+                    groundingChunkIndices: [1],
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+
+    const registered = createWebSearchTool({ apiKey: "test-key", fetchImpl });
+    const res = await registered.tool.execute(
+      { query: '"Marc Güell Segarra" OR "mguellsegarra" OR ("Marc Güell" ondori)' } as never,
+      {} as never,
+      {} as never,
+    );
+    const text = (res.output ?? []).map((b) => (b.type === "text" ? b.text : "")).join("\n");
+    assert.ok(text.includes("WARNING: Query drift detected"));
+    assert.ok(text.includes("mguellsegarra"));
+    assert.ok(text.includes("No grounded source or supported segment explicitly matched"));
+  });
+
+  it("accepts an exact supported match without false warnings", async () => {
+    const fetchImpl: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: "Joan Martí Soler és un desenvolupador independent de Valls." }],
+              },
+              groundingMetadata: {
+                webSearchQueries: ['"Joan Martí Soler"'],
+                groundingChunks: [
+                  { web: { title: "joanmarti.cat", uri: "https://joanmarti.cat/" } },
+                ],
+                groundingSupports: [
+                  {
+                    segment: { text: "Joan Martí Soler és un desenvolupador independent de Valls." },
+                    groundingChunkIndices: [0],
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+
+    const registered = createWebSearchTool({ apiKey: "test-key", fetchImpl });
+    const res = await registered.tool.execute(
+      { query: '"Joan Martí Soler"' } as never,
+      {} as never,
+      {} as never,
+    );
+    const text = (res.output ?? []).map((b) => (b.type === "text" ? b.text : "")).join("\n");
+    assert.ok(!text.includes("WARNING:"));
+    assert.ok(text.includes("https://joanmarti.cat/"));
+  });
+
+  it("detectQueryDrift catches dropped unquoted proper nouns and site: filters", () => {
+    const droppedSurname = detectQueryDrift("Joan Martí Soler", ["Joan Marti"]);
+    assert.deepEqual(droppedSurname.missingConstraints, ["Soler"]);
+    assert.equal(droppedSurname.noQueriesExecuted, false);
+
+    const droppedSite = detectQueryDrift("site:github.com mguellsegarra", ["mguellsegarra"]);
+    assert.deepEqual(droppedSite.missingConstraints, ["site:github.com"]);
+
+    const matchedAccents = detectQueryDrift('"Joan Martí Soler"', ['"joan marti soler"']);
+    assert.deepEqual(matchedAccents.missingConstraints, []);
   });
 
   it("handles API errors and keeps non-Vertex URLs untouched", async () => {
@@ -104,7 +262,7 @@ describe("web_search tool (Gemini Google Search grounding)", () => {
     assert.ok(text.includes("Quota exceeded"));
   });
 
-  it("notes ungrounded responses and MAX_TOKENS truncation", async () => {
+  it("warns strongly on ungrounded responses and MAX_TOKENS truncation", async () => {
     const fetchImpl: typeof fetch = async () =>
       new Response(
         JSON.stringify({
@@ -123,7 +281,8 @@ describe("web_search tool (Gemini Google Search grounding)", () => {
     const res = await registered.tool.execute({ query: "prova" } as never, {} as never, {} as never);
     assert.equal(res.isError, undefined);
     const text = (res.output ?? []).map((b) => (b.type === "text" ? b.text : "")).join("\n");
-    assert.ok(text.includes("No web sources were returned"));
+    assert.ok(text.includes("did not report any executed queries"));
+    assert.ok(text.includes("NOT grounded in any web search sources"));
     assert.ok(text.includes("truncated at output token limit"));
   });
 });

@@ -154,6 +154,7 @@ async function main(): Promise<void> {
       createWebSearchTool({
         apiKey: webSearchApiKey,
         model: process.env.WEB_SEARCH_MODEL?.trim() || undefined,
+        timeZone,
       }),
     );
   }

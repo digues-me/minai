@@ -105,19 +105,24 @@ export class T3Settlement {
     if (tool === "t3_thread_wait" && data.status === "completed" && data.timedOut === false && !data.next) {
       return "Read the full final answer with t3_thread_read passing maxCharsPerItem: 15000 (without itemId) and verify the whole assignment. A finished run alone is insufficient.";
     }
-    if (tool === "t3_thread_read") {
-      this.#readOnce.add(id);
-    }
     if (tool !== "t3_thread_read" || args.textOffset || !Array.isArray(data.items)) return;
     const thread = record(data.thread);
     const runId = thread.latestRunId;
-    if (typeof runId !== "string" || !runId || typeof thread.updatedAt !== "string" ||
-        !ready(thread, target, runId)) return;
     const last = data.items.map(record).sort((a, b) => Number(b.position) - Number(a.position))[0];
-    if (textBytes > MCP_OUTPUT_MAX_BYTES || last?.textTruncated) {
+    const isTruncated = textBytes > MCP_OUTPUT_MAX_BYTES || Boolean(last?.textTruncated);
+    const isPartial = data.hasMore !== false || Boolean(args.itemId) || args.beforePosition != null;
+    if (typeof runId !== "string" || !runId || typeof thread.updatedAt !== "string" ||
+        !ready(thread, target, runId)) {
+      if (thread.threadId === target.threadId && thread.activeRunId === null && thread.status !== "running" &&
+          !isTruncated && !isPartial) {
+        this.#readOnce.add(id);
+      }
+      return;
+    }
+    if (isTruncated) {
       return "The answer may be truncated. Call t3_thread_read with threadId and maxCharsPerItem: 15000 (without itemId) before verifying.";
     }
-    if (data.hasMore !== false || args.itemId || args.beforePosition != null) {
+    if (isPartial) {
       return "Read the latest messages with t3_thread_read passing threadId and maxCharsPerItem: 15000 (without itemId or beforePosition) before calling verify_t3_completion.";
     }
     if (!last || last.runId !== runId || last.type !== "assistant_message" ||
@@ -125,6 +130,7 @@ export class T3Settlement {
         (last.status !== undefined && last.status !== "completed") ||
         last.nextTextOffset != null || last.visibility === "inherited" ||
         typeof last.text !== "string" || !last.text.trim()) return;
+    this.#readOnce.add(id);
     this.#reviews.set(id, { runId, updatedAt: thread.updatedAt, conversationId });
     return "Check the final answer against the entire request and all subsequent instructions. " +
       "If and only if verified complete, call verify_t3_completion now with server, threadId, " +

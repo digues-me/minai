@@ -24,7 +24,7 @@ const MemoryLogParams = obj({
 const MemoryProposeUpdateParams = obj({
   bullet: str({
     description:
-      "Single clean, concise curated bullet line in the owner's language to add to MEMORY.md. Always rewrite spoken dictation into clean phrasing; never copy transcription errors or raw speech artifacts.",
+      "Single clean, concise curated bullet line in the owner's language to add to MEMORY.md. Always rewrite spoken dictation into clean phrasing; never copy transcription errors or raw speech artifacts. Preserve proper nouns, full names, surnames, handles, and IDs verbatim (never substitute a more common spelling; if unclear, ask).",
   }),
   reason: str({ description: "Why this durable fact should be kept in long-term curated memory" }),
 });
@@ -167,7 +167,7 @@ export function createMemoryModule(workspaceDir: string, opts?: { now?: () => nu
   const memoryProposeUpdate = defineTool({
     name: "memory_propose_update",
     description:
-      "Add a curated long-term fact to MEMORY.md. Always rewrite spoken dictation into a clean, concise rule or fact in the owner's language (never copy transcription typos). Do not call in the same turn as spawn_task.",
+      "Add a curated long-term fact to MEMORY.md. Always rewrite spoken dictation into a clean, concise rule or fact in the owner's language (never copy transcription typos), while preserving proper nouns, full names, surnames, handles, and IDs verbatim. Do not call in the same turn as spawn_task.",
     parameters: MemoryProposeUpdateParams,
     execute: async (args: Static<typeof MemoryProposeUpdateParams>) => {
       const cleanBullet = args.bullet.replace(/\r?\n/g, " ").trim().replace(/^[-*]\s*/, "");

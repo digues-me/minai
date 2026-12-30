@@ -623,7 +623,23 @@ describe("T3 completion through the MCP module", () => {
       ...target, runId: "r", evidence: "Checked the test report", allWorkVerified: true, ...extra,
     });
     const writes = () => log.filter(([, args]) => args.action !== undefined);
-    return { launch, read, call, verify, target, thread, answer, wait, log, state, writes, restart, execute, policies: mod.policies };
+    return {
+      launch,
+      read,
+      call,
+      verify,
+      target,
+      thread,
+      answer,
+      wait,
+      log,
+      state,
+      writes,
+      restart,
+      execute,
+      policies: mod.policies,
+      hasPendingT3Launch: (convId: number) => mod.hasPendingT3Launch?.(convId) ?? false,
+    };
   }
 
   for (const update of [false, true]) {
@@ -773,4 +789,28 @@ describe("T3 completion through the MCP module", () => {
       assert.equal(f.writes().length, 1);
     });
   }
+
+  it("keeps pending T3 launch active until a complete, untruncated final read", async t => {
+    const f = fixture(t);
+    await f.launch();
+    assert.equal(f.hasPendingT3Launch(1), true);
+
+    // Read while still running must not clear the pending launch reminder.
+    f.thread.status = "running";
+    f.thread.activeRunId = "r";
+    await f.read();
+    assert.equal(f.hasPendingT3Launch(1), true);
+
+    // Truncated read of completed thread must not clear it either.
+    f.thread.status = "completed";
+    f.thread.activeRunId = null;
+    f.answer.textTruncated = true;
+    await f.read();
+    assert.equal(f.hasPendingT3Launch(1), true);
+
+    // Complete untruncated read clears the pending launch reminder.
+    f.answer.textTruncated = false;
+    await f.read();
+    assert.equal(f.hasPendingT3Launch(1), false);
+  });
 });

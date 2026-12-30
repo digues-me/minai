@@ -290,7 +290,7 @@ const MAX_AUDIO_DURATION_MS = 15 * 60 * 1000;
 const MAX_IMAGE_BURST_ITEMS = 8;
 
 const AUTO_COMPACT_INSTRUCTIONS =
-  "Preserve durable user facts, personal preferences, active projects, and open tasks. Do not preserve obsolete tool-routing workarounds or tool availability notes that belong to live system rules.";
+  "Preserve durable user facts, personal preferences, active projects, open tasks, and unresolved caveats. Preserve exact full names, second surnames, handles, emails, URLs, and IDs verbatim without normalizing or merging namesakes. Do not preserve obsolete tool-routing workarounds or tool availability notes that belong to live system rules.";
 
 const MAX_CONCURRENT_BACKGROUND_RUNS = 2;
 
@@ -488,6 +488,33 @@ function extractAssistantText(msg: AssistantMessage | undefined): string {
     }
   }
   return parts.join("\n\n").trim();
+}
+
+function truncatePreservingTail(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const tailBudget = Math.min(320, Math.floor(maxChars * 0.25));
+  const sep = "\n...\n";
+  const headBudget = Math.max(0, maxChars - tailBudget - sep.length);
+  return `${text.slice(0, headBudget).trimEnd()}${sep}${text.slice(-tailBudget).trimStart()}`;
+}
+
+function extractLatestUserText(messages: ReadonlyArray<{ readonly role: string; readonly content: unknown }>): string | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (!msg || msg.role !== "user") continue;
+    let raw = "";
+    if (typeof msg.content === "string") {
+      raw = msg.content;
+    } else if (Array.isArray(msg.content)) {
+      raw = msg.content
+        .filter((b): b is { type: "text"; text: string } => Boolean(b && typeof b === "object" && (b as { type?: unknown }).type === "text" && typeof (b as { text?: unknown }).text === "string"))
+        .map((b) => b.text)
+        .join("\n");
+    }
+    const cleaned = raw.replace(/\n*<chat_context>[\s\S]*?<\/chat_context>\s*$/g, "").trim();
+    if (cleaned) return cleaned.slice(0, 1_200);
+  }
+  return undefined;
 }
 
 function totalUsageCost(usage: Readonly<{ models: Record<string, { cost?: { total?: number } }>; tools: Record<string, { cost?: { total?: number } }> }> | undefined): number {
@@ -1861,7 +1888,7 @@ export class AskBotAgent {
                   const key = String(chatId);
                   const list = doc.recentNotificationsByChat[key] ?? [];
                   if (bgTaskForConv) {
-                    const summary = finalText.slice(0, 1_400);
+                    const summary = truncatePreservingTail(finalText, 1_400);
                     const traceSuffix = taskTrace ? `\n[task trace: ${taskTrace}]` : "";
                     list.push({
                       at: nowFn(),
@@ -2041,6 +2068,7 @@ export class AskBotAgent {
         readonly kind: "image" | "local" | "t3";
         readonly title: string;
         readonly brief: string;
+        readonly originalUserMessage?: string;
       },
       { readonly phase: "run" },
       { readonly status: "done" | "stopped" | "failed" }
@@ -2242,6 +2270,13 @@ export class AskBotAgent {
 
           try {
             const clock = formatClockPrefix(nowFn(), timeZone);
+            const hasWebSearch = (options.tools ?? []).some((t) => t.tool.name === "web_search");
+            const webSearchRule = hasWebSearch
+              ? "for factual web lookups use web_search first, and if it warns of query drift, homonym mismatch, or missing sources, verify directly with chrome-devtools MCP instead of repeating unverified claims; use chrome-devtools MCP for stores/Amazon, JS-rendered pages, or interactive browsing (not raw curl)"
+              : "for web lookups and interactive browsing use chrome-devtools MCP (not raw curl)";
+            const originalBlock = task.input.originalUserMessage
+              ? `\n\n[Original user message (verbatim): ${task.input.originalUserMessage}]`
+              : "";
             const t3Hint =
               task.input.kind === "t3"
                 ? " For T3 Code launches, call mcp_call directly with tool 't3_thread_launch' (skip mcp_list_tools and orchestrator_capabilities unless an error requires checking schemas or models; pass title, message, scratch: true or projectId, and optional modelSelection). Wait in-task with t3_wait_run (never watch_create), then read the full final answer in one call with t3_thread_read passing maxCharsPerItem: 15000 (without itemId), deliver verified results to the user, and call verify_t3_completion when complete."
@@ -2250,8 +2285,8 @@ export class AskBotAgent {
               {
                 type: "input",
                 content:
-                  `${clock} [Background task (${task.input.kind}): ${task.input.title}]\n${task.input.brief}\n\n` +
-                  `[Execution requirements: verify everything with real tools before answering; for factual web lookups use web_search first, and use the chrome-devtools browser MCP for stores/Amazon, JS-rendered pages, or interactive browsing (not raw curl); when results are visual and seeing each item helps the user decide (products, places, designs, screenshots, charts), attach up to 3-4 key images via send_file with each item's concise details in caption (and finish with NO_REPLY if those bubbles cover the whole answer, never spamming images or sending broken/logo placeholders); if blocked by a concrete technical issue like CAPTCHA, login wall, or error, state that exact blocker plainly.${t3Hint}]`,
+                  `${clock} [Background task (${task.input.kind}): ${task.input.title}]\n${task.input.brief}${originalBlock}\n\n` +
+                  `[Execution requirements: verify everything with real tools before answering; preserve exact full names, second surnames, handles, and IDs verbatim from the user's request and never attribute a homonym's biography to the queried person (put any mismatch or caveat first); ${webSearchRule}; when results are visual and seeing each item helps the user decide (products, places, designs, screenshots, charts), attach up to 3-4 key images via send_file with each item's concise details in caption (and finish with NO_REPLY if those bubbles cover the whole answer, never spamming images or sending broken/logo placeholders); if blocked by a concrete technical issue like CAPTCHA, login wall, or error, state that exact blocker plainly.${t3Hint}]`,
                 requestId: `bgtask:${taskId}`,
               },
               ctx,
@@ -2364,6 +2399,16 @@ export class AskBotAgent {
           state: "running",
           title: args.title,
         }).title;
+        let originalUserMessage: string | undefined;
+        try {
+          const parentConv = await harness.conversation(api.conversationId, ctx);
+          if (parentConv) {
+            const view = await parentConv.context(ctx);
+            originalUserMessage = extractLatestUserText(view.messages);
+          }
+        } catch {
+          // Best-effort verbatim context; never block spawning the task.
+        }
         // Keyed creation makes replay idempotent across restarts; BackgroundWorkTask owns card send.
         const bgTaskId = await api.createTask(
           BackgroundWorkTask,
@@ -2372,6 +2417,7 @@ export class AskBotAgent {
             kind: args.kind,
             title: cleanTitle,
             brief: args.brief,
+            ...(originalUserMessage ? { originalUserMessage } : {}),
           },
           { ownership: { kind: "conversation" }, background: true, key: "bg" },
           ctx,
