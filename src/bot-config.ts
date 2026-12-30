@@ -1,7 +1,30 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import {
+  MAX_BOT_CONFIG_COMMAND_OPTIONS,
+  MAX_BOT_CONFIG_COMMANDS,
+  MAX_BOT_CONFIG_PERMISSIONS,
+  MAX_DOC_CONTENT_CODE_POINTS,
+  MAX_ROUTINE_PROMPT_CODE_POINTS,
+  parseIncomingBotConfigAction,
+  sanitizeBotConfigText as sanitizeText,
+  type BotConfigAction,
+  type BotConfigCommand,
+  type BotConfigDocument,
+  type BotConfigPermission,
+  type BotConfigRoutine,
+  type BotConfigRoutineDetail,
+  type BotConfigRoutineLastStatus,
+  type BotConfigRoutineScheduleSpec,
+  type BotConfigSetting,
+  type BotConfigSnapshot,
+} from "chat-primitives/primitives";
+import {
+  MAX_UPDATE_BYTES as MAX_BOT_CONFIG_UPDATE_BYTES,
+  buildBotConfigEnvelope,
+  getBotConfigXdcBuffer,
+} from "chat-primitives/webxdc";
 import {
   isSymlinkPath,
   MAX_STYLE_BYTES,
@@ -16,108 +39,31 @@ import {
   loadRoutines,
   setRoutineEnabled,
   updateRoutineFile,
-  validateRoutineScheduleSpec,
   type RoutineDefinition,
   type RoutineRuntimeState,
-  type RoutineSchedule,
 } from "./modules/routines.ts";
 
-export const MAX_BOT_CONFIG_UPDATE_BYTES = 8_192;
-export const MAX_DOC_CONTENT_CODE_POINTS = 4_000;
-export const MAX_ROUTINE_PROMPT_CODE_POINTS = 2_000;
-export const MAX_BOT_CONFIG_COMMANDS = 20;
-export const MAX_BOT_CONFIG_COMMAND_OPTIONS = 16;
-export const MAX_BOT_CONFIG_PERMISSIONS = 20;
-
-export type BotConfigDocument = {
-  readonly id: string;
-  readonly name: string;
-  readonly rev: string;
-  readonly editable: boolean;
-  readonly content: string;
+export {
+  MAX_BOT_CONFIG_COMMAND_OPTIONS,
+  MAX_BOT_CONFIG_COMMANDS,
+  MAX_BOT_CONFIG_PERMISSIONS,
+  MAX_BOT_CONFIG_UPDATE_BYTES,
+  MAX_DOC_CONTENT_CODE_POINTS,
+  MAX_ROUTINE_PROMPT_CODE_POINTS,
+  buildBotConfigEnvelope,
+  getBotConfigXdcBuffer,
+  parseIncomingBotConfigAction,
+  type BotConfigAction,
+  type BotConfigCommand,
+  type BotConfigDocument,
+  type BotConfigPermission,
+  type BotConfigRoutine,
+  type BotConfigRoutineDetail,
+  type BotConfigRoutineLastStatus,
+  type BotConfigRoutineScheduleSpec,
+  type BotConfigSetting,
+  type BotConfigSnapshot,
 };
-
-export type BotConfigRoutineScheduleSpec = RoutineSchedule;
-
-export type BotConfigRoutine = {
-  readonly id: string;
-  readonly label: string;
-  readonly schedule?: string;
-  readonly enabled: boolean;
-  readonly canRunNow: boolean;
-  readonly canEdit?: boolean;
-  readonly canDelete?: boolean;
-  readonly summary?: string;
-  readonly rev?: string;
-  readonly spec?: BotConfigRoutineScheduleSpec;
-  readonly nextRunAt?: string;
-  readonly lastRunAt?: string;
-  readonly lastStatus?: "ok" | "no_reply" | "error" | "skipped_budget";
-  readonly lastError?: string;
-  readonly failStreak?: number;
-  readonly runs?: number;
-};
-
-export type BotConfigRoutineDetail = {
-  readonly id: string;
-  readonly rev: string;
-  readonly prompt: string;
-  readonly editable: boolean;
-};
-
-export type BotConfigPermission = {
-  readonly id: string;
-  readonly label: string;
-  readonly grantedAt?: string;
-};
-
-export type BotConfigSetting = {
-  readonly id: string;
-  readonly label: string;
-  readonly kind: "toggle" | "select";
-  readonly value: boolean | string;
-  readonly options?: string[];
-  readonly optionLabels?: Record<string, string>;
-};
-
-export type BotConfigCommand = {
-  readonly name: string;
-  readonly description?: string;
-  readonly args?: string;
-  readonly options?: string[];
-};
-
-export type BotConfigSnapshot = {
-  readonly v: 1;
-  readonly seq: number;
-  readonly state: "open" | "closed";
-  readonly title: string;
-  readonly notice?: string;
-  readonly documents: BotConfigDocument[];
-  readonly routines: BotConfigRoutine[];
-  readonly routineDetail?: BotConfigRoutineDetail;
-  readonly permissions?: BotConfigPermission[];
-  readonly settings: BotConfigSetting[];
-  readonly commands?: BotConfigCommand[];
-};
-
-export type BotConfigAction =
-  | { readonly action: "update_document"; readonly seq: number; readonly id: string; readonly baseRev: string; readonly content: string }
-  | { readonly action: "toggle_routine"; readonly seq: number; readonly id: string; readonly enabled: boolean }
-  | { readonly action: "run_routine"; readonly seq: number; readonly id: string }
-  | { readonly action: "open_routine"; readonly seq: number; readonly id: string }
-  | {
-      readonly action: "update_routine";
-      readonly seq: number;
-      readonly id: string;
-      readonly baseRev: string;
-      readonly prompt?: string;
-      readonly spec?: BotConfigRoutineScheduleSpec;
-    }
-  | { readonly action: "delete_routine"; readonly seq: number; readonly id: string }
-  | { readonly action: "revoke_permission"; readonly seq: number; readonly id: string }
-  | { readonly action: "set_setting"; readonly seq: number; readonly id: string; readonly value: boolean | string }
-  | { readonly action: "close"; readonly seq: number };
 
 const ALLOWED_DOCS: ReadonlyArray<{
   readonly id: string;
@@ -137,28 +83,6 @@ const BIDI_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 const CTRL_SINGLE_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/g;
 const CTRL_MULTI_RE = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u2028\u2029]/g;
 
-let cachedBotConfigXdc: Buffer | null = null;
-
-export function getBotConfigXdcBuffer(): Buffer {
-  if (cachedBotConfigXdc) return cachedBotConfigXdc;
-  const xdcPath = fileURLToPath(
-    new URL("../vendor/bot-config/bot-config-v1.config.xdc", import.meta.url),
-  );
-  cachedBotConfigXdc = readFileSync(xdcPath);
-  return cachedBotConfigXdc;
-}
-
-function sanitizeText(value: unknown, opts: { min?: number; max: number; multiline?: boolean }): string | null {
-  if (typeof value !== "string") return null;
-  const min = opts.min ?? 1;
-  let s = opts.multiline ? value.replace(/\r\n?/g, "\n") : value;
-  s = s.replace(opts.multiline ? CTRL_MULTI_RE : CTRL_SINGLE_RE, "").replace(BIDI_RE, "");
-  if (!opts.multiline) s = s.trim();
-  const len = Array.from(s).length;
-  if (len < min || len > opts.max) return null;
-  return s;
-}
-
 function computeRev(content: string): string {
   return `r-${createHash("sha256").update(content, "utf8").digest("hex").slice(0, 8)}`;
 }
@@ -170,23 +94,6 @@ function formatRoutineLabel(id: string): string {
     .map((part) => part[0]!.toUpperCase() + part.slice(1))
     .join(" ")
     .slice(0, 60);
-}
-
-export function buildBotConfigEnvelope(
-  snapshot: BotConfigSnapshot,
-  opts?: { isOpening?: boolean; silent?: boolean },
-): { payload: BotConfigSnapshot; summary: string; document: string; notify?: Record<string, string> } {
-  const summary = snapshot.notice ? `${snapshot.title}: ${snapshot.notice}` : snapshot.title;
-  const safeSummary = Array.from(summary).slice(0, 140).join("");
-  const env: { payload: BotConfigSnapshot; summary: string; document: string; notify?: Record<string, string> } = {
-    payload: snapshot,
-    summary: safeSummary,
-    document: snapshot.title,
-  };
-  if (opts?.isOpening && !opts?.silent) {
-    env.notify = { "*": safeSummary };
-  }
-  return env;
 }
 
 export function sanitizeBotConfigCommands(rawCommands?: readonly BotConfigCommand[]): BotConfigCommand[] {
@@ -546,88 +453,6 @@ export function buildWorkspaceConfigSnapshot(
     settings,
     ...(fittedCommands.length > 0 ? { commands: fittedCommands } : {}),
   };
-}
-
-export function parseIncomingBotConfigAction(
-  payload: unknown,
-  snapshot: BotConfigSnapshot,
-): BotConfigAction | null {
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
-  if (snapshot.state !== "open") return null;
-  const raw = payload as Record<string, unknown>;
-  if (raw.v !== 1 || raw.seq !== snapshot.seq) return null;
-  if (raw.action === "close") return { action: "close", seq: snapshot.seq };
-  if (typeof raw.id !== "string" || !ID_RE.test(raw.id)) return null;
-
-  if (raw.action === "update_document") {
-    const doc = snapshot.documents.find((d) => d.id === raw.id);
-    if (!doc || !doc.editable) return null;
-    const baseRev = sanitizeText(raw.baseRev, { min: 1, max: 32 });
-    const content = sanitizeText(raw.content, { min: 0, max: MAX_DOC_CONTENT_CODE_POINTS, multiline: true });
-    if (baseRev === null || content === null) return null;
-    return { action: "update_document", seq: snapshot.seq, id: raw.id, baseRev, content };
-  }
-  if (raw.action === "toggle_routine") {
-    const r = snapshot.routines.find((item) => item.id === raw.id);
-    if (!r || typeof raw.enabled !== "boolean") return null;
-    return { action: "toggle_routine", seq: snapshot.seq, id: raw.id, enabled: raw.enabled };
-  }
-  if (raw.action === "run_routine") {
-    const r = snapshot.routines.find((item) => item.id === raw.id);
-    if (!r || !r.canRunNow) return null;
-    return { action: "run_routine", seq: snapshot.seq, id: raw.id };
-  }
-  if (raw.action === "open_routine") {
-    const r = snapshot.routines.find((item) => item.id === raw.id);
-    if (!r) return null;
-    return { action: "open_routine", seq: snapshot.seq, id: raw.id };
-  }
-  if (raw.action === "update_routine") {
-    const r = snapshot.routines.find((item) => item.id === raw.id);
-    if (!r || !r.canEdit) return null;
-    const baseRev = sanitizeText(raw.baseRev, { min: 1, max: 32 });
-    if (baseRev === null) return null;
-    const prompt =
-      raw.prompt !== undefined && raw.prompt !== null
-        ? sanitizeText(raw.prompt, { min: 1, max: MAX_ROUTINE_PROMPT_CODE_POINTS, multiline: true })
-        : undefined;
-    if (raw.prompt !== undefined && raw.prompt !== null && prompt === null) return null;
-    const spec =
-      raw.spec !== undefined && raw.spec !== null
-        ? validateRoutineScheduleSpec(raw.spec)
-        : undefined;
-    if (raw.spec !== undefined && raw.spec !== null && spec === null) return null;
-    if (prompt === undefined && spec === undefined) return null;
-    return {
-      action: "update_routine",
-      seq: snapshot.seq,
-      id: raw.id,
-      baseRev,
-      ...(prompt !== undefined ? { prompt: prompt! } : {}),
-      ...(spec !== undefined ? { spec: spec! } : {}),
-    };
-  }
-  if (raw.action === "delete_routine") {
-    const r = snapshot.routines.find((item) => item.id === raw.id);
-    if (!r || !r.canDelete) return null;
-    return { action: "delete_routine", seq: snapshot.seq, id: raw.id };
-  }
-  if (raw.action === "revoke_permission") {
-    const p = snapshot.permissions?.find((item) => item.id === raw.id);
-    if (!p) return null;
-    return { action: "revoke_permission", seq: snapshot.seq, id: raw.id };
-  }
-  if (raw.action === "set_setting") {
-    const s = snapshot.settings.find((item) => item.id === raw.id);
-    if (!s) return null;
-    if (s.kind === "toggle" && typeof raw.value === "boolean") {
-      return { action: "set_setting", seq: snapshot.seq, id: raw.id, value: raw.value };
-    }
-    if (s.kind === "select" && typeof raw.value === "string" && s.options?.includes(raw.value)) {
-      return { action: "set_setting", seq: snapshot.seq, id: raw.id, value: raw.value };
-    }
-  }
-  return null;
 }
 
 export async function applyBotConfigAction(

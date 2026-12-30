@@ -1,51 +1,29 @@
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { sanitizeSingleLine } from "./presence.ts";
+import {
+  isAssistantTaskStopAction,
+  sanitizeSingleLine,
+  TERMINAL_ASSISTANT_TASK_STATES,
+  type AssistantTaskSnapshot,
+  type AssistantTaskState,
+  type AssistantTaskStep,
+  type AssistantTaskStepState,
+  type AssistantTaskTick,
+} from "chat-primitives/primitives";
+import {
+  buildAssistantTaskEnvelope as buildBaseEnvelope,
+  getAssistantTaskXdcBuffer,
+} from "chat-primitives/webxdc";
 
-export type AssistantTaskState = "running" | "waiting" | "done" | "stopped" | "failed";
-export type AssistantTaskStepState = "pending" | "running" | "done" | "failed" | "skipped";
+export {
+  getAssistantTaskXdcBuffer,
+  type AssistantTaskSnapshot,
+  type AssistantTaskState,
+  type AssistantTaskStep,
+  type AssistantTaskStepState,
+  type AssistantTaskTick,
+};
 
-export interface AssistantTaskStep {
-  readonly id: string;
-  readonly label: string;
-  readonly state: AssistantTaskStepState;
-}
-
-export interface AssistantTaskSnapshot {
-  readonly v: 1;
-  readonly seq: number;
-  readonly state: AssistantTaskState;
-  readonly title: string;
-  readonly statusLine?: string;
-  readonly phrases?: readonly string[];
-  readonly progress?: number;
-  readonly canStop: boolean;
-  readonly steps?: readonly AssistantTaskStep[];
-  readonly resultSummary?: string;
-}
-
-export interface AssistantTaskTick {
-  readonly v: 1;
-  readonly t: "task_tick";
-  readonly seq: number;
-  readonly statusLine?: string;
-  readonly phrases?: readonly string[];
-  readonly progress?: number;
-}
-
-export const TERMINAL_TASK_STATES = new Set<AssistantTaskState>(["done", "stopped", "failed"]);
+export const TERMINAL_TASK_STATES: ReadonlySet<AssistantTaskState> = TERMINAL_ASSISTANT_TASK_STATES;
 const STEP_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
-
-let cachedTaskXdc: Buffer | null = null;
-
-export function getAssistantTaskXdcBuffer(): Buffer {
-  if (cachedTaskXdc) return cachedTaskXdc;
-  const xdcPath = fileURLToPath(
-    new URL("../vendor/assistant-task/assistant-task-v1.task.xdc", import.meta.url),
-  );
-  cachedTaskXdc = readFileSync(xdcPath);
-  return cachedTaskXdc;
-}
 
 function clampSingleLine(raw: string, maxLen: number, fallback: string): string {
   const cleaned = sanitizeSingleLine(raw, maxLen);
@@ -140,59 +118,23 @@ export function buildAssistantTaskTick(input: {
   };
 }
 
-const MAX_TASK_ENVELOPE_BYTES = 8192;
-
-function fitAssistantTaskEnvelope(env: {
-  payload: AssistantTaskSnapshot;
-  summary: string;
-  document?: string;
-}): { payload: AssistantTaskSnapshot; summary: string; document?: string } {
-  if (Buffer.byteLength(JSON.stringify(env), "utf8") <= MAX_TASK_ENVELOPE_BYTES) return env;
-  let payload: AssistantTaskSnapshot = { ...env.payload };
-  const rebuild = (p: AssistantTaskSnapshot) => ({ ...env, payload: p });
-  if (payload.phrases) {
-    const { phrases: _phrases, ...rest } = payload;
-    payload = rest;
-    if (Buffer.byteLength(JSON.stringify(rebuild(payload)), "utf8") <= MAX_TASK_ENVELOPE_BYTES) {
-      return rebuild(payload);
-    }
-  }
-  if (payload.resultSummary) {
-    const { resultSummary: _summary, ...rest } = payload;
-    payload = rest;
-    if (Buffer.byteLength(JSON.stringify(rebuild(payload)), "utf8") <= MAX_TASK_ENVELOPE_BYTES) {
-      return rebuild(payload);
-    }
-  }
-  if (payload.steps) {
-    const { steps: _steps, ...rest } = payload;
-    payload = rest;
-    if (Buffer.byteLength(JSON.stringify(rebuild(payload)), "utf8") <= MAX_TASK_ENVELOPE_BYTES) {
-      return rebuild(payload);
-    }
-  }
-  if (payload.statusLine) {
-    const { statusLine: _line, ...rest } = payload;
-    payload = rest;
-  }
-  return rebuild(payload);
-}
-
 export function buildAssistantTaskEnvelope(
   snapshot: AssistantTaskSnapshot,
   opts: { isOpening?: boolean } = {},
 ): { payload: AssistantTaskSnapshot; summary: string; document?: string } {
-  const detail = snapshot.statusLine ?? snapshot.phrases?.[0] ?? snapshot.state;
-  const summary = clampSingleLine(`${snapshot.title}: ${detail}`, 160, snapshot.title);
-  return fitAssistantTaskEnvelope({
-    payload: snapshot,
-    summary,
-    ...(opts.isOpening ? { document: snapshot.title } : {}),
+  const env = buildBaseEnvelope(snapshot, {
+    includeDocument: Boolean(opts.isOpening),
+    notify: false,
+    usePhraseFallback: true,
+    clampSummary: true,
   });
+  return {
+    payload: env.payload,
+    summary: env.summary,
+    ...(env.document !== undefined ? { document: env.document } : {}),
+  };
 }
 
 export function isIncomingTaskStopAction(payload: unknown): boolean {
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
-  const rec = payload as Record<string, unknown>;
-  return rec.v === 1 && rec.action === "stop";
+  return isAssistantTaskStopAction(payload);
 }

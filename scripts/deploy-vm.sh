@@ -84,7 +84,7 @@ sync_dir() {
 }
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  echo "[dry-run] Would sync src/, templates/, vendor/, rules.md, package.json, package-lock.json, tsconfig.json"
+  echo "[dry-run] Would sync src/, templates/, rules.md, package.json, package-lock.json, tsconfig.json"
   echo "[dry-run] Would write $REMOTE_DIR/.deployed-commit for $COMMIT_SHA ($BRANCH)"
   echo "[dry-run] Would restart minai.service on $VM_NAME"
   exit 0
@@ -92,7 +92,6 @@ fi
 
 sync_dir "src"
 sync_dir "templates"
-sync_dir "vendor"
 
 tar --no-xattrs --exclude='._*' --exclude='.DS_Store' -cf - -C "$REPO_DIR" \
   rules.md package.json package-lock.json tsconfig.json \

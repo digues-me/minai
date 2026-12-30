@@ -175,6 +175,50 @@ test("wire goldens: bot-config v1 full silent envelope, alwaysAllow ID parity, a
     snap,
   );
   assert.deepEqual(action, { action: "revoke_permission", seq: 1, id: permId });
+
+  // Regression: multi-time daily schedule specs must preserve `times`
+  const routineSnap = {
+    ...snap,
+    routines: [{ id: "check", label: "Check", enabled: true, canRunNow: true, canEdit: true }],
+  };
+  const multiTimeAction = parseIncomingBotConfigAction(
+    {
+      v: 1,
+      seq: 1,
+      action: "update_routine",
+      id: "check",
+      baseRev: "r1",
+      spec: {
+        kind: "daily",
+        days: "weekdays",
+        hour: 8,
+        minute: 0,
+        times: [
+          { hour: 16, minute: 0 },
+          { hour: 8, minute: 0 },
+        ],
+        tz: "Europe/Madrid",
+      },
+    },
+    routineSnap,
+  );
+  assert.deepEqual(multiTimeAction, {
+    action: "update_routine",
+    seq: 1,
+    id: "check",
+    baseRev: "r1",
+    spec: {
+      kind: "daily",
+      days: "weekdays",
+      hour: 8,
+      minute: 0,
+      times: [
+        { hour: 8, minute: 0 },
+        { hour: 16, minute: 0 },
+      ],
+      tz: "Europe/Madrid",
+    },
+  });
 });
 
 test("wire goldens: assistant-task v1 minai defaults, stop action, and 8 KB multibyte cap", () => {
