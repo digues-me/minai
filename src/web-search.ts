@@ -26,6 +26,7 @@ interface GroundingChunk {
 
 interface GeminiGenerateResponse {
   readonly candidates?: ReadonlyArray<{
+    readonly finishReason?: string;
     readonly content?: {
       readonly parts?: ReadonlyArray<{
         readonly text?: string;
@@ -84,7 +85,7 @@ export async function resolveGroundingUrl(
 const WebSearchParams = obj({
   query: str({
     description:
-      "Concise search query in the user's language (e.g. 'gegants mes emblematics Catalunya wikipedia', 'temps Valls avui').",
+      "One focused search query in the user's language (e.g. 'gegants mes emblematics Catalunya wikipedia', 'temps Valls avui', '\"Marc Guell Segarra\"'). Avoid chaining OR/parentheses; make separate web_search calls for distinct identifiers (full name vs handle/domain).",
   }),
   max_sources: opt(
     num({
@@ -131,14 +132,14 @@ export function createWebSearchTool(options: WebSearchOptions): RegisteredBotToo
               parts: [
                 {
                   text:
-                    "Always use Google Search to verify facts. Return a concise, factual summary in the same language as the query with concrete dates, names, and numbers. Do not invent URLs or facts.",
+                    "Always use Google Search to verify facts. Use the exact query terms provided by the user verbatim, preserving all quotes, full names, second surnames, handles, site: filters, and disambiguating keywords. NEVER drop quotes, surnames, or qualifiers, and NEVER substitute or merge a more famous homonym. If search results only match a different person or entity (for example, a different second surname), say so explicitly instead of attributing their bio to the queried subject. Return a concise, factual summary in the same language as the query with concrete dates, names, and numbers. Do not invent URLs or facts.",
                 },
               ],
             },
             contents: [
               {
                 role: "user",
-                parts: [{ text: `Search the web and summarize verified facts for: ${query}` }],
+                parts: [{ text: `Search Google for the exact query: ${query}` }],
               },
             ],
             tools: [{ google_search: {} }],
@@ -196,6 +197,11 @@ export function createWebSearchTool(options: WebSearchOptions): RegisteredBotToo
           sections.push(
             "Sources:\n" + sources.map((s) => `- ${s.title}: ${s.url}`).join("\n"),
           );
+        } else {
+          sections.push("Note: No web sources were returned by Google Search grounding; verify if exact citations are required.");
+        }
+        if (candidate?.finishReason === "MAX_TOKENS") {
+          sections.push("Note: Summary was truncated at output token limit.");
         }
         if (queries.length > 0) {
           sections.push(`Queries: ${queries.join(" | ")}`);

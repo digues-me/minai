@@ -97,7 +97,7 @@ const SERIOUS_ERROR_PHRASES = [
   "Comprovant què ha fallat",
 ];
 
-function parsePhraseList(raw: string): string[] {
+export function parsePhraseList(raw: string): string[] {
   const trimmed = raw.trim();
   if (!trimmed) return [];
   const jsonStart = trimmed.indexOf("[");
@@ -111,13 +111,30 @@ function parsePhraseList(raw: string): string[] {
         if (clean && clean.length > 0) return clean.slice(0, 5);
       }
     } catch {
-      // Fall through to line parsing.
+      // Fall through to truncated-array recovery below.
     }
+  }
+  if (jsonStart !== -1) {
+    const recovered: string[] = [];
+    const slice = trimmed.slice(jsonStart);
+    for (const match of slice.matchAll(/"((?:[^"\\]|\\.)*)"/g)) {
+      try {
+        const decoded = JSON.parse(`"${match[1]}"`);
+        if (typeof decoded === "string" && decoded.trim()) {
+          recovered.push(decoded.slice(0, 80));
+        }
+      } catch {
+        // Skip malformed escape sequences.
+      }
+    }
+    const clean = sanitizeTaskPhrases(recovered);
+    if (clean && clean.length > 0) return clean.slice(0, 5);
+    return [];
   }
   const lines = trimmed
     .split(/\r?\n/)
     .map((line) => line.replace(/^[-*•\d.)\s]+/, "").replace(/^["']|["']$/g, "").trim())
-    .filter(Boolean)
+    .filter((line) => Boolean(line) && !/[[\]{}]|","/.test(line))
     .map((line) => line.slice(0, 80));
   return sanitizeTaskPhrases(lines)?.slice(0, 5) ?? [];
 }
@@ -132,7 +149,7 @@ export function createTaskNarrator(options: {
   narratorModel?: NarratorModelRef;
   timeoutMs?: number;
 }): TaskNarrator {
-  const timeoutMs = options.timeoutMs ?? 5_000;
+  const timeoutMs = options.timeoutMs ?? 10_000;
 
   return {
     async generateBatch(input: NarratorInput): Promise<string[]> {
@@ -177,9 +194,12 @@ export function createTaskNarrator(options: {
           },
           {
             signal: controller.signal,
-            maxTokens: 220,
+            maxTokens: 400,
           },
         );
+        if (msg.stopReason !== "stop") {
+          return fallback;
+        }
         const text = msg.content
           .filter((b): b is { type: "text"; text: string } => b.type === "text")
           .map((b) => b.text)

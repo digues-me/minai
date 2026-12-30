@@ -247,7 +247,14 @@ export class DeltaChatTransport implements BotMessenger {
   readonly #realtimeAnchorByChat = new Map<number, number>();
   readonly #anchorPromises = new Map<number, Promise<number>>();
   #realtimeSeq = 0;
-  readonly #advertisedMsgIds = new Set<number>();
+  readonly #lastAdvertisedAtByMsgId = new Map<number, number>();
+  readonly #advertisedTaskMsgIds = new Set<number>();
+  static readonly #REALTIME_ADVERTISE_TTL_MS = 60_000;
+
+  #needsRealtimeAdvertise(msgId: number): boolean {
+    const last = this.#lastAdvertisedAtByMsgId.get(msgId);
+    return last === undefined || Date.now() - last >= DeltaChatTransport.#REALTIME_ADVERTISE_TTL_MS;
+  }
   readonly #lastPresenceByChat = new Map<number, number>();
   readonly #lastPresenceKeyByChat = new Map<number, string>();
   readonly #presenceGenByChat = new Map<number, number>();
@@ -711,6 +718,7 @@ export class DeltaChatTransport implements BotMessenger {
   ): Promise<void> {
     if (snapshot.state === "done" || snapshot.state === "stopped" || snapshot.state === "failed") {
       this.#lastTaskTickFrameByMsgId.delete(msgId);
+      this.#advertisedTaskMsgIds.delete(msgId);
     }
     const envelope = buildAssistantTaskEnvelope(snapshot, { isOpening });
     const serialized = JSON.stringify(envelope);
@@ -732,9 +740,9 @@ export class DeltaChatTransport implements BotMessenger {
         const oldest = this.#lastTaskTickFrameByMsgId.keys().next().value;
         if (oldest !== undefined) this.#lastTaskTickFrameByMsgId.delete(oldest);
       }
-      if (!this.#advertisedMsgIds.has(msgId)) {
+      if (!this.#advertisedTaskMsgIds.has(msgId)) {
         await this.#dc.rpc.sendWebxdcRealtimeAdvertisement(this.#accountId, msgId);
-        this.#advertisedMsgIds.add(msgId);
+        this.#advertisedTaskMsgIds.add(msgId);
       }
       await this.#dc.rpc.sendWebxdcRealtimeData(this.#accountId, msgId, Array.from(frame));
     } catch {
@@ -841,7 +849,7 @@ export class DeltaChatTransport implements BotMessenger {
 
     const oldAnchor = this.#realtimeAnchorByChat.get(chatId);
     if (oldAnchor !== undefined) {
-      this.#advertisedMsgIds.delete(oldAnchor);
+      this.#lastAdvertisedAtByMsgId.delete(oldAnchor);
       this.#realtimeAnchorByChat.delete(chatId);
     }
 
@@ -857,7 +865,7 @@ export class DeltaChatTransport implements BotMessenger {
       });
       await this.#dc.rpc.sendWebxdcRealtimeData(this.#accountId, presenceMsgId, Array.from(idleFrame));
       await this.#dc.rpc.sendWebxdcRealtimeAdvertisement(this.#accountId, presenceMsgId);
-      this.#advertisedMsgIds.add(presenceMsgId);
+      this.#lastAdvertisedAtByMsgId.set(presenceMsgId, Date.now());
     } catch {
       // Normal sendPresence path will retry advertisement/data.
     }
@@ -935,7 +943,7 @@ export class DeltaChatTransport implements BotMessenger {
     for (const [, msgId] of validAnchors) {
       try {
         await this.#dc.rpc.sendWebxdcRealtimeAdvertisement(this.#accountId, msgId);
-        this.#advertisedMsgIds.add(msgId);
+        this.#lastAdvertisedAtByMsgId.set(msgId, Date.now());
       } catch {
         // Ignore warm-up error; normal send path will retry.
       }
@@ -955,15 +963,21 @@ export class DeltaChatTransport implements BotMessenger {
     }
   }
 
-  async #sendRawFrame(chatId: number, frame: Uint8Array, gen: number): Promise<void> {
+  async #sendRawFrame(
+    chatId: number,
+    frame: Uint8Array,
+    gen: number,
+    allowReadvertise = false,
+  ): Promise<void> {
     if (this.#presenceGenByChat.get(chatId) !== gen) return;
     try {
       const msgId = await this.#ensureRealtimeAnchor(chatId);
       if (this.#presenceGenByChat.get(chatId) !== gen) return;
-      if (!this.#advertisedMsgIds.has(msgId)) {
+      const neverAdvertised = !this.#lastAdvertisedAtByMsgId.has(msgId);
+      if (neverAdvertised || (allowReadvertise && this.#needsRealtimeAdvertise(msgId))) {
         await this.#dc.rpc.sendWebxdcRealtimeAdvertisement(this.#accountId, msgId);
         if (this.#presenceGenByChat.get(chatId) !== gen) return;
-        this.#advertisedMsgIds.add(msgId);
+        this.#lastAdvertisedAtByMsgId.set(msgId, Date.now());
       }
       await this.#dc.rpc.sendWebxdcRealtimeData(this.#accountId, msgId, Array.from(frame));
       if (this.#presenceGenByChat.get(chatId) === gen) {
@@ -973,7 +987,7 @@ export class DeltaChatTransport implements BotMessenger {
       const msg = err instanceof Error ? err.message : String(err);
       const oldAnchor = this.#realtimeAnchorByChat.get(chatId);
       if (oldAnchor !== undefined) {
-        this.#advertisedMsgIds.delete(oldAnchor);
+        this.#lastAdvertisedAtByMsgId.delete(oldAnchor);
         if (/not found|does not exist|no such/i.test(msg)) {
           this.#realtimeAnchorByChat.delete(chatId);
           this.#persistAnchors();
@@ -1030,15 +1044,16 @@ export class DeltaChatTransport implements BotMessenger {
     this.#lastPresenceKeyByChat.set(chatId, key);
     this.#stopPresenceTimers(chatId);
 
+    const wasIdle = !this.#activePresenceByChat.has(chatId);
     const frame = encodeControlFrame(this.#realtimeSid, this.#realtimeSeq++, built.event);
     if (isTerminal) {
       this.#activePresenceByChat.delete(chatId);
-      await this.#sendRawFrame(chatId, frame, gen);
+      await this.#sendRawFrame(chatId, frame, gen, false);
       return;
     }
 
     this.#activePresenceByChat.set(chatId, { gen, frame, event: built.event });
-    await this.#sendRawFrame(chatId, frame, gen);
+    await this.#sendRawFrame(chatId, frame, gen, wasIdle);
     if (this.#presenceGenByChat.get(chatId) !== gen) return;
     this.#scheduleRetransmitBurst(chatId, frame, gen, false);
 

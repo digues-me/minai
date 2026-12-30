@@ -117,15 +117,7 @@ export class T3Settlement {
     if (textBytes > MCP_OUTPUT_MAX_BYTES || last?.textTruncated) {
       return "The answer may be truncated. Call t3_thread_read with threadId and maxCharsPerItem: 15000 (without itemId) before verifying.";
     }
-    const itemIdMatchesFinalAnswer =
-      typeof args.itemId === "string" &&
-      data.hasMore === false &&
-      args.beforePosition == null &&
-      last?.itemId === args.itemId &&
-      last?.runId === runId &&
-      last?.type === "assistant_message" &&
-      last?.nextTextOffset == null;
-    if ((data.hasMore !== false || args.beforePosition != null) || (args.itemId && !itemIdMatchesFinalAnswer)) {
+    if (data.hasMore !== false || args.itemId || args.beforePosition != null) {
       return "Read the latest messages with t3_thread_read passing threadId and maxCharsPerItem: 15000 (without itemId or beforePosition) before calling verify_t3_completion.";
     }
     if (!last || last.runId !== runId || last.type !== "assistant_message" ||

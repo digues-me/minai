@@ -1949,6 +1949,7 @@ export class AskBotAgent {
 
     const narratorThrottleByTask = new Map<string, number>();
     const narratorLastCategoryByTask = new Map<string, string>();
+    const narratorLastTickSentAtByTask = new Map<string, number>();
     const narratorInFlight = new Set<string>();
     const turnDeniedByConv = new Set<ConversationId>();
     const turnSpawnedTaskByConv = new Set<ConversationId>();
@@ -2017,6 +2018,7 @@ export class AskBotAgent {
 
       narratorThrottleByTask.delete(taskId);
       narratorLastCategoryByTask.delete(taskId);
+      narratorLastTickSentAtByTask.delete(taskId);
       narratorInFlight.delete(taskId);
 
       const toSend = claimed as {
@@ -2156,7 +2158,6 @@ export class AskBotAgent {
           const msgIdForTicks = (await harness.snapshot(BotStateDoc, ctx))?.tasksById?.[taskId]?.msgId;
           let initialReemitTimer: ReturnType<typeof setTimeout> | undefined;
           let periodicNarratorTimer: ReturnType<typeof setInterval> | undefined;
-          let latestTickSentAt = 0;
 
           const sendTickIfLive = async (phrases: string[]): Promise<boolean> => {
             if (msgIdForTicks === undefined || runtime.signal.aborted) return false;
@@ -2169,7 +2170,7 @@ export class AskBotAgent {
             });
             if (!tick) return false;
             await options.messenger.sendAssistantTaskTick?.(task.input.chatId, msgIdForTicks, tick);
-            latestTickSentAt = nowFn();
+            narratorLastTickSentAtByTask.set(taskId, nowFn());
             return true;
           };
 
@@ -2178,10 +2179,10 @@ export class AskBotAgent {
               .then(async (phrases) => {
                 const sent = await sendTickIfLive(phrases);
                 if (sent && !runtime.signal.aborted) {
-                  const sentAt = latestTickSentAt;
+                  const sentAt = narratorLastTickSentAtByTask.get(taskId) ?? 0;
                   initialReemitTimer = setTimeout(() => {
                     initialReemitTimer = undefined;
-                    if (runtime.signal.aborted || latestTickSentAt !== sentAt) return;
+                    if (runtime.signal.aborted || narratorLastTickSentAtByTask.get(taskId) !== sentAt) return;
                     void sendTickIfLive(phrases).catch(() => {});
                   }, 4_000);
                   initialReemitTimer.unref();
@@ -2200,7 +2201,7 @@ export class AskBotAgent {
               if (runtime.signal.aborted || narratorInFlight.has(taskId)) return;
               const now = nowFn();
               const prevAt = narratorThrottleByTask.get(taskId) ?? 0;
-              if (now - prevAt < NARRATOR_THROTTLE_MS) return;
+              if (now - prevAt < NARRATOR_THROTTLE_MS - 1_000) return;
               const category =
                 (narratorLastCategoryByTask.get(taskId) as NarratorToolCategory | undefined) ??
                 initialCategory;
@@ -4075,12 +4076,12 @@ export class AskBotAgent {
                   const category = classifyToolCategory(call.name, argsObj);
                   const isWaitingTool = call.name === "ask_user" || call.name === "request_secret";
                   const categoryChanged = narratorLastCategoryByTask.get(bgTask.taskId) !== category;
+                  narratorLastCategoryByTask.set(bgTask.taskId, category);
                   const shouldNarrate =
                     !narratorInFlight.has(bgTask.taskId) &&
                     (isWaitingTool || (categoryChanged && now - prevAt >= NARRATOR_THROTTLE_MS));
                   if (shouldNarrate) {
                     narratorThrottleByTask.set(bgTask.taskId, now);
-                    narratorLastCategoryByTask.set(bgTask.taskId, category);
                     narratorInFlight.add(bgTask.taskId);
                     const msgIdForTick = bgTask.msgId;
                     void narrator
@@ -4106,6 +4107,7 @@ export class AskBotAgent {
                             msgIdForTick,
                             tick,
                           );
+                          narratorLastTickSentAtByTask.set(bgTask.taskId, nowFn());
                         }
                       })
                       .catch(() => {})

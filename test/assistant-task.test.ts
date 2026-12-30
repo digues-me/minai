@@ -7,7 +7,7 @@ import {
   getAssistantTaskXdcBuffer,
   isIncomingTaskStopAction,
 } from "../src/assistant-task.ts";
-import { classifyToolCategory, createTaskNarrator, initialTaskPhrases } from "../src/narrator.ts";
+import { classifyToolCategory, createTaskNarrator, initialTaskPhrases, parsePhraseList } from "../src/narrator.ts";
 
 describe("assistant-task v1 helpers", () => {
   it("loads the vendored assistant-task-v1.task.xdc pack", () => {
@@ -98,5 +98,27 @@ describe("task narrator", () => {
     );
     assert.equal(classifyToolCategory("mcp_list_tools", { server: "t3-code" }), "t3");
     assert.equal(classifyToolCategory("send_file"), "media");
+
+    // Truncated JSON arrays must never leak raw brackets/quotes into task card phrases.
+    assert.deepEqual(
+      parsePhraseList('["ostres, toca esbrinar què passa per aquí","vaig fent, que algú ho ha'),
+      ["ostres, toca esbrinar què passa per aquí"],
+    );
+    assert.deepEqual(parsePhraseList('["sense tancar'), []);
+
+    // Aborted/timed-out narrator responses (stopReason !== "stop") must return curated fallback.
+    const abortedModels = {
+      getModel: () => ({ id: "gpt-6-luna", provider: "openai" }),
+      completeSimple: async () => ({
+        stopReason: "aborted",
+        content: [{ type: "text", text: '["ostres, tallat a mitges' }],
+      }),
+    } as any;
+    const abortedNarrator = createTaskNarrator({
+      models: abortedModels,
+      narratorModel: { provider: "openai", modelId: "gpt-6-luna" },
+    });
+    const abortedBatch = await abortedNarrator.generateBatch({ kind: "t3", toolCategory: "t3" });
+    assert.deepEqual(abortedBatch, initialTaskPhrases("t3"));
   });
 });

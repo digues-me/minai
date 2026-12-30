@@ -6,11 +6,21 @@ describe("web_search tool (Gemini Google Search grounding)", () => {
   it("resolves Vertex grounding redirect URLs and formats summary, sources, and queries", async () => {
     let seenKey = "";
     let seenModel = "";
+    let seenSysText = "";
+    let seenUserText = "";
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.includes(":generateContent")) {
         seenModel = url;
         seenKey = new Headers(init?.headers).get("x-goog-api-key") ?? "";
+        if (typeof init?.body === "string") {
+          const parsed = JSON.parse(init.body) as {
+            systemInstruction?: { parts?: Array<{ text?: string }> };
+            contents?: Array<{ parts?: Array<{ text?: string }> }>;
+          };
+          seenSysText = parsed.systemInstruction?.parts?.[0]?.text ?? "";
+          seenUserText = parsed.contents?.[0]?.parts?.[0]?.text ?? "";
+        }
         return new Response(
           JSON.stringify({
             candidates: [
@@ -63,6 +73,9 @@ describe("web_search tool (Gemini Google Search grounding)", () => {
     assert.equal(res.isError, undefined);
     assert.equal(seenKey, "test-key");
     assert.ok(seenModel.includes("gemini-3.5-flash-lite"));
+    assert.ok(seenSysText.includes("NEVER drop quotes, surnames, or qualifiers"));
+    assert.ok(seenSysText.includes("more famous homonym"));
+    assert.equal(seenUserText, "Search Google for the exact query: gegants de la ciutat barcelona");
     const text = (res.output ?? []).map((b) => (b.type === "text" ? b.text : "")).join("\n");
     assert.ok(text.includes("1424"));
     assert.ok(!text.includes("internal thinking"));
@@ -89,5 +102,28 @@ describe("web_search tool (Gemini Google Search grounding)", () => {
     assert.equal(res.isError, true);
     const text = (res.output ?? []).map((b) => (b.type === "text" ? b.text : "")).join("\n");
     assert.ok(text.includes("Quota exceeded"));
+  });
+
+  it("notes ungrounded responses and MAX_TOKENS truncation", async () => {
+    const fetchImpl: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              finishReason: "MAX_TOKENS",
+              content: { parts: [{ text: "Resposta parcial" }] },
+              groundingMetadata: {},
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+
+    const registered = createWebSearchTool({ apiKey: "test-key", fetchImpl });
+    const res = await registered.tool.execute({ query: "prova" } as never, {} as never, {} as never);
+    assert.equal(res.isError, undefined);
+    const text = (res.output ?? []).map((b) => (b.type === "text" ? b.text : "")).join("\n");
+    assert.ok(text.includes("No web sources were returned"));
+    assert.ok(text.includes("truncated at output token limit"));
   });
 });
