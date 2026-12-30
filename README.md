@@ -9,7 +9,7 @@
 
 <p align="center">
   <strong>A personal AI agent you talk to over encrypted Delta Chat</strong><br>
-  Chat with it from <a href="https://github.com/digues-me/digues-ios">Digues</a>, <a href="https://github.com/trufae/parla">Parla</a> or any <a href="https://delta.chat">Delta Chat</a> client, and approve risky actions with a tap
+  Chat with it from <a href="https://digues.me">Digues</a> or any <a href="https://delta.chat">Delta Chat</a> client, and approve risky actions with a tap
 </p>
 
 <p align="center">
@@ -28,7 +28,7 @@ minai is a personal AI agent you talk to over encrypted Delta Chat. It works wit
 
 It is built on [pi-durable](https://github.com/earendil-works/pi), so conversations, open cards and pending approvals are stored in SQLite and survive restarts
 
-Interactive cards (questions, approvals, background task progress, live settings, activity status and animated avatars) are webxdc mini-app messages whose state updates in place, built with [agent-chat-controls](https://github.com/digues-me/agent-chat-controls) and [webxdc-native](https://github.com/digues-me/webxdc-native). [Digues](https://github.com/digues-me/digues-ios) renders them natively, and [Parla](https://github.com/trufae/parla) and [Delta Chat](https://delta.chat) run the bundled HTML version
+Interactive cards (questions, approvals, background task progress, live settings, activity status and animated avatars) are webxdc mini-app messages whose state updates in place, built with [agent-chat-controls](https://github.com/digues-me/agent-chat-controls) and [webxdc-native](https://github.com/digues-me/webxdc-native). [Digues](https://digues.me) (iOS and macOS; Android in early alpha) renders them natively, and any other [Delta Chat](https://delta.chat) client runs the bundled HTML version
 
 ### Meet Minai
 
@@ -43,7 +43,7 @@ Interactive cards (questions, approvals, background task progress, live settings
 > [!NOTE]
 > *"Què farem, què direm?"* ("What shall we do, what shall we say?")
 >
-> In Pyrenean folklore, [*minairons*](https://en.wikipedia.org/wiki/Minair%C3%B3) are tiny, tireless sprites kept inside a small tube (*canut*). Open it and they burst out asking for work, and they never stop until you give them some. Minai is one of them, and the mascot of [Digues](https://github.com/digues-me/digues-ios), which means "say" in [Catalan](https://en.wikipedia.org/wiki/Catalan_language). The story is retold in [Pep Coll](https://en.wikipedia.org/wiki/Pep_Coll)'s novel [*Què farem, què direm?*](https://ca.wikipedia.org/wiki/Qu%C3%A8_farem,_qu%C3%A8_direm%3F)
+> In Pyrenean folklore, [*minairons*](https://en.wikipedia.org/wiki/Minair%C3%B3) are tiny, tireless sprites kept inside a small tube (*canut*). Open it and they burst out asking for work, and they never stop until you give them some. Minai is one of them, and the mascot of [Digues](https://digues.me), which means "say" in [Catalan](https://en.wikipedia.org/wiki/Catalan_language). The story is retold in [Pep Coll](https://en.wikipedia.org/wiki/Pep_Coll)'s novel [*Què farem, què direm?*](https://ca.wikipedia.org/wiki/Qu%C3%A8_farem,_qu%C3%A8_direm%3F)
 
 ## How the repos fit
 
@@ -143,7 +143,7 @@ In `.env`, set `ALLOWED_CONTACTS` to your own address, pick `AI_PROVIDER` and `A
 npm run dev
 ```
 
-On first start, minai creates its chatmail account from `DC_ACCOUNT_URI` and prints its address and an invite link. Open the invite in Digues, Parla or any Delta Chat client and say hello
+On first start, minai creates its chatmail account from `DC_ACCOUNT_URI` and prints its address and an invite link. Open the invite in Digues or any Delta Chat client and say hello
 
 The files in `templates/` (`SOUL.md`, `STYLE.md`, `MEMORY.md`, `routines/`, `skills/`) are copied into `data/workspace/` once, so a `git pull` never overwrites your edits
 

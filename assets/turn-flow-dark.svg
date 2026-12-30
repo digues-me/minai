@@ -8,7 +8,7 @@ text{font-family:-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvet
 </style>
 <rect x="16" y="73.0" width="216" height="64" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
 <text x="124.0" y="101.0" class="t" fill="#e6edf3">Your device</text>
-<text x="124.0" y="120.0" class="s" fill="#8b949e">Digues · Parla · Delta Chat</text>
+<text x="124.0" y="120.0" class="s" fill="#8b949e">Digues · Delta Chat</text>
 <rect x="306" y="73.0" width="150" height="64" rx="10" fill="#231c33" stroke="#a855f7" stroke-width="1.5"/>
 <text x="381.0" y="101.0" class="t" fill="#e6edf3">minai</text>
 <text x="381.0" y="120.0" class="s" fill="#8b949e">pi-durable</text>
