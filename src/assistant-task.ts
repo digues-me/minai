@@ -11,7 +11,7 @@ import {
 import {
   buildAssistantTaskEnvelope as buildBaseEnvelope,
   getAssistantTaskXdcBuffer,
-} from "chat-primitives/webxdc";
+} from "webxdc-native";
 
 export {
   getAssistantTaskXdcBuffer,

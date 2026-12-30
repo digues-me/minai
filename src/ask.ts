@@ -37,7 +37,7 @@ export {
   buildStatusUpdateEnvelope,
   getAskXdcBuffer,
   type StatusUpdateEnvelope,
-} from "chat-primitives/webxdc";
+} from "webxdc-native";
 
 const APPROVAL_FORMAT_MAX_INDENT_DEPTH = 6;
 const APPROVAL_INLINE_STRING_MAX = 80;

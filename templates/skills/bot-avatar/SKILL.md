@@ -24,7 +24,7 @@ Produces 6 full 4-second expressive loops in **~950 KB total** (single `.webp` f
 3. **Pack with exterior flood-fill matting (`--format webp --matte flood`):**
    - Exterior flood-fill cannot cross a closed comic outline, so white shirt collars stay 100% opaque (Apple Vision neural matting can punch holes in white shirts against `#F2F4F7`), and largest-connected-component filtering strips 100% of stray floating specks.
    ```bash
-   uv run /Volumes/development/projects/webxdc-native/tools/bot-avatar/build-bot-avatar.py \
+   uv run <path-to-webxdc-native>/tools/bot-avatar/build-bot-avatar.py \
      --from-videos ./raw-clips \
      --out /tmp/bot-avatar-rev1.avatar.xdc \
      --name "Bot Avatar" \

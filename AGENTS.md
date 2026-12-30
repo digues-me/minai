@@ -9,9 +9,9 @@
 - `ensureDeltaChatAccount` in `src/deltachat.ts` must never overwrite an existing non-empty Delta Chat `displayname` or `selfavatar` on startup/restart (for either configured or unconfigured accounts). `DC_BOT_NAME` is only an initial seed when no display name is set yet.
 - Any runtime rename (`set_bot_name`) must persist to Delta Chat `displayname`, update the live bot name in memory, and refresh open `bot-config` card titles so the name stays consistent immediately and across restarts/deploys.
 
-## `chat-primitives` ecosystem parity
-- `minai` consumes the shared `chat-primitives` SDK (`chat-primitives/primitives` and `chat-primitives/webxdc`, pinned by git tag) for all stable v1 primitives (`ask`, `presence`, `bot-avatar`, `bot-config`, `assistant-task`) and canonical `.xdc` packs. Do not re-introduce a `vendor/` tree.
-- Whenever you change protocol behavior in `chat-primitives`, bump the git tag in both `minai` and `/Volumes/development/projects/webxdc-native-bridge`, and run `./scripts/deploy-vm.sh --install` on the next VM deploy so `node_modules` updates.
+## `chat-primitives` + `webxdc-native` ecosystem parity
+- `minai` consumes `chat-primitives` (transport-agnostic primitives) and `webxdc-native` (WebXDC transport binding + canonical `.xdc` packs), both pinned by git tag. Do not re-introduce a `vendor/` tree.
+- Whenever you change protocol or binding behavior, bump the git tags in `minai` and `/Volumes/development/projects/webxdc-native-bridge`, and run `./scripts/deploy-vm.sh --install` on the next VM deploy so `node_modules` updates.
 
 ## Live deployment (Lima VM `minai`)
 - The live bot runs inside the `minai` Lima VM at `/home/marc.guest/minai` under `systemctl --user` (`minai.service`), not directly from this git checkout. Committing and pushing to `origin/main` does not update the running bot.

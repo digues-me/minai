@@ -24,7 +24,7 @@ import {
   MAX_UPDATE_BYTES as MAX_BOT_CONFIG_UPDATE_BYTES,
   buildBotConfigEnvelope,
   getBotConfigXdcBuffer,
-} from "chat-primitives/webxdc";
+} from "webxdc-native";
 import {
   isSymlinkPath,
   MAX_STYLE_BYTES,

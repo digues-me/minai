@@ -1,7 +1,7 @@
 import {
   validateBotAvatarXdcFile as validateBaseBotAvatarXdcFile,
   type ValidatedBotAvatarPack,
-} from "chat-primitives/webxdc";
+} from "webxdc-native";
 
 export {
   VALID_PRESENCE_KINDS,
@@ -27,7 +27,7 @@ export {
   encodeControlFrame,
   getPresenceXdcBuffer,
   type ValidatedBotAvatarPack,
-} from "chat-primitives/webxdc";
+} from "webxdc-native";
 
 export function validateBotAvatarXdcFile(
   filePath: string,

@@ -27,7 +27,7 @@
 
 ## About
 
-minai is an AI agent that connects directly to Delta Chat through its own RPC transport and uses [chat-primitives](https://github.com/digues-me/chat-primitives) (`webxdc-native` transport binding: `ask` v1, `assistant-task` v1, `bot-config` v1, `presence` v1 over `webxdc_realtime`, and `bot-avatar` v1) for question/approval cards, background task progress, live settings, activity status, and animated state avatars. All five render natively in [Digues](https://github.com/digues-me/digues-ios), with automatic WebXDC `index.html` fallback in [Parla](https://github.com/trufae/parla) and [Delta Chat](https://delta.chat)
+minai is an AI agent that connects directly to Delta Chat through its own RPC transport and uses [chat-primitives](https://github.com/digues-me/chat-primitives) over the [webxdc-native](https://github.com/digues-me/webxdc-native) transport binding (`ask` v1, `assistant-task` v1, `bot-config` v1, `presence` v1 over `webxdc_realtime`, and `bot-avatar` v1) for question/approval cards, background task progress, live settings, activity status, and animated state avatars. All five render natively in [Digues](https://github.com/digues-me/digues-ios), with automatic WebXDC `index.html` fallback in [Parla](https://github.com/trufae/parla) and [Delta Chat](https://delta.chat)
 
 Already have an AI agent (Claude Code, Codex, Hermes, OpenClaw) and only need the Delta Chat bridge? Use [webxdc-native-bridge](https://github.com/digues-me/webxdc-native-bridge) instead
 
@@ -72,7 +72,7 @@ The gate is installed last, after every module, so no other hook can change the 
 - Replies longer than `MAX_REPLY_CHARS` (900 by default) are sent back to the model to be rewritten shorter
 - `ask_user` sends a native question card: one question, or a batch of 2 to 4, each with up to 8 options and optional free text
 - Live `presence` v1 over `webxdc_realtime` (Iroh): automatically shows `Thinking…`, `Searching…`, `Working…`, `Waiting for your reply`, and `Done` using ephemeral realtime frames over a one-time 3 KB `.presence.xdc` anchor per chat (with startup warm-join and retransmit bursts)
-- Animated `bot-avatar` v1 packs (`.avatar.xdc`, supporting transparent HEVC+Alpha `.mov` / VP9+Alpha `.webm`, Lottie `.tgs`/`.json`, and WebP/PNG): set `BOT_AVATAR_PACK` (build packs with the shared model-agnostic builder in `chat-primitives/tools/bot-avatar/build-bot-avatar.py`); publishing a pack also syncs Delta Chat's `selfavatar` from its `flat` image when present (falling back to `poster`)
+- Animated `bot-avatar` v1 packs (`.avatar.xdc`, supporting transparent HEVC+Alpha `.mov` / VP9+Alpha `.webm`, Lottie `.tgs`/`.json`, and WebP/PNG): set `BOT_AVATAR_PACK` (build packs with the shared model-agnostic builder in [webxdc-native/tools/bot-avatar](https://github.com/digues-me/webxdc-native/tree/main/tools/bot-avatar)); publishing a pack also syncs Delta Chat's `selfavatar` from its `flat` image when present (falling back to `poster`)
 - `MAX_TURNS` limits how many steps one reply can take, and `MAX_DAILY_COST_USD` caps model spend per conversation each UTC day (built-in provider pricing; custom OpenAI-compatible servers report `$0`)
 
 ### 🧠 Identity and memory
@@ -165,7 +165,7 @@ npm run test:smoke   # real Delta Chat round trip
 
 Made by Marc Güell Segarra in Valls with ❤️ and the help of AI ([ondori.dev](https://ondori.dev/))
 
-Built on [pi-durable](https://github.com/earendil-works/pi) by Earendil Works and [chat-primitives](https://github.com/digues-me/chat-primitives). The messaging layer is [chatmail core](https://github.com/chatmail/core) via `@deltachat/stdio-rpc-server`, by the chatmail and [Delta Chat](https://delta.chat) contributors
+Built on [pi-durable](https://github.com/earendil-works/pi) by Earendil Works, [chat-primitives](https://github.com/digues-me/chat-primitives), and [webxdc-native](https://github.com/digues-me/webxdc-native). The messaging layer is [chatmail core](https://github.com/chatmail/core) via `@deltachat/stdio-rpc-server`, by the chatmail and [Delta Chat](https://delta.chat) contributors
 
 minai is independent and not affiliated with Delta Chat
 
