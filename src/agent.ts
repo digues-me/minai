@@ -1,6 +1,13 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { createModels, createProvider, type MutableModels } from "@earendil-works/pi-ai/models";
 import { FileCredentialStore } from "./auth.ts";
+import { isSensitiveLocalPath, SecretManager } from "./secrets.ts";
+import { buildTerminalSecretSnapshot, type SecretSnapshot } from "agent-chat-controls";
+import { spawn } from "node:child_process";
+import { dirname } from "node:path";
+import { ScreenManager } from "./screen.ts";
+import { FormManager } from "./form.ts";
+import { TerminalManager } from "./terminal.ts";
 import { isSymlinkPath } from "./modules/identity.ts";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
@@ -44,7 +51,7 @@ import {
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { arr, bool, lit, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
+import { arr, bool, lit, map, num, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -190,6 +197,7 @@ export type BotState = {
   chatByConversation: Record<string, number>;
   cards: Record<string, StoredCard>;
   cardByMsgId: Record<string, string>;
+  secretCards?: Record<string, { cardId: string; chatId: number; msgId: number; snapshot: SecretSnapshot }>;
   configCardsByMsgId: Record<string, StoredConfigCard>;
   tasksById?: Record<string, StoredBackgroundTask>;
   taskByMsgId?: Record<string, string>;
@@ -298,6 +306,159 @@ const QuestionSignal = defineSignal({
     text: opt(str()),
     answers: opt(arr(BatchAnswerSignalSchema)),
   }),
+});
+
+const SecretSignal = defineSignal({
+  name: "askbot.secret",
+  version: 1,
+  schema: obj({
+    outcome: union([lit("received"), lit("cancelled"), lit("expired")]),
+    ref: opt(str()),
+    fieldIds: opt(arr(str())),
+    allowedHosts: opt(arr(str())),
+    expiresAt: opt(num()),
+    vaultName: opt(str()),
+  }),
+});
+
+const ScreenSignal = defineSignal({
+  name: "askbot.screen",
+  version: 1,
+  schema: obj({
+    outcome: union([lit("returned"), lit("released"), lit("cancelled"), lit("expired")]),
+    origin: opt(str()),
+    path: opt(str()),
+  }),
+});
+
+const RequestTakeoverParams = obj({
+  title: opt(str({ description: "Short card title (1-80 chars, e.g. 'Sign in to GitHub')" })),
+  reason: str({ description: "Why manual control is needed (1-240 chars, e.g. 'CAPTCHA or 2FA prompt')" }),
+  timeoutSeconds: opt(num({ description: "Optional timeout in seconds (30..1800, default 600)" })),
+});
+
+const FormSignal = defineSignal({
+  name: "askbot.form",
+  version: 1,
+  schema: obj({
+    outcome: union([lit("submitted"), lit("cancelled"), lit("expired")]),
+    valuesJson: opt(str()),
+  }),
+});
+
+const AskFormFieldSchema = obj({
+  id: str({ description: "1-32 ASCII chars [A-Za-z0-9_-]" }),
+  kind: union([lit("text"), lit("number"), lit("toggle"), lit("choice"), lit("date")]),
+  label: str({ description: "Field label (1-60 chars)" }),
+  hint: opt(str()),
+  required: opt(bool()),
+  multiline: opt(bool()),
+  maxLength: opt(num()),
+  inputHint: opt(union([lit("email"), lit("url"), lit("phone")])),
+  min: opt(union([num(), str()])),
+  max: opt(union([num(), str()])),
+  step: opt(num()),
+  options: opt(arr(obj({ id: str(), label: str(), description: opt(str()) }))),
+  selection: opt(union([lit("single"), lit("multiple")])),
+  withTime: opt(bool()),
+});
+
+const AskFormParams = obj({
+  title: opt(str({ description: "Short form title (1-80 chars)" })),
+  prompt: opt(str({ description: "Optional description (1-500 chars)" })),
+  submitLabel: opt(str({ description: "Optional submit button label (1-30 chars)" })),
+  timeoutSeconds: opt(num({ description: "Optional timeout in seconds (30..86400)" })),
+  fields: arr(AskFormFieldSchema, { minItems: 1, maxItems: 6 }),
+});
+
+const TerminalSignal = defineSignal({
+  name: "askbot.terminal",
+  version: 1,
+  schema: obj({
+    outcome: union([lit("closed"), lit("cancelled"), lit("expired")]),
+    exitCode: opt(num()),
+  }),
+});
+
+const OpenTerminalParams = obj({
+  title: opt(str({ description: "Short terminal title (1-80 chars)" })),
+  command: opt(str({ description: "Optional command to run inside the workspace PTY" })),
+  allowControl: opt(bool({ description: "Allow interactive keyboard input (requires remote shell permission)" })),
+  cols: opt(num({ description: "Initial columns (2..500, default 120)" })),
+  rows: opt(num({ description: "Initial rows (1..300, default 34)" })),
+  timeoutSeconds: opt(num({ description: "Optional timeout in seconds (60..3600)" })),
+});
+
+const RequestSecretFieldSchema = obj({
+  id: str({ description: "1-32 ASCII chars [A-Za-z0-9_-] (e.g. 'email', 'password', 'token')" }),
+  label: str({ description: "Field label (1-60 chars)" }),
+  kind: opt(union([lit("secret"), lit("text")])),
+  placeholder: opt(str({ description: "Optional placeholder (1-60 chars)" })),
+  optional: opt(bool()),
+  autocomplete: opt(union([lit("off"), lit("username"), lit("password"), lit("one-time-code")])),
+});
+
+const RequestSecretParams = obj({
+  title: opt(str({ description: "Short card title (1-80 chars)" })),
+  prompt: str({ description: "Why this secret is needed (1-500 chars)" }),
+  url: opt(str({ description: "Optional http(s) sign-in or token creation URL" })),
+  allowedHosts: opt(
+    arr(str(), {
+      minItems: 1,
+      maxItems: 8,
+      description:
+        "Hostnames or origins where this secret may be used (e.g. ['api.github.com'] or ['https://staging.example.org']). Shown on the card so the user approves the destination.",
+    }),
+  ),
+  retention: opt(
+    union([lit("ephemeral"), lit("task"), lit("vault")], {
+      description:
+        "'ephemeral' (default, cleared after TTL), 'task' (cleared when task finishes), or 'vault' (persist in encrypted vault / 1Password)",
+    }),
+  ),
+  vaultName: opt(str({ description: "Short identifier when retention is 'vault' (e.g. 'github-token')" })),
+  ttlSeconds: opt(num({ description: "Optional TTL in seconds for in-memory handles (60..86400)" })),
+  fields: arr(RequestSecretFieldSchema, {
+    minItems: 1,
+    maxItems: 8,
+    description: "1 to 8 single-line fields; use kind: 'text' for usernames/emails and 'secret' for passwords/tokens",
+  }),
+});
+
+const CredentialAvailableParams = obj({
+  name: str({ description: "Named credential or secret:// reference to check" }),
+  host: opt(str({ description: "Optional destination hostname or origin to check binding against" })),
+});
+
+const HttpRequestParams = obj({
+  url: str({ description: "Target URL (must be https:// when referencing any {{secret:...}} placeholder)" }),
+  method: opt(union([lit("GET"), lit("POST"), lit("PUT"), lit("PATCH"), lit("DELETE"), lit("HEAD")])),
+  headers: opt(map(str(), { description: "HTTP headers; may contain {{secret:<refOrVaultName>.<field>}}" })),
+  body: opt(str({ description: "Optional request body; may contain {{secret:<refOrVaultName>.<field>}}" })),
+  timeoutMs: opt(num({ description: "Optional timeout in ms (1000..60000, default 15000)" })),
+});
+
+const BrowserFillSecretParams = obj({
+  server: str({ description: "Browser MCP server name (e.g. 'chrome-devtools')" }),
+  secretRef: str({ description: "Opaque secret:// ref or vault entry name" }),
+  field: str({ description: "Field id inside the secret (e.g. 'password', 'email', 'otp')" }),
+  uid: str({ description: "Target input element uid from browser snapshot" }),
+  expectedOrigin: str({ description: "Exact https:// origin (scheme + host + optional port) that must match the active page and secret allowedHosts" }),
+});
+
+const BashWithSecretParams = obj({
+  command: str({ description: "Shell command to run (reads secrets from injected env vars or stdin, never echoes them)" }),
+  envSecrets: opt(
+    map(str(), {
+      description: "Map of ENV_VAR_NAME -> '<refOrVaultName>.<field>' injected only into the child process env",
+    }),
+  ),
+  stdinSecret: opt(str({ description: "Optional '<refOrVaultName>.<field>' piped directly to the command's stdin" })),
+  timeoutSeconds: opt(num({ description: "Optional timeout in seconds (1..120, default 30)" })),
+});
+
+const SecretDeleteParams = obj({
+  name: str({ description: "Vault entry name to delete" }),
 });
 
 // --- ask_user tool schema (strictly kind: "question", single or 2..4 batch) ---
@@ -1063,6 +1224,14 @@ function buildAgentSlashCommands(
     args: "[#n|id]",
   });
   commands.push({
+    name: "browser",
+    description: "Open a live view of the bot's browser",
+  });
+  commands.push({
+    name: "desktop",
+    description: "Open a live view of the bot's virtual desktop",
+  });
+  commands.push({
     name: "compact",
     description: "Summarize older chat history to save context & quota",
     args: "[focus]",
@@ -1341,6 +1510,10 @@ export interface AskBotOptions {
   readonly defaultVoiceReplyMode?: VoiceReplyMode;
   readonly mediaBurstMs?: number;
   readonly imageProcessor?: ImageProcessor;
+  readonly secrets?: SecretManager;
+  readonly screens?: ScreenManager;
+  readonly forms?: FormManager;
+  readonly terminals?: TerminalManager;
 }
 
 export class AskBotAgent {
@@ -1358,6 +1531,10 @@ export class AskBotAgent {
   readonly #now: () => number;
   readonly #replyBubbleDelayMs: number;
   readonly #sleep: (ms: number, ctx: Context) => Promise<void>;
+  readonly #secrets?: SecretManager;
+  readonly #screens?: ScreenManager;
+  readonly #forms?: FormManager;
+  readonly #terminals?: TerminalManager;
   readonly #modules: readonly BotModule[];
   readonly #policyByTool: ReadonlyMap<string, ToolPolicyMeta>;
   readonly #toolExecutors: ReadonlyMap<
@@ -1417,6 +1594,10 @@ export class AskBotAgent {
     routineModel?: ModelRef,
     replyBubbleDelayMs?: number,
     sleep?: (ms: number, ctx: Context) => Promise<void>,
+    secrets?: SecretManager,
+    screens?: ScreenManager,
+    forms?: FormManager,
+    terminals?: TerminalManager,
   ) {
     this.#harness = harness;
     this.#models = models;
@@ -1432,6 +1613,10 @@ export class AskBotAgent {
     this.#now = now;
     this.#replyBubbleDelayMs = replyBubbleDelayMs ?? DEFAULT_REPLY_BUBBLE_DELAY_MS;
     this.#sleep = sleep ?? sleepWithContext;
+    this.#secrets = secrets;
+    this.#screens = screens;
+    this.#forms = forms;
+    this.#terminals = terminals;
     this.#modules = modules;
     this.#policyByTool = policyByTool;
     this.#toolExecutors = toolExecutors;
@@ -1840,7 +2025,9 @@ export class AskBotAgent {
         doc.tasksById[taskId] = { ...cur, state: terminalState, seq: nextSeq };
         if (cur.childConversationId !== undefined && doc.interactiveTaskConversations) {
           delete doc.interactiveTaskConversations[String(cur.childConversationId)];
+          options.secrets?.cleanupConversation(String(cur.childConversationId));
         }
+        options.secrets?.cleanupTask(taskId);
         // Prune oldest terminal tasks so BotStateDoc stays bounded.
         const terminalIds = Object.values(doc.tasksById)
           .filter((t) => TERMINAL_TASK_STATES.has(t.state))
@@ -2800,8 +2987,654 @@ export class AskBotAgent {
       },
     });
 
+    const secretTools: ToolRegistration[] = [];
+    if (options.secrets) {
+      const secretManager = options.secrets;
+      const requestSecretTool = defineTool({
+        name: "request_secret",
+        description:
+          "Request sensitive credentials (passwords, API keys, tokens, logins, OTPs) via a native sealed secret card instead of asking in plain chat. Never ask users to paste secrets in chat. Returns ONLY an opaque `secret://` reference and field names (zero plaintext values and zero disk paths). Use that reference inline with `http_request` (`{{secret:<id>.<field>}}`), `browser_fill_secret`, MCP config, or `bash_with_secret`. Always pass `allowedHosts` when the secret is for a website or API so the user confirms the destination on the card.",
+        parameters: RequestSecretParams,
+        replay: "safe",
+        execute: async (args: Static<typeof RequestSecretParams>, api, ctx) => {
+          const cardId = `secret:${api.taskId}`;
+          const signalState = await api.readSignal(SecretSignal, cardId, ctx);
+          const until = await api.memo(`askbot.s.until.${cardId}`, api.now() + askTimeoutMs, ctx);
+
+          if (signalState === undefined) {
+            const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
+            if (chatId === undefined) {
+              return { output: [{ type: "text", text: "Error: no Delta Chat room bound to this conversation." }], isError: true };
+            }
+            if (!options.messenger.sendSecretCard) {
+              return { output: [{ type: "text", text: "Error: transport does not support secret cards." }], isError: true };
+            }
+            const existing = secretManager.getPendingByCardId(cardId);
+            if (!existing) {
+              const retention = args.retention ?? "ephemeral";
+              const allowedHosts = args.allowedHosts ?? [];
+              const expiresAtSec = Math.floor(until / 1000);
+              const created = secretManager.createCardRequest({
+                title: args.title,
+                prompt: args.prompt,
+                url: args.url,
+                retention,
+                allowedHosts: allowedHosts.length > 0 ? allowedHosts : undefined,
+                fields: args.fields.map((f) => ({
+                  id: f.id,
+                  label: f.label,
+                  kind: f.kind ?? "secret",
+                  placeholder: f.placeholder,
+                  optional: f.optional ?? false,
+                  autocomplete: f.autocomplete ?? "off",
+                })),
+                expiresAt: expiresAtSec,
+              });
+              if (!created.ok) {
+                return { output: [{ type: "text", text: `Invalid secret card: ${created.error}` }], isError: true };
+              }
+              const msgId = await options.messenger.sendSecretCard(chatId, cardId, created.snapshot);
+              await getHarness().commit(async (tx) => {
+                const doc = await tx.doc(BotStateDoc);
+                if (!doc.secretCards) doc.secretCards = {};
+                doc.secretCards[cardId] = { cardId, chatId, msgId, snapshot: created.snapshot };
+              }, ctx);
+              secretManager.registerPendingCard({
+                cardId,
+                chatId,
+                msgId,
+                snapshot: created.snapshot,
+                privateKey: created.privateKey,
+                retention,
+                allowedHosts: created.snapshot.allowedHosts ?? [],
+                vaultName: args.vaultName,
+                ttlMs: args.ttlSeconds ? args.ttlSeconds * 1000 : (retention === "task" ? 24 * 3600 * 1000 : 3600 * 1000),
+                taskId: String(api.taskId),
+                conversationId: String(api.conversationId),
+                expiresAtMs: until,
+              });
+              void options.messenger.sendPresence?.(chatId, "waiting_for_user", "Waiting for your reply", 15000);
+            }
+            return {
+              kind: "sleep",
+              signals: [SecretSignal.key(cardId)],
+              until,
+            };
+          }
+
+          if (signalState.kind === "expired" || signalState.value.outcome === "expired") {
+            const closed = secretManager.closePendingCard(cardId, "expired");
+            await getHarness().commit(async (tx) => {
+              const doc = await tx.doc(BotStateDoc);
+              if (doc.secretCards) delete doc.secretCards[cardId];
+            }, ctx);
+            if (closed && options.messenger.sendSecretUpdate) {
+              await options.messenger.sendSecretUpdate(closed.chatId, closed.msgId, closed.terminalSnapshot, false);
+            }
+            return {
+              output: [{ type: "text", text: "The secret request timed out. Do not ask for the secret in plain chat." }],
+            };
+          }
+
+          if (signalState.value.outcome === "cancelled") {
+            return {
+              output: [{ type: "text", text: "The user declined the secret request. Do not ask for it in chat; report what is blocked." }],
+            };
+          }
+
+          const ref = signalState.value.ref ?? "";
+          const shortId = ref.startsWith("secret://") ? ref.slice("secret://".length) : ref;
+          return {
+            output: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  status: "received",
+                  ref,
+                  placeholderPrefix: `{{secret:${signalState.value.vaultName ?? shortId}.<field>}}`,
+                  fields: signalState.value.fieldIds ?? [],
+                  allowedHosts: signalState.value.allowedHosts ?? [],
+                  expiresAt: signalState.value.expiresAt ?? null,
+                  ...(signalState.value.vaultName ? { vaultName: signalState.value.vaultName } : {}),
+                  note: "Secret is stored in-process only. Use it inline via http_request, browser_fill_secret, MCP config, or bash_with_secret.",
+                }),
+              },
+            ],
+          };
+        },
+      });
+
+      const credentialAvailableTool = defineTool({
+        name: "credential_available",
+        description:
+          "Check whether a specific named credential or secret:// reference is available (and optionally whether a destination host is authorized), without listing other vault entries or exposing values.",
+        parameters: CredentialAvailableParams,
+        replay: "safe",
+        execute: async (args: Static<typeof CredentialAvailableParams>) => {
+          const info = await secretManager.checkAvailable(args.name, args.host);
+          return { output: [{ type: "text", text: JSON.stringify(info) }] };
+        },
+      });
+
+      const httpRequestTool = defineTool({
+        name: "http_request",
+        description:
+          "Perform an HTTP/HTTPS request with inline zero-leak secret injection (`{{secret:<refOrVaultName>.<field>}}` in headers or body). Requires https:// and an authorized host in the secret's allowedHosts whenever secrets are referenced. Redirects are not followed automatically when secrets are used.",
+        parameters: HttpRequestParams,
+        replay: "safe",
+        execute: async (args: Static<typeof HttpRequestParams>) => {
+          const hasSecretPlaceholder =
+            args.url.includes("{{secret:") ||
+            (args.body?.includes("{{secret:") ?? false) ||
+            Object.values(args.headers ?? {}).some((v) => v.includes("{{secret:"));
+
+          let parsedUrl: URL;
+          try {
+            parsedUrl = new URL(args.url);
+          } catch {
+            return { output: [{ type: "text", text: "Invalid URL" }], isError: true };
+          }
+          if (hasSecretPlaceholder && parsedUrl.protocol !== "https:") {
+            return {
+              output: [{ type: "text", text: "Refused: secret injection in http_request requires https://" }],
+              isError: true,
+            };
+          }
+          if (args.url.includes("{{secret:")) {
+            return {
+              output: [{ type: "text", text: "Refused: do not put secrets in the URL; use headers or request body" }],
+              isError: true,
+            };
+          }
+
+          const resolvedHeaders: Record<string, string> = {};
+          for (const [k, v] of Object.entries(args.headers ?? {})) {
+            resolvedHeaders[k] = await secretManager.interpolateForSink(v, {
+              sink: "http",
+              host: parsedUrl.toString(),
+            });
+          }
+          const resolvedBody =
+            args.body !== undefined
+              ? await secretManager.interpolateForSink(args.body, {
+                  sink: "http",
+                  host: parsedUrl.toString(),
+                })
+              : undefined;
+
+          const timeoutMs = Math.min(Math.max(args.timeoutMs ?? 15_000, 1_000), 60_000);
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), timeoutMs);
+          try {
+            const res = await fetch(parsedUrl.toString(), {
+              method: args.method ?? "GET",
+              headers: resolvedHeaders,
+              ...(resolvedBody !== undefined ? { body: resolvedBody } : {}),
+              redirect: hasSecretPlaceholder ? "manual" : "follow",
+              signal: controller.signal,
+            });
+            const rawText = await res.text();
+            const safeBody = secretManager.scrubText(rawText).slice(0, 16_000);
+            return {
+              output: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    status: res.status,
+                    statusText: res.statusText,
+                    contentType: res.headers.get("content-type"),
+                    body: safeBody,
+                  }),
+                },
+              ],
+            };
+          } catch (err) {
+            const msg = secretManager.scrubText(err instanceof Error ? err.message : String(err));
+            return { output: [{ type: "text", text: `HTTP request failed: ${msg}` }], isError: true };
+          } finally {
+            clearTimeout(timer);
+          }
+        },
+      });
+
+      const browserFillSecretTool = defineTool({
+        name: "browser_fill_secret",
+        description:
+          "Fill a sensitive browser form field (password, email, OTP) directly from the in-process secret broker without exposing the value to the model or chat. Verifies the active page's exact https:// origin against the secret's allowedHosts before filling.",
+        parameters: BrowserFillSecretParams,
+        execute: async (args: Static<typeof BrowserFillSecretParams>) => {
+          let expected: URL;
+          try {
+            expected = new URL(args.expectedOrigin);
+          } catch {
+            return { output: [{ type: "text", text: "Invalid expectedOrigin URL" }], isError: true };
+          }
+          if (expected.protocol !== "https:") {
+            return { output: [{ type: "text", text: "browser_fill_secret requires an https:// origin" }], isError: true };
+          }
+          const mcpCall = toolExecutors.get("mcp_call");
+          if (!mcpCall) {
+            return { output: [{ type: "text", text: "MCP browser tool (mcp_call) is not available" }], isError: true };
+          }
+
+          // Verify host binding BEFORE touching the browser.
+          const resolvedValue = await secretManager.resolveFieldForSink(args.secretRef, args.field, {
+            sink: "browser",
+            host: expected.origin,
+          });
+
+          // Verify the active browser page's actual origin matches expectedOrigin.
+          const originCheck = await mcpCall({
+            server: args.server,
+            tool: "evaluate_script",
+            arguments: { function: "() => window.location.origin" },
+          });
+          const originText = originCheck.output.map((b) => b.text ?? "").join("\n");
+          if (originCheck.isError || !originText.includes(expected.origin)) {
+            return {
+              output: [
+                {
+                  type: "text",
+                  text: `Origin mismatch: active browser page does not match expected origin ${expected.origin}`,
+                },
+              ],
+              isError: true,
+            };
+          }
+
+          // Fill directly in-process via MCP without the value ever entering LLM context.
+          const fillRes = await mcpCall({
+            server: args.server,
+            tool: "fill",
+            arguments: { uid: args.uid, value: resolvedValue },
+          });
+          if (fillRes.isError) {
+            const errText = secretManager.scrubText(fillRes.output.map((b) => b.text ?? "").join("\n"));
+            return { output: [{ type: "text", text: `Browser fill failed: ${errText}` }], isError: true };
+          }
+
+          return {
+            output: [{ type: "text", text: JSON.stringify({ filled: true, origin: expected.origin, uid: args.uid }) }],
+          };
+        },
+      });
+
+      const bashWithSecretTool = defineTool({
+        name: "bash_with_secret",
+        description:
+          "Run a shell/SSH command with specific secrets injected ONLY into child process environment variables (`envSecrets`) or stdin (`stdinSecret`). Always requires explicit owner confirmation showing the exact command (never Always allow). Stdout/stderr are scrubbed before returning.",
+        parameters: BashWithSecretParams,
+        execute: async (args: Static<typeof BashWithSecretParams>) => {
+          const childEnv: Record<string, string> = {
+            PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+            HOME: process.env.HOME ?? "",
+            LANG: process.env.LANG ?? "en_US.UTF-8",
+          };
+          const parseRefField = (spec: string): { ref: string; field: string } => {
+            const dot = spec.lastIndexOf(".");
+            if (dot <= 0 || dot >= spec.length - 1) {
+              throw new Error(`Invalid secret spec "${spec}"; expected "<refOrVaultName>.<field>"`);
+            }
+            return { ref: spec.slice(0, dot), field: spec.slice(dot + 1) };
+          };
+
+          for (const [envName, spec] of Object.entries(args.envSecrets ?? {})) {
+            if (!/^[A-Z_][A-Z0-9_]{0,63}$/.test(envName)) {
+              return { output: [{ type: "text", text: `Invalid environment variable name "${envName}"` }], isError: true };
+            }
+            const { ref, field } = parseRefField(spec);
+            childEnv[envName] = await secretManager.resolveFieldForSink(ref, field, { sink: "bash" });
+          }
+
+          let stdinValue: string | undefined;
+          if (args.stdinSecret) {
+            const { ref, field } = parseRefField(args.stdinSecret);
+            stdinValue = await secretManager.resolveFieldForSink(ref, field, { sink: "bash" });
+          }
+
+          const timeoutMs = Math.min(Math.max((args.timeoutSeconds ?? 30) * 1000, 1_000), 120_000);
+          const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolvePromise) => {
+            const child = spawn("/bin/sh", ["-c", args.command], {
+              cwd: options.workspaceDir ?? process.cwd(),
+              env: childEnv,
+              stdio: ["pipe", "pipe", "pipe"],
+            });
+            let stdout = "";
+            let stderr = "";
+            const maxBytes = 16_000;
+            const timer = setTimeout(() => {
+              child.kill("SIGKILL");
+            }, timeoutMs);
+            child.stdout.on("data", (chunk: Buffer) => {
+              if (stdout.length < maxBytes) stdout += chunk.toString("utf8");
+            });
+            child.stderr.on("data", (chunk: Buffer) => {
+              if (stderr.length < maxBytes) stderr += chunk.toString("utf8");
+            });
+            child.on("close", (code) => {
+              clearTimeout(timer);
+              resolvePromise({ code, stdout, stderr });
+            });
+            if (stdinValue !== undefined) {
+              child.stdin.end(`${stdinValue}\n`);
+            } else {
+              child.stdin.end();
+            }
+          });
+
+          const scrubbedOut = secretManager.scrubText(result.stdout.slice(0, 16_000));
+          const scrubbedErr = secretManager.scrubText(result.stderr.slice(0, 8_000));
+          const combined = [
+            `exit=${result.code ?? -1}`,
+            scrubbedOut ? `stdout:\n${scrubbedOut}` : "",
+            scrubbedErr ? `stderr:\n${scrubbedErr}` : "",
+          ]
+            .filter(Boolean)
+            .join("\n");
+          return { output: [{ type: "text", text: combined }], isError: result.code !== 0 };
+        },
+      });
+
+      const secretDeleteTool = defineTool({
+        name: "secret_delete",
+        description: "Permanently delete a saved credential entry from the persistent secret vault.",
+        parameters: SecretDeleteParams,
+        execute: async (args: Static<typeof SecretDeleteParams>) => {
+          const deleted = await secretManager.deleteFromVault(args.name);
+          return {
+            output: [
+              {
+                type: "text",
+                text: deleted
+                  ? `Deleted secret "${args.name}" from vault.`
+                  : `Secret "${args.name}" not found in vault.`,
+              },
+            ],
+          };
+        },
+      });
+
+      secretTools.push(
+        requestSecretTool,
+        credentialAvailableTool,
+        httpRequestTool,
+        browserFillSecretTool,
+        bashWithSecretTool,
+        secretDeleteTool,
+      );
+      policyByTool.set("request_secret", { risk: "read" });
+      policyByTool.set("credential_available", { risk: "read" });
+      policyByTool.set("http_request", {
+        risk: "confirm",
+        resolveRisk: (args) => {
+          const method = String(args.method ?? "GET").toUpperCase();
+          return method === "GET" || method === "HEAD" ? "read" : "confirm";
+        },
+        approvalTitle: "Authenticated HTTP request",
+        formatApproval: (args) => ({
+          prompt: `${String(args.method ?? "GET").toUpperCase()} ${String(args.url ?? "")}`,
+          details: args.body ? String(args.body).slice(0, 400) : "Headers/body may inject bound secrets in-process",
+        }),
+      });
+      policyByTool.set("browser_fill_secret", { risk: "read" });
+      policyByTool.set("bash_with_secret", {
+        risk: "confirm",
+        allowAlways: false,
+        approvalTitle: "Run command with secret",
+        formatApproval: (args) => {
+          const envs = args.envSecrets && typeof args.envSecrets === "object"
+            ? Object.entries(args.envSecrets as Record<string, string>)
+                .map(([k, v]) => `${k}=${v}`)
+                .join(", ")
+            : "";
+          const stdinInfo = args.stdinSecret ? `stdin=${String(args.stdinSecret)}` : "";
+          const meta = [envs, stdinInfo].filter(Boolean).join(" | ");
+          return {
+            prompt: `Run shell command with injected secret(s)?`,
+            details: `${meta ? `[${meta}]\n` : ""}${String(args.command ?? "")}`,
+          };
+        },
+      });
+      policyByTool.set("secret_delete", {
+        risk: "confirm",
+        allowAlways: false,
+        approvalTitle: "Delete saved secret",
+        formatApproval: (args) => ({
+          prompt: `Delete "${String(args.name ?? "")}" from the secret vault?`,
+          details: `Vault backend: ${secretManager.backend}`,
+        }),
+      });
+    }
+
+    const screenTools: ToolRegistration[] = [];
+    if (options.screens) {
+      const screenManager = options.screens;
+      const requestTakeoverTool = defineTool({
+        name: "request_takeover",
+        description:
+          "Pause automation and hand live browser control to the user via a native screen card when blocked by a CAPTCHA, manual login, 2FA prompt, or anti-bot gate. While the user controls the browser, all browser tools are locked. Resumes automatically when the user returns control.",
+        parameters: RequestTakeoverParams,
+        replay: "safe",
+        execute: async (args: Static<typeof RequestTakeoverParams>, api, ctx) => {
+          const cardId = `screen:${api.taskId}`;
+          const signalState = await api.readSignal(ScreenSignal, cardId, ctx);
+          const timeoutMs = Math.min(30 * 60 * 1000, Math.max(30_000, (args.timeoutSeconds ?? 600) * 1000));
+          const until = await api.memo(`askbot.scr.until.${cardId}`, api.now() + timeoutMs, ctx);
+
+          if (signalState === undefined) {
+            const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
+            if (chatId === undefined) {
+              return { output: [{ type: "text", text: "Error: no Delta Chat room bound to this conversation." }], isError: true };
+            }
+            if (!options.messenger.sendScreenCard) {
+              return { output: [{ type: "text", text: "Error: transport does not support screen cards." }], isError: true };
+            }
+            if (!screenManager.getByCardId(cardId)) {
+              const created = screenManager.createWaitingSnapshot({
+                intent: "intervention",
+                allowControl: true,
+                title: args.title,
+                reason: args.reason,
+                taskId: String(api.taskId),
+                timeoutSec: Math.max(30, Math.round((until - api.now()) / 1000)),
+              });
+              if (!created.ok) {
+                return { output: [{ type: "text", text: `Invalid screen card: ${created.error}` }], isError: true };
+              }
+              const msgId = await options.messenger.sendScreenCard(chatId, cardId, created.snapshot);
+              const taskIdForSignal = api.taskId;
+              screenManager.registerSession({
+                cardId,
+                chatId,
+                msgId,
+                snapshot: created.snapshot,
+                expiresAtMs: created.expiresAtMs,
+                onSignal: (res) => {
+                  void getHarness().signal(
+                    taskIdForSignal,
+                    ScreenSignal,
+                    cardId,
+                    res,
+                    BACKGROUND_CONTEXT,
+                  );
+                },
+              });
+              void options.messenger.sendPresence?.(chatId, "waiting_for_user", "Waiting for you", 15000);
+            }
+            return {
+              kind: "sleep",
+              signals: [ScreenSignal.key(cardId)],
+              until,
+            };
+          }
+
+          if (signalState.kind === "expired" || signalState.value.outcome === "expired") {
+            return {
+              output: [{ type: "text", text: "The manual takeover request expired before the user completed it. Stop this step and inform the user." }],
+            };
+          }
+          if (signalState.value.outcome === "cancelled") {
+            return {
+              output: [{ type: "text", text: "The user cancelled the takeover request. Do not retry automatically; report what is blocked." }],
+            };
+          }
+
+          const loc = signalState.value.origin
+            ? ` Current page: ${signalState.value.origin}${signalState.value.path ?? ""}.`
+            : "";
+          return {
+            output: [
+              {
+                type: "text",
+                text: `User returned control.${loc} Take a fresh snapshot before acting.`,
+              },
+            ],
+          };
+        },
+      });
+      screenTools.push(requestTakeoverTool);
+      policyByTool.set("request_takeover", { risk: "read" });
+    }
+
+    const formTools: ToolRegistration[] = [];
+    if (options.forms) {
+      const formManager = options.forms;
+      const askFormTool = defineTool({
+        name: "ask_form",
+        description:
+          "Send a native typed form card (1 to 6 fields: text, number, toggle, choice, date) and wait for the user to submit or dismiss it. Never ask for passwords or secrets with ask_form; use request_secret instead.",
+        parameters: AskFormParams,
+        replay: "safe",
+        execute: async (args: Static<typeof AskFormParams>, api, ctx) => {
+          const cardId = `form:${api.taskId}`;
+          const signalState = await api.readSignal(FormSignal, cardId, ctx);
+          const timeoutMs = Math.min(24 * 60 * 60 * 1000, Math.max(30_000, (args.timeoutSeconds ?? 3600) * 1000));
+          const until = await api.memo(`askbot.form.until.${cardId}`, api.now() + timeoutMs, ctx);
+
+          if (signalState === undefined) {
+            const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
+            if (chatId === undefined) {
+              return { output: [{ type: "text", text: "Error: no Delta Chat room bound to this conversation." }], isError: true };
+            }
+            if (!options.messenger.sendFormCard) {
+              return { output: [{ type: "text", text: "Error: transport does not support form cards." }], isError: true };
+            }
+            if (!formManager.getByCardId(cardId)) {
+              const created = formManager.createOpenSnapshot({
+                title: args.title,
+                prompt: args.prompt,
+                submitLabel: args.submitLabel,
+                fields: args.fields as unknown as ReadonlyArray<Record<string, unknown>>,
+                timeoutSec: Math.max(30, Math.round((until - api.now()) / 1000)),
+              });
+              if (!created.ok) {
+                return { output: [{ type: "text", text: `Invalid form card: ${created.error}` }], isError: true };
+              }
+              const msgId = await options.messenger.sendFormCard(chatId, cardId, created.snapshot);
+              const taskIdForSignal = api.taskId;
+              formManager.registerPending({
+                cardId,
+                chatId,
+                msgId,
+                snapshot: created.snapshot,
+                expiresAtMs: created.expiresAtMs,
+                onSignal: (res) => {
+                  void getHarness().signal(
+                    taskIdForSignal,
+                    FormSignal,
+                    cardId,
+                    res.outcome === "submitted"
+                      ? { outcome: "submitted", valuesJson: JSON.stringify(res.values ?? {}) }
+                      : { outcome: res.outcome },
+                    BACKGROUND_CONTEXT,
+                  );
+                },
+              });
+              void options.messenger.sendPresence?.(chatId, "waiting_for_user", "Waiting for you", 15000);
+            }
+            return {
+              kind: "sleep",
+              signals: [FormSignal.key(cardId)],
+              until,
+            };
+          }
+
+          if (signalState.kind === "expired" || signalState.value.outcome === "expired") {
+            return { output: [{ type: "text", text: "The form expired before the user submitted it." }] };
+          }
+          if (signalState.value.outcome === "cancelled") {
+            return { output: [{ type: "text", text: "The user dismissed the form." }] };
+          }
+          return {
+            output: [{ type: "text", text: signalState.value.valuesJson ?? "{}" }],
+          };
+        },
+      });
+      formTools.push(askFormTool);
+      policyByTool.set("ask_form", { risk: "read" });
+    }
+
+    const terminalTools: ToolRegistration[] = [];
+    if (options.terminals) {
+      const terminalManager = options.terminals;
+      const openTerminalTool = defineTool({
+        name: "open_terminal",
+        description:
+          "Open a live workspace terminal card over realtime transport so the user can watch command output (view) or attach interactively (control, when enabled). Terminal output is never added to chat history or model context.",
+        parameters: OpenTerminalParams,
+        replay: "safe",
+        execute: async (args: Static<typeof OpenTerminalParams>, api, ctx) => {
+          const cardId = `term:${api.taskId}`;
+          const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
+          if (chatId === undefined) {
+            return { output: [{ type: "text", text: "Error: no Delta Chat room bound to this conversation." }], isError: true };
+          }
+          if (!options.messenger.sendTerminalCard) {
+            return { output: [{ type: "text", text: "Error: transport does not support terminal cards." }], isError: true };
+          }
+          const sendTerminalCard = options.messenger.sendTerminalCard.bind(options.messenger);
+          const opened = await terminalManager.openSession(
+            cardId,
+            chatId,
+            {
+              title: args.title,
+              cwd: options.workspaceDir ?? process.cwd(),
+              command: args.command,
+              allowControl: args.allowControl,
+              cols: args.cols,
+              rows: args.rows,
+              timeoutSec: args.timeoutSeconds,
+            },
+            (snap) => sendTerminalCard(chatId, cardId, snap),
+          );
+          if (!opened.ok) {
+            return { output: [{ type: "text", text: `Could not open terminal: ${opened.error}` }], isError: true };
+          }
+          return {
+            output: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  cardId,
+                  msgId: opened.msgId,
+                  state: opened.snapshot.state,
+                  allowControl: opened.snapshot.allowControl,
+                }),
+              },
+            ],
+          };
+        },
+      });
+      terminalTools.push(openTerminalTool);
+      policyByTool.set("open_terminal", { risk: "read" });
+    }
+
     const builtInTools = [
       askUserTool,
+      ...secretTools,
+      ...screenTools,
+      ...formTools,
+      ...terminalTools,
       spawnTaskTool,
       taskStatusTool,
       taskSteerTool,
@@ -3217,7 +4050,30 @@ export class AskBotAgent {
       hooks: [
         hook(ToolTask, {
           beforeTool: async (call, api, ctx) => {
-            if (call.name === "ask_user") return undefined;
+            if (call.name === "ask_user" || call.name === "request_secret" || call.name === "request_takeover") return undefined;
+
+            const argsObjForGuard = (call.arguments ?? {}) as Record<string, unknown>;
+            if (call.name === "read") {
+              const rawPath = String(argsObjForGuard.path ?? argsObjForGuard.file_path ?? "");
+              const dataDirGuess = options.workspaceDir ? dirname(options.workspaceDir) : undefined;
+              if (rawPath && isSensitiveLocalPath(rawPath, dataDirGuess)) {
+                return { block: "Access denied: reading credential stores, .env, or internal state files is forbidden." };
+              }
+            }
+            if (options.secrets && options.secrets.containsLiveSecret(JSON.stringify(argsObjForGuard))) {
+              return { block: "Blocked: tool arguments contain a live secret value. Use opaque secret references instead." };
+            }
+
+            if (
+              options.screens?.isUserInControl() &&
+              (call.name.startsWith("chrome-devtools") ||
+                call.name.startsWith("cua-driver") ||
+                call.name.includes("browser"))
+            ) {
+              return {
+                block: "The user currently controls the browser. Wait until control is returned before inspecting or interacting with it.",
+              };
+            }
 
             const activeChatId = await resolveChatIdForConversation(api.conversationId, ctx);
 
@@ -3319,7 +4175,8 @@ export class AskBotAgent {
                   const prevAt = narratorThrottleByTask.get(bgTask.taskId) ?? 0;
                   const now = api.now();
                   const category = classifyToolCategory(call.name, argsObj);
-                  const isWaitingTool = call.name === "ask_user";
+                  const isWaitingTool =
+                    call.name === "ask_user" || call.name === "request_secret" || call.name === "request_takeover";
                   const categoryChanged = narratorLastCategoryByTask.get(bgTask.taskId) !== category;
                   const shouldNarrate =
                     !narratorInFlight.has(bgTask.taskId) &&
@@ -3545,6 +4402,21 @@ export class AskBotAgent {
             );
             return { block: "Action denied by user" };
           },
+          afterTool: async (_call, result) => {
+            if (!options.secrets || !Array.isArray(result.output)) return result;
+            let changed = false;
+            const scrubbedOutput = result.output.map((part) => {
+              if (part && typeof part === "object" && part.type === "text" && typeof part.text === "string") {
+                const next = options.secrets!.scrubText(part.text);
+                if (next !== part.text) {
+                  changed = true;
+                  return { ...part, text: next };
+                }
+              }
+              return part;
+            });
+            return changed ? { ...result, output: scrubbedOutput } : result;
+          },
         }),
       ],
     });
@@ -3658,6 +4530,10 @@ export class AskBotAgent {
       options.routineModel,
       replyBubbleDelayMs,
       sleepFn,
+      options.secrets,
+      options.screens,
+      options.forms,
+      options.terminals,
     );
   }
 
@@ -3691,6 +4567,10 @@ export class AskBotAgent {
       AUTOMATED_BLOCKED_TOOL_NAMES.has(toolName) ||
       toolName === "memory_log" ||
       toolName === "ask_user" ||
+      toolName === "request_secret" ||
+      toolName === "request_takeover" ||
+      toolName === "browser_fill_secret" ||
+      toolName === "bash_with_secret" ||
       toolName === "set_model" ||
       toolName === "t3_wait_run"
     ) {
@@ -4710,7 +5590,9 @@ export class AskBotAgent {
         doc.tasksById![target.taskId] = { ...cur, state: "stopped", seq: nextSeq };
         if (cur.childConversationId !== undefined && doc.interactiveTaskConversations) {
           delete doc.interactiveTaskConversations[String(cur.childConversationId)];
+          this.#secrets?.cleanupConversation(String(cur.childConversationId));
         }
+        this.#secrets?.cleanupTask(target.taskId);
         claimedSnap = buildAssistantTaskSnapshot({
           seq: nextSeq,
           state: "stopped",
@@ -4869,6 +5751,62 @@ export class AskBotAgent {
       return;
     }
 
+    if (trimmedCmd === "/secrets" || trimmedCmd.startsWith("/secrets ")) {
+      if (!this.#secrets) {
+        await this.#messenger.sendText(chatId, "Secret vault is not enabled on this bot.");
+        return;
+      }
+      const rawArg = text.trim().slice("/secrets".length).trim();
+      if (!rawArg) {
+        try {
+          const entries = await this.#secrets.listVault();
+          if (entries.length === 0) {
+            await this.#messenger.sendText(
+              chatId,
+              `Secret vault (${this.#secrets.backend}) is empty.`,
+            );
+            return;
+          }
+          const lines = [`Saved secrets (${this.#secrets.backend}):`, ""];
+          for (const e of entries) {
+            const hosts = e.allowedHosts.length > 0 ? ` [${e.allowedHosts.join(", ")}]` : "";
+            const fields = e.fieldIds.length > 0 ? ` (${e.fieldIds.join(", ")})` : "";
+            lines.push(`- ${e.name}${fields}${hosts}`);
+          }
+          lines.push("", "Delete one: /secrets delete <name>");
+          await this.#messenger.sendText(chatId, lines.join("\n"));
+        } catch (err) {
+          await this.#messenger.sendText(
+            chatId,
+            `Failed to list secrets: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        return;
+      }
+      if (rawArg.toLowerCase().startsWith("delete ")) {
+        const target = rawArg.slice("delete ".length).trim();
+        if (!target) {
+          await this.#messenger.sendText(chatId, "Usage: /secrets delete <name>");
+          return;
+        }
+        try {
+          const ok = await this.#secrets.deleteFromVault(target);
+          await this.#messenger.sendText(
+            chatId,
+            ok ? `Deleted secret "${target}" from vault.` : `Secret "${target}" not found in vault.`,
+          );
+        } catch (err) {
+          await this.#messenger.sendText(
+            chatId,
+            `Failed to delete secret: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        return;
+      }
+      await this.#messenger.sendText(chatId, "Usage: /secrets or /secrets delete <name>");
+      return;
+    }
+
     if (trimmedCmd === "/approvals" || trimmedCmd.startsWith("/approvals ")) {
       const rawArg = text.trim().slice("/approvals".length).trim();
       const lowerArg = rawArg.toLowerCase();
@@ -4989,7 +5927,111 @@ export class AskBotAgent {
       return;
     }
 
+    if (trimmedCmd === "/browser" && this.#screens && this.#messenger.sendScreenCard) {
+      const cardId = `screen:watch:${this.#now()}`;
+      const created = this.#screens.createWaitingSnapshot({
+        intent: "watch",
+        allowControl: true,
+        targetKind: "browser-tab",
+        title: "Live browser",
+        reason: "Watch or take control of the bot's browser",
+        timeoutSec: 600,
+      });
+      if (created.ok) {
+        const screenMsgId = await this.#messenger.sendScreenCard(chatId, cardId, created.snapshot);
+        this.#screens.registerSession({
+          cardId,
+          chatId,
+          msgId: screenMsgId,
+          snapshot: created.snapshot,
+          expiresAtMs: created.expiresAtMs,
+        });
+      }
+      return;
+    }
+
+    if (trimmedCmd === "/desktop" && this.#screens && this.#messenger.sendScreenCard) {
+      const cardId = `screen:desktop:${this.#now()}`;
+      const created = this.#screens.createWaitingSnapshot({
+        intent: "watch",
+        allowControl: true,
+        targetKind: "desktop",
+        title: "Bot desktop",
+        reason: "View or control the bot's virtual desktop",
+        timeoutSec: 600,
+      });
+      if (created.ok) {
+        const screenMsgId = await this.#messenger.sendScreenCard(chatId, cardId, created.snapshot);
+        this.#screens.registerSession({
+          cardId,
+          chatId,
+          msgId: screenMsgId,
+          snapshot: created.snapshot,
+          expiresAtMs: created.expiresAtMs,
+        });
+      }
+      return;
+    }
+
+    if (trimmedCmd === "/terminal" && this.#terminals && this.#messenger.sendTerminalCard) {
+      const cardId = `term:shell:${this.#now()}`;
+      const sendTerminalCard = this.#messenger.sendTerminalCard.bind(this.#messenger);
+      const cwd = this.#workspaceDir ?? process.cwd();
+      const opened = await this.#terminals.openSession(
+        cardId,
+        chatId,
+        {
+          title: "Terminal",
+          cwd,
+          allowControl: true,
+          timeoutSec: 1800,
+        },
+        (snap) => sendTerminalCard(chatId, cardId, snap),
+      );
+      if (!opened.ok) {
+        // Fallback to view-only if interactive control is disabled in env.
+        const viewOpened = await this.#terminals.openSession(
+          cardId,
+          chatId,
+          {
+            title: "Terminal",
+            cwd,
+            allowControl: false,
+            timeoutSec: 1800,
+          },
+          (snap) => sendTerminalCard(chatId, cardId, snap),
+        );
+        if (!viewOpened.ok) {
+          await this.#messenger.sendText(chatId, `Could not open terminal: ${viewOpened.error}`);
+        }
+      }
+      return;
+    }
+
     await this.#submitUserInput(chatId, msgId, text, context);
+  }
+
+  /** Expires any persisted open secret cards whose in-memory handoff key was lost across a restart. */
+  async expireOrphanedSecretCards(context: Context = BACKGROUND_CONTEXT): Promise<number> {
+    if (!this.#secrets || !this.#messenger.sendSecretUpdate) return 0;
+    const state = await this.#harness.snapshot(BotStateDoc, context);
+    const entries = Object.values(state?.secretCards ?? {});
+    let expiredCount = 0;
+    for (const entry of entries) {
+      if (this.#secrets.getPendingByCardId(entry.cardId)) continue;
+      const terminal = buildTerminalSecretSnapshot(entry.snapshot, "expired");
+      try {
+        await this.#messenger.sendSecretUpdate(entry.chatId, entry.msgId, terminal, false);
+      } catch {
+        // Best-effort echo on restart.
+      }
+      await this.#harness.commit(async (tx) => {
+        const doc = await tx.doc(BotStateDoc);
+        if (doc.secretCards) delete doc.secretCards[entry.cardId];
+      }, context);
+      expiredCount += 1;
+    }
+    return expiredCount;
   }
 
   async handleWebxdcUpdate(
@@ -4999,6 +6041,71 @@ export class AskBotAgent {
     payload: unknown,
     context: Context = BACKGROUND_CONTEXT,
   ): Promise<"delivered" | "ignored" | "duplicate" | "closed"> {
+    if (this.#screens) {
+      const handled = await this.#screens.handleClientAction(chatId, msgId, payload);
+      if (handled) return "delivered";
+    }
+
+    if (this.#forms) {
+      const handled = await this.#forms.handleClientAction(chatId, msgId, payload);
+      if (handled) return "delivered";
+    }
+
+    if (this.#terminals) {
+      const handled = await this.#terminals.handleClientAction(chatId, msgId, payload);
+      if (handled) return "delivered";
+    }
+
+    if (this.#secrets) {
+      const pendingSecret = this.#secrets.getPendingByMsgId(msgId);
+      if (pendingSecret && pendingSecret.chatId === chatId) {
+        const res = await this.#secrets.handleClientAction(chatId, msgId, payload, this.#now());
+        if (res.status === "ignored") return "ignored";
+        if (res.status === "retry") {
+          await this.#harness.commit(async (tx) => {
+            const doc = await tx.doc(BotStateDoc);
+            if (doc.secretCards?.[res.cardId]) {
+              doc.secretCards[res.cardId] = {
+                ...doc.secretCards[res.cardId]!,
+                snapshot: res.retrySnapshot,
+              };
+            }
+          }, context);
+          if (this.#messenger.sendSecretUpdate) {
+            await this.#messenger.sendSecretUpdate(chatId, msgId, res.retrySnapshot, false);
+          }
+          return "delivered";
+        }
+        await this.#harness.commit(async (tx) => {
+          const doc = await tx.doc(BotStateDoc);
+          if (doc.secretCards) delete doc.secretCards[res.cardId];
+        }, context);
+        if (this.#messenger.sendSecretUpdate) {
+          await this.#messenger.sendSecretUpdate(chatId, msgId, res.terminalSnapshot, false);
+        }
+        const taskId = pendingSecret.taskId;
+        if (taskId) {
+          await this.#harness.signal(
+            Number(taskId) as TaskId,
+            SecretSignal,
+            res.cardId,
+            res.status === "received"
+              ? {
+                  outcome: "received",
+                  ref: res.ref,
+                  fieldIds: res.fieldIds,
+                  allowedHosts: res.allowedHosts,
+                  expiresAt: res.expiresAt,
+                  ...(res.vaultName ? { vaultName: res.vaultName } : {}),
+                }
+              : { outcome: res.status },
+            context,
+          );
+        }
+        return "delivered";
+      }
+    }
+
     const state = await this.#harness.snapshot(BotStateDoc, context);
     if (!state) return "ignored";
 
@@ -5031,7 +6138,9 @@ export class AskBotAgent {
           doc.tasksById![bgTaskId] = { ...cur, state: "stopped", seq: nextSeq };
           if (cur.childConversationId !== undefined && doc.interactiveTaskConversations) {
             delete doc.interactiveTaskConversations[String(cur.childConversationId)];
+            this.#secrets?.cleanupConversation(String(cur.childConversationId));
           }
+          this.#secrets?.cleanupTask(bgTaskId);
           claimedSnap = buildAssistantTaskSnapshot({
             seq: nextSeq,
             state: "stopped",

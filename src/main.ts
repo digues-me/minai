@@ -27,6 +27,10 @@ import { createSkillsModule } from "./modules/skills.ts";
 import { ensureWorkspaceSeeded, type BotModule } from "./modules/types.ts";
 import { createVoiceModule } from "./modules/voice.ts";
 import { createSpeechClientFromEnv, parseVoiceReplyMode } from "./speech.ts";
+import { SecretManager, type SecretsVaultBackend } from "./secrets.ts";
+import { ScreenManager } from "./screen.ts";
+import { FormManager } from "./form.ts";
+import { TerminalManager, TmuxTerminalAdapter } from "./terminal.ts";
 import { createExampleTools, type RegisteredBotTool } from "./tools.ts";
 
 function requireEnv(name: string): string {
@@ -192,6 +196,20 @@ async function main(): Promise<void> {
     );
   }
 
+  const secretsBackendEnv = process.env.SECRETS_BACKEND?.trim().toLowerCase();
+  const secretsBackend: SecretsVaultBackend =
+    secretsBackendEnv === "1password" ||
+    (!secretsBackendEnv && Boolean(process.env.MINAI_OP_VAULT?.trim() && process.env.OP_SERVICE_ACCOUNT_TOKEN?.trim()))
+      ? "1password"
+      : "local";
+  const secrets = new SecretManager({
+    secretsDir: join(dataDir, "secrets"),
+    backend: secretsBackend,
+    opVault: process.env.MINAI_OP_VAULT?.trim() || "Minai",
+    localVaultKeyHex: process.env.MINAI_VAULT_KEY?.trim() || undefined,
+  });
+  secrets.startSweeper();
+
   let getVoiceReplyMode = async () => defaultVoiceReplyMode;
   if (profile === "personal") {
     ensureWorkspaceSeeded(templatesDir, workspaceDir);
@@ -203,6 +221,7 @@ async function main(): Promise<void> {
       createRoutinesModule(workspaceDir, { timeZone }),
       createMcpModule(workspaceDir, {
         configPath: process.env.MCP_CONFIG_PATH?.trim() || undefined,
+        secrets,
       }),
     );
   }
@@ -253,6 +272,7 @@ async function main(): Promise<void> {
     console.log(`Invite URI: ${qr}`);
 
     const shutdown = async () => {
+      secrets.stop();
       await acpBridge.close();
       await dc.close();
       process.exit(0);
@@ -261,6 +281,34 @@ async function main(): Promise<void> {
     process.once("SIGTERM", () => void shutdown());
     return;
   }
+
+  const screens = new ScreenManager();
+  screens.attachSink({
+    sendSnapshot: (chatId, msgId, snapshot, isOpening) =>
+      dc.sendScreenUpdate(chatId, msgId, snapshot, isOpening),
+    sendRealtimeData: (msgId, frame) => dc.sendScreenRealtimeData(msgId, frame),
+  });
+  screens.startSweeper();
+
+  const forms = new FormManager({
+    sink: {
+      sendSnapshot: (chatId, msgId, snapshot, isOpening) =>
+        dc.sendFormUpdate(chatId, msgId, snapshot, isOpening),
+    },
+  });
+  forms.startSweeper();
+
+  const remoteShellEnabled = process.env.MINAI_ALLOW_TERMINAL_CONTROL === "1";
+  const terminals = new TerminalManager({
+    adapter: new TmuxTerminalAdapter(),
+    sink: {
+      sendSnapshot: (chatId, msgId, snapshot, isOpening) =>
+        dc.sendTerminalUpdate(chatId, msgId, snapshot, isOpening),
+      sendRealtimeData: (msgId, frame) => dc.sendTerminalRealtimeData(msgId, frame),
+    },
+    isControlAllowed: () => remoteShellEnabled,
+  });
+  terminals.startSweeper();
 
   const agent = await AskBotAgent.open({
     sqlitePath: join(dataDir, "bot.sqlite"),
@@ -288,6 +336,10 @@ async function main(): Promise<void> {
     speech,
     defaultVoiceReplyMode,
     imageProcessor,
+    secrets,
+    screens,
+    forms,
+    terminals,
   });
   getVoiceReplyMode = () => agent.getVoiceReplyMode();
 
@@ -300,9 +352,16 @@ async function main(): Promise<void> {
       onWebxdcUpdate: async (u) => {
         await agent.handleWebxdcUpdate(u.chatId, u.msgId, u.serial, u.payload);
       },
+      onWebxdcRealtimeData: async (msgId, data) => {
+        const handledScreen = await screens.handleRealtimeData(msgId, data);
+        if (!handledScreen) {
+          await terminals.handleRealtimeData(msgId, data);
+        }
+      },
     },
     openCards,
   );
+  await agent.expireOrphanedSecretCards();
   agent.resume();
   await agent.startModules();
 
@@ -312,6 +371,10 @@ async function main(): Promise<void> {
   console.log(`Invite URI: ${qr}`);
 
   const shutdown = async () => {
+    forms.stopSweeper();
+    await terminals.stopAll();
+    screens.stopSweeper();
+    secrets.stop();
     await agent.close();
     await dc.close();
     process.exit(0);

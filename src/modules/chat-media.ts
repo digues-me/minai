@@ -1,11 +1,12 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, extname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { defineExtension, defineTool, section } from "@earendil-works/pi-durable";
 import { bool, obj, opt, str } from "@earendil-works/pi-schema";
 import type { BotMessenger } from "../deltachat.ts";
 import { detectSupportedImageMimeType, MAX_INCOMING_MEDIA_BYTES } from "../media.ts";
+import { isSensitiveLocalPath } from "../secrets.ts";
 import type { BotModule, BotModuleRuntime } from "./types.ts";
 
 const MAX_GIF_BYTES = 6 * 1024 * 1024;
@@ -662,6 +663,9 @@ export function createChatMediaModule(
 
         if (args.path?.trim()) {
           const resolved = resolveLocalFilePath(args.path, workspaceDir);
+          if (isSensitiveLocalPath(resolved, workspaceDir ? dirname(workspaceDir) : undefined)) {
+            throw new Error("Access denied: cannot send sensitive credential or internal state files");
+          }
           if (!existsSync(resolved)) {
             throw new Error(`File not found: ${resolved}`);
           }

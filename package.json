@@ -13,7 +13,7 @@
     "start": "node --env-file-if-exists=.env src/main.ts",
     "login:openai": "node --env-file-if-exists=.env src/login.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/ask.test.ts test/agent.test.ts test/approvals.test.ts test/modules.test.ts test/presence.test.ts test/bot-config.test.ts test/bot-name.test.ts test/mcp.test.ts test/chat-media.test.ts test/media-voice.test.ts test/assistant-task.test.ts test/typography.test.ts test/diagnostics.test.ts test/wire-goldens.test.ts test/organic-execution.test.ts test/acp-client.test.ts test/chat-mcp-server.test.ts test/acp-bridge.test.ts test/acp-scheduler.test.ts",
+    "test": "node --test test/ask.test.ts test/agent.test.ts test/approvals.test.ts test/modules.test.ts test/presence.test.ts test/bot-config.test.ts test/bot-name.test.ts test/mcp.test.ts test/chat-media.test.ts test/media-voice.test.ts test/assistant-task.test.ts test/typography.test.ts test/diagnostics.test.ts test/wire-goldens.test.ts test/organic-execution.test.ts test/acp-client.test.ts test/chat-mcp-server.test.ts test/acp-bridge.test.ts test/acp-scheduler.test.ts test/secrets.test.ts test/form.test.ts test/terminal.test.ts",
     "test:smoke": "node --test test/deltachat-smoke.test.ts"
   },
   "dependencies": {
@@ -24,8 +24,8 @@
     "@earendil-works/pi-durable": "1.12.0",
     "@earendil-works/pi-mcp": "1.12.0",
     "@earendil-works/pi-schema": "1.12.0",
-    "agent-chat-controls": "github:digues-me/agent-chat-controls#v0.4.0",
-    "webxdc-native": "github:digues-me/webxdc-native#v0.4.0"
+    "agent-chat-controls": "github:digues-me/agent-chat-controls#v0.5.0",
+    "webxdc-native": "github:digues-me/webxdc-native#v0.5.0"
   },
   "devDependencies": {
     "@types/node": "22.15.3",

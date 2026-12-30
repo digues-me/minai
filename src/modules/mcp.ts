@@ -18,6 +18,7 @@ import { arr, bool, lit, map, num, obj, opt, str, union, unknown, type Static } 
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { SecretManager } from "../secrets.ts";
 import { MAX_APPROVAL_KEY_LEN } from "../approvals.ts";
 import { formatApprovalArgs } from "../ask.ts";
 import { detectSupportedImageMimeType, MAX_INCOMING_MEDIA_BYTES, pruneInboxDir } from "../media.ts";
@@ -65,6 +66,8 @@ export interface McpModuleOptions {
   readonly clientVersion?: string;
   /** Whether to connect enabled servers automatically on module start (default: true). */
   readonly connectOnStart?: boolean;
+  /** Optional in-process SecretManager for resolving `{{secret:name.field}}` in MCP env/headers. */
+  readonly secrets?: SecretManager;
 }
 
 export type ResolvedMcpServerConfig =
@@ -108,25 +111,34 @@ function interpolateString(
   });
 }
 
-function interpolateRecord(
+async function interpolateRecordWithSecrets(
   record: Readonly<Record<string, string>> | undefined,
   env: Readonly<Record<string, string | undefined>>,
   allowedPrefixes: readonly string[],
-): Record<string, string> | undefined {
+  secrets: SecretManager | undefined,
+  sinkHost?: string,
+): Promise<Record<string, string> | undefined> {
   if (!record) return undefined;
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(record)) {
-    out[k] = interpolateString(v, env, allowedPrefixes);
+    const envInterpolated = interpolateString(v, env, allowedPrefixes);
+    out[k] = secrets
+      ? await secrets.interpolateForSink(envInterpolated, { sink: "mcp", host: sinkHost })
+      : envInterpolated;
   }
   return out;
 }
 
-function resolveTransportConfig(
+async function resolveTransportConfig(
   validated: ResolvedMcpServerConfig,
   env: Readonly<Record<string, string | undefined>>,
   allowedPrefixes: readonly string[],
-): ResolvedMcpServerConfig {
+  secrets?: SecretManager,
+): Promise<ResolvedMcpServerConfig> {
   if (validated.kind === "stdio") {
+    const resolvedEnv = validated.config.env
+      ? await interpolateRecordWithSecrets(validated.config.env, env, allowedPrefixes, secrets)
+      : undefined;
     return {
       kind: "stdio",
       config: {
@@ -142,20 +154,20 @@ function resolveTransportConfig(
         ...(validated.config.cwd
           ? { cwd: interpolateString(validated.config.cwd, env, allowedPrefixes) }
           : {}),
-        ...(validated.config.env
-          ? { env: interpolateRecord(validated.config.env, env, allowedPrefixes) }
-          : {}),
+        ...(resolvedEnv ? { env: resolvedEnv } : {}),
       },
     };
   }
+  const url = interpolateString(validated.config.url, env, allowedPrefixes);
+  const resolvedHeaders = validated.config.headers
+    ? await interpolateRecordWithSecrets(validated.config.headers, env, allowedPrefixes, secrets, url)
+    : undefined;
   return {
     kind: "http",
     config: {
       ...validated.config,
-      url: interpolateString(validated.config.url, env, allowedPrefixes),
-      ...(validated.config.headers
-        ? { headers: interpolateRecord(validated.config.headers, env, allowedPrefixes) }
-        : {}),
+      url,
+      ...(resolvedHeaders ? { headers: resolvedHeaders } : {}),
     },
   };
 }
@@ -394,6 +406,7 @@ class McpManager {
   readonly #createTransport?: (name: string, resolved: ResolvedMcpServerConfig) => McpTransport;
   readonly #clientName: string;
   readonly #clientVersion: string;
+  readonly #secrets?: SecretManager;
   readonly #servers = new Map<string, ManagedServer>();
   #closed = false;
 
@@ -404,6 +417,7 @@ class McpManager {
     this.#createTransport = opts.createTransport;
     this.#clientName = opts.clientName ?? "minai";
     this.#clientVersion = opts.clientVersion ?? "0.1.0";
+    this.#secrets = opts.secrets;
     this.loadFromDiskSafe();
   }
 
@@ -552,10 +566,11 @@ class McpManager {
       this.#closed || this.#servers.get(name) !== server || server.generation !== gen;
 
     const connectPromise = (async () => {
-      const resolved = resolveTransportConfig(
+      const resolved = await resolveTransportConfig(
         server.validated!,
         this.#env,
         this.#allowedEnvPrefixes,
+        this.#secrets,
       );
       const transport = this.#buildTransport(name, resolved);
       // pi-mcp config schema defines `timeout` in seconds.
