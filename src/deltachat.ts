@@ -32,6 +32,7 @@ import {
   getBotConfigXdcBuffer,
   type BotConfigSnapshot,
 } from "./bot-config.ts";
+import { PeerCapabilitiesCache } from "./capabilities.ts";
 import type { FormSnapshot, SecretSnapshot } from "agent-chat-controls";
 import {
   buildFormEnvelope,
@@ -249,7 +250,16 @@ export class DeltaChatTransport implements BotMessenger {
   #realtimeSeq = 0;
   readonly #lastAdvertisedAtByMsgId = new Map<number, number>();
   readonly #advertisedTaskMsgIds = new Set<number>();
+  readonly #peerCapabilities = new PeerCapabilitiesCache();
   static readonly #REALTIME_ADVERTISE_TTL_MS = 60_000;
+
+  getPeerCapabilities(chatId: number): Record<string, number[]> {
+    return this.#peerCapabilities.getControls(chatId);
+  }
+
+  peerSupportsControl(chatId: number, type: string, version: number): boolean {
+    return this.#peerCapabilities.supports(chatId, type, version);
+  }
 
   #needsRealtimeAdvertise(msgId: number): boolean {
     const last = this.#lastAdvertisedAtByMsgId.get(msgId);
@@ -422,8 +432,15 @@ export class DeltaChatTransport implements BotMessenger {
       this.#enqueueWebxdcEvent(ev.msgId, ev.statusUpdateSerial, handlers);
     });
     events.on("WebxdcRealtimeData", (ev) => {
+      const bytes = new Uint8Array(ev.data);
+      for (const [chatId, anchorMsgId] of this.#realtimeAnchorByChat) {
+        if (anchorMsgId === ev.msgId) {
+          this.#peerCapabilities.ingestRealtimeFrame(chatId, bytes);
+          break;
+        }
+      }
       if (!handlers.onWebxdcRealtimeData) return;
-      void handlers.onWebxdcRealtimeData(ev.msgId, new Uint8Array(ev.data)).catch(() => {});
+      void handlers.onWebxdcRealtimeData(ev.msgId, bytes).catch(() => {});
     });
     events.on("WebxdcRealtimeAdvertisementReceived", (ev) => {
       const taskFrame = this.#lastTaskTickFrameByMsgId.get(ev.msgId);
