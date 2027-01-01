@@ -114,7 +114,11 @@ import {
   type RoutineRuntimeState,
   type SchedulesState,
 } from "./modules/routines.ts";
-import type { BotMessenger, IncomingMessage } from "./deltachat.ts";
+import type {
+  BotMessenger,
+  IncomingMessage,
+  PendingGroupGuest,
+} from "./deltachat.ts";
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
 import {
   buildImageMarker,
@@ -210,6 +214,18 @@ export type BotState = {
   chatByConversation: Record<string, number>;
   cards: Record<string, StoredCard>;
   cardByMsgId: Record<string, string>;
+  guestApprovalCards?: Record<
+    string,
+    {
+      msgId: number;
+      chatId: number;
+      guestChatId: number;
+      guestAddr: string;
+      guestName: string;
+      guestChatName: string;
+      snapshot: AskSnapshot;
+    }
+  >;
   secretCards?: Record<string, { cardId: string; chatId: number; msgId: number; snapshot: SecretSnapshot }>;
   configCardsByMsgId: Record<string, StoredConfigCard>;
   tasksById?: Record<string, StoredBackgroundTask>;
@@ -1518,6 +1534,7 @@ export class AskBotAgent {
   readonly #primaryChatId?: number;
   readonly #speech?: SpeechClient;
   readonly #defaultVoiceReplyMode: VoiceReplyMode;
+  readonly #lastSenderRoleByChat: Map<number, "owner" | "guest">;
   readonly #mediaBurstMs: number;
   readonly #setSharedVoiceMode: (mode: VoiceReplyMode) => void;
   readonly #getSharedVoiceMode: () => VoiceReplyMode;
@@ -1559,6 +1576,7 @@ export class AskBotAgent {
     extraSlashCommands: readonly BotConfigCommand[] = [],
     speech?: SpeechClient,
     defaultVoiceReplyMode: VoiceReplyMode = "off",
+    lastSenderRoleByChat: Map<number, "owner" | "guest"> = new Map(),
     mediaBurstMs = 1500,
     getSharedVoiceMode: () => VoiceReplyMode = () => defaultVoiceReplyMode,
     setSharedVoiceMode: (mode: VoiceReplyMode) => void = () => {},
@@ -1597,6 +1615,7 @@ export class AskBotAgent {
     this.#extraSlashCommands = extraSlashCommands;
     this.#speech = speech;
     this.#defaultVoiceReplyMode = defaultVoiceReplyMode;
+    this.#lastSenderRoleByChat = lastSenderRoleByChat;
     this.#mediaBurstMs = mediaBurstMs;
     this.#getSharedVoiceMode = getSharedVoiceMode;
     this.#setSharedVoiceMode = setSharedVoiceMode;
@@ -1949,6 +1968,7 @@ export class AskBotAgent {
         narratorModel: options.narratorModel ?? { provider: "openai", modelId: "gpt-6-luna" },
       });
 
+    const lastSenderRoleByChat = new Map<number, "owner" | "guest">();
     const narratorThrottleByTask = new Map<string, number>();
     const narratorLastCategoryByTask = new Map<string, string>();
     const narratorLastTickSentAtByTask = new Map<string, number>();
@@ -4138,6 +4158,16 @@ export class AskBotAgent {
               return { key: `tool:${call.name}`, label: friendlyToolLabel(call.name) };
             };
             const approvalScope = resolveApprovalScope();
+            const isGuestTurn =
+              activeChatId !== undefined && lastSenderRoleByChat.get(activeChatId) === "guest";
+            if (
+              isGuestTurn &&
+              (AUTOMATED_BLOCKED_TOOL_NAMES.has(call.name) || (policy?.risk ?? "confirm") === "owner")
+            ) {
+              return {
+                block: `Tool "${call.name}" is restricted to the bot owner and cannot be run on a guest turn.`,
+              };
+            }
             const computeRisk = (): "read" | "confirm" => {
               let resolved: ToolRisk = policy?.risk ?? "confirm";
               if (policy?.resolveRisk) {
@@ -4148,6 +4178,7 @@ export class AskBotAgent {
                 }
               }
               if (resolved === "read") return "read";
+              if (isGuestTurn) return "confirm";
               if (resolved === "owner") return isInteractiveConv ? "read" : "confirm";
               if (isInteractiveConv && approvalScope && approvals.has(approvalScope.key)) return "read";
               return "confirm";
@@ -4572,6 +4603,7 @@ export class AskBotAgent {
       options.slashCommands ?? [],
       options.speech,
       defaultVoiceReplyMode,
+      lastSenderRoleByChat,
       options.mediaBurstMs ?? 1500,
       () => sharedVoiceReplyMode,
       (mode) => {
@@ -4752,6 +4784,50 @@ export class AskBotAgent {
       }
     }
     return undefined;
+  }
+
+  async handlePendingGroupGuest(
+    guest: PendingGroupGuest,
+    context: Context = BACKGROUND_CONTEXT,
+  ): Promise<boolean> {
+    const primaryId = await this.#resolveDefaultChatId(context);
+    if (primaryId === undefined) return false;
+    const state = await this.#harness.snapshot(BotStateDoc, context);
+    const alreadyOpen = Object.values(state?.guestApprovalCards ?? {}).some(
+      (c) => c.guestChatId === guest.chatId && c.guestAddr === guest.guestAddr,
+    );
+    if (alreadyOpen) return true;
+
+    const cardId = `guest-${guest.chatId}-${Date.now().toString(36)}`;
+    const openSnap: AskSnapshot = {
+      v: 1,
+      seq: 1,
+      kind: "question",
+      state: "open",
+      title: `Nou membre a ${guest.chatName}`,
+      prompt: `${guest.guestName} (${guest.guestAddr}) ha entrat al canal "${guest.chatName}". Vols que també li faci cas?`,
+      selection: "single",
+      options: [
+        { id: "allow_chat", label: `Permetre a ${guest.chatName}`, style: "primary" },
+        { id: "allow_always", label: "Permetre a tots els canals", style: "default" },
+        { id: "ignore", label: "Ignorar", style: "destructive" },
+      ],
+    };
+    const msgId = await this.#messenger.sendAskCard(primaryId, cardId, openSnap);
+    await this.#harness.commit(async (tx) => {
+      const doc = await tx.doc(BotStateDoc);
+      if (!doc.guestApprovalCards) doc.guestApprovalCards = {};
+      doc.guestApprovalCards[String(msgId)] = {
+        msgId,
+        chatId: primaryId,
+        guestChatId: guest.chatId,
+        guestAddr: guest.guestAddr,
+        guestName: guest.guestName,
+        guestChatName: guest.chatName,
+        snapshot: openSnap,
+      };
+    }, context);
+    return true;
   }
 
   async handleChatRevoked(
@@ -5094,6 +5170,13 @@ export class AskBotAgent {
         lastSerial: state.lastSerialByMsgId[String(task.msgId)] ?? 0,
       });
     }
+    for (const guest of Object.values(state.guestApprovalCards ?? {})) {
+      out.push({
+        msgId: guest.msgId,
+        chatId: guest.chatId,
+        lastSerial: state.lastSerialByMsgId[String(guest.msgId)] ?? 0,
+      });
+    }
     return out;
   }
 
@@ -5413,6 +5496,9 @@ export class AskBotAgent {
       }
     }
 
+    const senderRole: "owner" | "guest" = msg.senderRole === "guest" ? "guest" : "owner";
+    this.#lastSenderRoleByChat.set(msg.chatId, senderRole);
+
     const isSlashCommand = !msg.media && msg.text.trim().startsWith("/");
     const isPlainText =
       isSlashCommand ||
@@ -5423,7 +5509,15 @@ export class AskBotAgent {
         msg.viewType === "Text");
     if (isPlainText) {
       await this.#flushPendingImageBurst(msg.chatId);
-      await this.handleIncomingText(msg.chatId, msg.msgId, msg.text, context);
+      if (senderRole === "guest" && isSlashCommand && msg.text.trim().toLowerCase() !== "/status") {
+        await this.#messenger.sendText(msg.chatId, "Aquesta comanda només la pot executar el propietari del bot.");
+        return;
+      }
+      const deliveredText =
+        senderRole === "guest" && !isSlashCommand
+          ? `[Missatge d'invitat: ${msg.senderAddr}]\n${msg.text}`
+          : msg.text;
+      await this.handleIncomingText(msg.chatId, msg.msgId, deliveredText, context);
       return;
     }
 
@@ -6131,6 +6225,47 @@ export class AskBotAgent {
     payload: unknown,
     context: Context = BACKGROUND_CONTEXT,
   ): Promise<"delivered" | "ignored" | "duplicate" | "closed"> {
+    const guestState = await this.#harness.snapshot(BotStateDoc, context);
+    const guestCard = guestState?.guestApprovalCards?.[String(msgId)];
+    if (guestCard && guestCard.chatId === chatId) {
+      const parsed = parseIncomingAction(payload, guestCard.snapshot);
+      if (!parsed || parsed.action !== "answer" || !parsed.options || parsed.options.length === 0) {
+        return "ignored";
+      }
+      const choice = parsed.options[0];
+      if (choice !== "allow_chat" && choice !== "allow_always" && choice !== "ignore") {
+        return "ignored";
+      }
+      if (choice === "allow_chat") {
+        await this.#messenger.approveGroupGuest?.(guestCard.guestChatId, guestCard.guestAddr, "chat");
+      } else if (choice === "allow_always") {
+        await this.#messenger.approveGroupGuest?.(guestCard.guestChatId, guestCard.guestAddr, "global");
+      } else {
+        await this.#messenger.ignoreGroupGuest?.(guestCard.guestChatId, guestCard.guestAddr);
+      }
+      const terminal: AskSnapshot = {
+        ...guestCard.snapshot,
+        seq: guestCard.snapshot.seq + 1,
+        state: "answered",
+        answer: { options: [choice] },
+      };
+      await this.#messenger.sendAskUpdate(chatId, msgId, terminal, false).catch(() => {});
+      await this.#harness.commit(async (tx) => {
+        const doc = await tx.doc(BotStateDoc);
+        if (doc.guestApprovalCards) delete doc.guestApprovalCards[String(msgId)];
+      }, context);
+      if (choice === "allow_chat") {
+        await this.#messenger
+          .sendText(chatId, `Fet: a partir d'ara també faré cas a ${guestCard.guestName} a "${guestCard.guestChatName}".`)
+          .catch(() => {});
+      } else if (choice === "allow_always") {
+        await this.#messenger
+          .sendText(chatId, `Fet: a partir d'ara també faré cas a ${guestCard.guestName} a tots els teus canals.`)
+          .catch(() => {});
+      }
+      return "delivered";
+    }
+
     if (this.#forms) {
       const handled = await this.#forms.handleClientAction(chatId, msgId, payload);
       if (handled) return "delivered";

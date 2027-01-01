@@ -65,6 +65,7 @@ export interface IncomingMessage {
   readonly chatId: number;
   readonly msgId: number;
   readonly senderAddr: string;
+  readonly senderRole?: "owner" | "guest";
   readonly text: string;
   readonly viewType: T.Viewtype;
   readonly chatKind?: "single" | "topic";
@@ -136,6 +137,8 @@ export interface BotMessenger {
   getChatOwnerAddr?(chatId: number): Promise<string | null>;
   getChatOwnerContactId?(chatId: number): Promise<number | null>;
   getChatName?(chatId: number): Promise<string | null>;
+  approveGroupGuest?(chatId: number, guestAddr: string, scope: "chat" | "global"): Promise<void>;
+  ignoreGroupGuest?(chatId: number, guestAddr: string): Promise<void>;
 }
 
 export interface DeltaChatConfig {
@@ -148,12 +151,21 @@ export interface DeltaChatConfig {
   readonly allowedContacts: ReadonlySet<string>;
 }
 
+export interface PendingGroupGuest {
+  readonly chatId: number;
+  readonly chatName: string;
+  readonly guestContactId: number;
+  readonly guestAddr: string;
+  readonly guestName: string;
+}
+
 export interface DeltaChatHandlers {
   onTextMessage?(msg: IncomingTextMessage): Promise<void>;
   onMessage?(msg: IncomingMessage): Promise<void>;
   onWebxdcUpdate(update: IncomingWebxdcUpdate): Promise<void>;
   onWebxdcRealtimeData?(msgId: number, data: Uint8Array): Promise<void>;
   onChatRevoked?(chatId: number, chatName?: string, reason?: "outsider" | "left"): Promise<void>;
+  onPendingGroupGuest?(guest: PendingGroupGuest): Promise<boolean | void>;
 }
 
 export class UnauthorizedChatError extends Error {
@@ -170,6 +182,9 @@ export interface AuthorizedChatInfo {
   readonly contactId: number;
   readonly addr: string;
   readonly chatName: string;
+  readonly ownerContactIds: readonly number[];
+  readonly approvedGuestContactIds: readonly number[];
+  readonly pendingGuestContactIds: readonly number[];
 }
 
 export type ChatMembershipSnapshot = Pick<
@@ -181,38 +196,43 @@ export type ChatMembershipSnapshot = Pick<
 
 /**
  * Pure authorization evaluator for Delta Chat rooms.
- * Accepts either:
+ * Accepts:
  * - A 1:1 `Single` chat with one allowlisted peer, or
- * - A private 2-member `Group` containing strictly `SELF` + one allowlisted peer,
- *   where no outsider has ever been a member (`pastContactIds` all allowlisted).
+ * - A `Group` where `SELF` and at least one allowlisted owner are members.
+ *   Additional members are classified as `approvedGuestContactIds` (explicitly
+ *   approved by the owner) or `pendingGuestContactIds` (ignored until approved).
  */
 export function evaluateChatMembership(
   chat: ChatMembershipSnapshot,
   addrOf: (contactId: number) => string | undefined,
   allowedContacts: ReadonlySet<string>,
+  approvedGuests: ReadonlySet<string> = new Set(),
 ): AuthorizedChatInfo | null {
   if (chat.isContactRequest || chat.isDeviceChat || chat.isSelfTalk) {
     return null;
   }
 
-  const normalizedAllowed = (id: number): string | null => {
+  const normalizeAddr = (id: number): string | null => {
     const raw = addrOf(id);
     if (!raw) return null;
     const norm = raw.trim().toLowerCase();
-    return allowedContacts.has(norm) ? norm : null;
+    return norm || null;
   };
 
   if (chat.chatType === "Single") {
     const peers = Array.from(new Set(chat.contactIds)).filter((id) => id !== C.DC_CONTACT_ID_SELF);
     if (peers.length !== 1) return null;
     const peerId = peers[0]!;
-    const addr = normalizedAllowed(peerId);
-    if (!addr) return null;
+    const addr = normalizeAddr(peerId);
+    if (!addr || !allowedContacts.has(addr)) return null;
     return {
       kind: "single",
       contactId: peerId,
       addr,
       chatName: (chat.name ?? "").trim(),
+      ownerContactIds: [peerId],
+      approvedGuestContactIds: [],
+      pendingGuestContactIds: [],
     };
   }
 
@@ -221,22 +241,35 @@ export function evaluateChatMembership(
     const distinctIds = Array.from(new Set(chat.contactIds));
     if (!distinctIds.includes(C.DC_CONTACT_ID_SELF)) return null;
     const peers = distinctIds.filter((id) => id !== C.DC_CONTACT_ID_SELF);
-    if (peers.length !== 1) return null;
-    const peerId = peers[0]!;
-    const addr = normalizedAllowed(peerId);
-    if (!addr) return null;
 
-    // Permanent quarantine if any non-allowlisted outsider was ever in this group.
-    for (const pastId of chat.pastContactIds ?? []) {
-      if (pastId === C.DC_CONTACT_ID_SELF) continue;
-      if (!normalizedAllowed(pastId)) return null;
+    const ownerContactIds: number[] = [];
+    const approvedGuestContactIds: number[] = [];
+    const pendingGuestContactIds: number[] = [];
+    let primaryOwnerAddr = "";
+
+    for (const peerId of peers) {
+      const addr = normalizeAddr(peerId);
+      if (addr && allowedContacts.has(addr)) {
+        ownerContactIds.push(peerId);
+        if (!primaryOwnerAddr) primaryOwnerAddr = addr;
+      } else if (addr && approvedGuests.has(addr)) {
+        approvedGuestContactIds.push(peerId);
+      } else {
+        pendingGuestContactIds.push(peerId);
+      }
     }
+
+    // Must contain at least one allowlisted owner (strangers can never create a group with the bot alone).
+    if (ownerContactIds.length === 0) return null;
 
     return {
       kind: "topic",
-      contactId: peerId,
-      addr,
+      contactId: ownerContactIds[0]!,
+      addr: primaryOwnerAddr,
       chatName: (chat.name ?? "").trim(),
+      ownerContactIds,
+      approvedGuestContactIds,
+      pendingGuestContactIds,
     };
   }
 
@@ -482,6 +515,10 @@ export class DeltaChatTransport implements BotMessenger {
   readonly #chatQueue = new Map<number, Promise<void>>();
   readonly #knownAuthorizedChats = new Map<number, AuthorizedChatInfo>();
   readonly #revokedChats = new Set<number>();
+  readonly #globalGuests = new Set<string>();
+  readonly #chatGuests = new Map<number, Set<string>>();
+  readonly #ignoredGuests = new Map<number, Set<string>>();
+  readonly #promptedGuests = new Set<string>();
   readonly #anchorStatePath: string;
   readonly #cachedAvatarPackPath: string;
   readonly #draftSendQueues = new Map<number, Promise<void>>();
@@ -510,6 +547,9 @@ export class DeltaChatTransport implements BotMessenger {
         avatarSentChats?: number[];
         avatarRevByChat?: Record<string, number>;
         revokedChats?: number[];
+        globalGuests?: string[];
+        chatGuests?: Record<string, string[]>;
+        ignoredGuests?: Record<string, string[]>;
       };
       if (raw.accountId !== undefined && raw.accountId !== this.#accountId) {
         return;
@@ -517,6 +557,33 @@ export class DeltaChatTransport implements BotMessenger {
       if (Array.isArray(raw.revokedChats)) {
         for (const id of raw.revokedChats) {
           if (Number.isInteger(id) && id > 0) this.#revokedChats.add(id);
+        }
+      }
+      if (Array.isArray(raw.globalGuests)) {
+        for (const addr of raw.globalGuests) {
+          if (typeof addr === "string" && addr.trim()) this.#globalGuests.add(addr.trim().toLowerCase());
+        }
+      }
+      if (raw.chatGuests && typeof raw.chatGuests === "object") {
+        for (const [k, list] of Object.entries(raw.chatGuests)) {
+          const cid = Number(k);
+          if (!Number.isInteger(cid) || !Array.isArray(list)) continue;
+          const set = new Set<string>();
+          for (const addr of list) {
+            if (typeof addr === "string" && addr.trim()) set.add(addr.trim().toLowerCase());
+          }
+          if (set.size > 0) this.#chatGuests.set(cid, set);
+        }
+      }
+      if (raw.ignoredGuests && typeof raw.ignoredGuests === "object") {
+        for (const [k, list] of Object.entries(raw.ignoredGuests)) {
+          const cid = Number(k);
+          if (!Number.isInteger(cid) || !Array.isArray(list)) continue;
+          const set = new Set<string>();
+          for (const addr of list) {
+            if (typeof addr === "string" && addr.trim()) set.add(addr.trim().toLowerCase());
+          }
+          if (set.size > 0) this.#ignoredGuests.set(cid, set);
         }
       }
       if (raw.anchors && typeof raw.anchors === "object") {
@@ -555,6 +622,14 @@ export class DeltaChatTransport implements BotMessenger {
       for (const [chatId, rev] of this.#avatarRevByChat) {
         avatarRevByChat[String(chatId)] = rev;
       }
+      const chatGuests: Record<string, string[]> = {};
+      for (const [cid, set] of this.#chatGuests) {
+        chatGuests[String(cid)] = Array.from(set);
+      }
+      const ignoredGuests: Record<string, string[]> = {};
+      for (const [cid, set] of this.#ignoredGuests) {
+        ignoredGuests[String(cid)] = Array.from(set);
+      }
       const tmp = `${this.#anchorStatePath}.tmp`;
       writeFileSync(
         tmp,
@@ -565,6 +640,9 @@ export class DeltaChatTransport implements BotMessenger {
             avatarSentChats: Array.from(this.#avatarSentChats),
             avatarRevByChat,
             revokedChats: Array.from(this.#revokedChats),
+            globalGuests: Array.from(this.#globalGuests),
+            chatGuests,
+            ignoredGuests,
           },
           null,
           2,
@@ -678,8 +756,13 @@ export class DeltaChatTransport implements BotMessenger {
 
     // Re-read status updates for all open cards BEFORE processing fresh text messages
     // and before resuming pi-durable, so offline answers are not cancelled by later texts.
+    // Only accept WebXDC updates from 1:1 DMs or strictly 2-member owner-only groups.
     for (const card of openCards) {
-      if (!(await this.#authorizeChat(card.chatId))) continue;
+      const auth = await this.#authorizeChat(card.chatId);
+      if (!auth) continue;
+      if (auth.kind === "topic" && (auth.approvedGuestContactIds.length > 0 || auth.pendingGuestContactIds.length > 0)) {
+        continue;
+      }
       const updates = await this.fetchWebxdcUpdates(card.msgId, card.lastSerial);
       for (const update of updates) {
         await handlers.onWebxdcUpdate({
@@ -861,6 +944,51 @@ export class DeltaChatTransport implements BotMessenger {
     } catch {
       return null;
     }
+  }
+
+  async approveGroupGuest(
+    chatId: number,
+    guestAddr: string,
+    scope: "chat" | "global",
+  ): Promise<void> {
+    const norm = guestAddr.trim().toLowerCase();
+    if (!norm) return;
+    if (scope === "global") {
+      this.#globalGuests.add(norm);
+    } else {
+      let set = this.#chatGuests.get(chatId);
+      if (!set) {
+        set = new Set();
+        this.#chatGuests.set(chatId, set);
+      }
+      set.add(norm);
+    }
+    this.#ignoredGuests.get(chatId)?.delete(norm);
+    this.#promptedGuests.delete(`${chatId}:${norm}`);
+    this.#revokedChats.delete(chatId);
+    this.#persistAnchors();
+  }
+
+  async ignoreGroupGuest(chatId: number, guestAddr: string): Promise<void> {
+    const norm = guestAddr.trim().toLowerCase();
+    if (!norm) return;
+    let set = this.#ignoredGuests.get(chatId);
+    if (!set) {
+      set = new Set();
+      this.#ignoredGuests.set(chatId, set);
+    }
+    set.add(norm);
+    this.#chatGuests.get(chatId)?.delete(norm);
+    this.#promptedGuests.delete(`${chatId}:${norm}`);
+    this.#persistAnchors();
+  }
+
+  #approvedGuestsForChat(chatId: number): ReadonlySet<string> {
+    const perChat = this.#chatGuests.get(chatId);
+    if (!perChat || perChat.size === 0) return this.#globalGuests;
+    const merged = new Set<string>(this.#globalGuests);
+    for (const addr of perChat) merged.add(addr);
+    return merged;
   }
 
   async #sendBundledCard(
@@ -1461,13 +1589,55 @@ export class DeltaChatTransport implements BotMessenger {
       chat,
       (id) => addrMap.get(id),
       this.#config.allowedContacts,
+      this.#approvedGuestsForChat(chatId),
     );
     if (!result) return null;
-    if (senderContactId !== undefined && senderContactId !== result.contactId) {
-      return null;
+    if (senderContactId !== undefined) {
+      const isOwner = result.ownerContactIds.includes(senderContactId);
+      const isGuest = result.approvedGuestContactIds.includes(senderContactId);
+      if (!isOwner && !isGuest) return null;
     }
     this.#knownAuthorizedChats.set(chatId, result);
     return result;
+  }
+
+  async #notifyPendingGuests(
+    chatId: number,
+    chatName: string,
+    pendingIds: readonly number[],
+    handlers: DeltaChatHandlers,
+  ): Promise<void> {
+    if (!handlers.onPendingGroupGuest || pendingIds.length === 0) return;
+    const ignored = this.#ignoredGuests.get(chatId);
+    for (const contactId of pendingIds) {
+      let addr = "";
+      let displayName = "";
+      try {
+        const contact = await this.#dc.rpc.getContact(this.#accountId, contactId);
+        addr = contact.address.trim().toLowerCase();
+        displayName = contact.displayName?.trim() || addr;
+      } catch {
+        continue;
+      }
+      if (!addr || ignored?.has(addr)) continue;
+      const key = `${chatId}:${addr}`;
+      if (this.#promptedGuests.has(key)) continue;
+      this.#promptedGuests.add(key);
+      try {
+        const sent = await handlers.onPendingGroupGuest({
+          chatId,
+          chatName: chatName || `Canal #${chatId}`,
+          guestContactId: contactId,
+          guestAddr: addr,
+          guestName: displayName,
+        });
+        if (sent === false) {
+          this.#promptedGuests.delete(key);
+        }
+      } catch {
+        this.#promptedGuests.delete(key);
+      }
+    }
   }
 
   async #assertSendable(chatId: number): Promise<AuthorizedChatInfo> {
@@ -1515,24 +1685,17 @@ export class DeltaChatTransport implements BotMessenger {
       chat,
       (id) => addrMap.get(id),
       this.#config.allowedContacts,
+      this.#approvedGuestsForChat(chatId),
     );
-    if (current) return;
-
-    // Only treat as an outsider intrusion when an unauthorized contact is present (or in pastContactIds),
-    // not when the owner or bot simply left the group.
-    const peers = chat.contactIds.filter((id) => id !== C.DC_CONTACT_ID_SELF);
-    const allIds = [...peers, ...(chat.pastContactIds ?? []).filter((id) => id !== C.DC_CONTACT_ID_SELF)];
-    const hasOutsider =
-      peers.length > 1 ||
-      allIds.some((id) => {
-        const addr = addrMap.get(id)?.trim().toLowerCase();
-        return !addr || !this.#config.allowedContacts.has(addr);
-      });
-    const reason: "outsider" | "left" = hasOutsider ? "outsider" : "left";
-
-    if (reason === "outsider") {
-      this.#revokedChats.add(chatId);
+    if (current) {
+      this.#knownAuthorizedChats.set(chatId, current);
+      if (current.pendingGuestContactIds.length > 0) {
+        await this.#notifyPendingGuests(chatId, current.chatName, current.pendingGuestContactIds, handlers);
+      }
+      return;
     }
+
+    // Owner or bot left the group; stop responding there.
     this.#knownAuthorizedChats.delete(chatId);
     this.#stopPresenceTimers(chatId);
     this.#activePresenceByChat.delete(chatId);
@@ -1543,7 +1706,7 @@ export class DeltaChatTransport implements BotMessenger {
     }
     this.#persistAnchors();
     if (handlers.onChatRevoked) {
-      await handlers.onChatRevoked(chatId, prev.chatName || undefined, reason).catch(() => {});
+      await handlers.onChatRevoked(chatId, prev.chatName || undefined, "left").catch(() => {});
     }
   }
 
@@ -1651,9 +1814,29 @@ export class DeltaChatTransport implements BotMessenger {
     handlers: DeltaChatHandlers,
   ): Promise<void> {
     if (msg.isInfo || msg.fromId === C.DC_CONTACT_ID_SELF) return;
-    const auth = await this.#authorizeChat(msg.chatId, msg.fromId);
-    if (!auth) return;
-    const senderAddr = auth.addr;
+    const chatAuth = await this.#authorizeChat(msg.chatId);
+    if (!chatAuth) return;
+    if (chatAuth.pendingGuestContactIds.length > 0) {
+      await this.#notifyPendingGuests(msg.chatId, chatAuth.chatName, chatAuth.pendingGuestContactIds, handlers);
+    }
+    const isOwner = chatAuth.ownerContactIds.includes(msg.fromId);
+    const isApprovedGuest = chatAuth.approvedGuestContactIds.includes(msg.fromId);
+    if (!isOwner && !isApprovedGuest) {
+      // Mark pending/ignored guest messages as seen so they don't replay on restart after later approval.
+      await this.#dc.rpc.markseenMsgs(this.#accountId, [msg.id]).catch(() => {});
+      return;
+    }
+    let senderAddr = chatAuth.addr;
+    if (!isOwner) {
+      try {
+        const c = await this.#dc.rpc.getContact(this.#accountId, msg.fromId);
+        senderAddr = c.address.trim().toLowerCase();
+      } catch {
+        return;
+      }
+    }
+    const senderRole: "owner" | "guest" = isOwner ? "owner" : "guest";
+    const auth = chatAuth;
 
     // Webxdc apps (ask cards, presence, config) have their own status-update protocol.
     if (msg.viewType === "Webxdc") return;
@@ -1745,6 +1928,7 @@ export class DeltaChatTransport implements BotMessenger {
         chatId: msg.chatId,
         msgId: msg.id,
         senderAddr,
+        senderRole,
         text,
         viewType: msg.viewType,
         chatKind: auth.kind,
@@ -1794,7 +1978,13 @@ export class DeltaChatTransport implements BotMessenger {
   ): Promise<void> {
     try {
       const msg = await this.#dc.rpc.getMessage(this.#accountId, msgId);
-      if (!(await this.#authorizeChat(msg.chatId))) return;
+      const auth = await this.#authorizeChat(msg.chatId);
+      if (!auth) return;
+      // Never accept WebXDC card updates from groups containing >2 members (guests/pending outsiders
+      // cannot be distinguished by getWebxdcStatusUpdates).
+      if (auth.kind === "topic" && (auth.approvedGuestContactIds.length > 0 || auth.pendingGuestContactIds.length > 0)) {
+        return;
+      }
 
       const updates = await this.fetchWebxdcUpdates(msgId, Math.max(0, serial - 1));
       for (const update of updates) {

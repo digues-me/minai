@@ -437,12 +437,11 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
       const model = faux.getModel();
 
       faux.setResponses([
-        // 1) memory_propose_update must not offer approve_always
+        // 1) memory_propose_update and upsert_routine run directly in interactive owner chat
         fauxAssistantMessage(
           [fauxToolCall("memory_propose_update", { bullet: "Fact", reason: "test" })],
           { stopReason: "toolUse" },
         ),
-        // 2) upsert_routine must not offer approve_always
         fauxAssistantMessage(
           [
             fauxToolCall("upsert_routine", {
@@ -451,6 +450,11 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
               prompt: "Check inbox",
             }),
           ],
+          { stopReason: "toolUse" },
+        ),
+        // 2) delete_routine must not offer approve_always
+        fauxAssistantMessage(
+          [fauxToolCall("delete_routine", { id: "daily-check" })],
           { stopReason: "toolUse" },
         ),
         // 3) configure server v1, always-allow send_msg, then replace server URL -> must ask again

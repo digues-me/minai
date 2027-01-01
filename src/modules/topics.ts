@@ -1,7 +1,7 @@
 import { defineExtension, defineTool, section } from "@earendil-works/pi-durable";
 import { bool, obj, opt, str, type Static } from "@earendil-works/pi-schema";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import type { BotMessenger } from "../deltachat.ts";
 import { isSymlinkPath, readCappedFile } from "./identity.ts";
 import type { BotModule, BotModuleRuntime, TopicSummary } from "./types.ts";
@@ -195,6 +195,15 @@ export function createTopicsModule(
   const byChatId = (chatId: number): TopicDefinition | undefined =>
     listAll().find((t) => t.chatId === chatId);
 
+  const resolveImagePath = (rawPath: string): string => {
+    const clean = rawPath.trim();
+    if (!clean) return clean;
+    if (isAbsolute(clean)) return clean;
+    const inWorkspace = resolve(workspaceDir, clean);
+    if (existsSync(inWorkspace)) return inWorkspace;
+    return resolve(clean);
+  };
+
   const writeTopic = (def: TopicDefinition, commitMsg: string): void => {
     mkdirSync(def.dir, { recursive: true });
     const topicPath = join(def.dir, "TOPIC.md");
@@ -267,10 +276,11 @@ export function createTopicsModule(
         };
       }
 
+      const resolvedImage = args.imagePath?.trim() ? resolveImagePath(args.imagePath) : undefined;
       const chatId = await messenger.createTopicChat(
         name,
         ownerAddr,
-        args.imagePath?.trim() || undefined,
+        resolvedImage,
         ownerContactId,
       );
       const slug = slugifyTopicName(name, new Set(existing.map((t) => t.slug)));
@@ -379,7 +389,7 @@ export function createTopicsModule(
         };
       }
 
-      const nextImagePath = args.imagePath?.trim();
+      const nextImagePath = args.imagePath?.trim() ? resolveImagePath(args.imagePath) : undefined;
       if (nextImagePath && !messenger.setChatImage) {
         return {
           output: [{ type: "text", text: "Changing the topic group photo is not supported by this transport." }],

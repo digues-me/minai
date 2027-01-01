@@ -30,6 +30,8 @@ class FakeTopicMessenger implements BotMessenger {
   readonly createdTopics: Array<{ chatId: number; name: string; ownerAddr: string; imagePath?: string }> = [];
   readonly renamedChats: Array<{ chatId: number; name: string }> = [];
   readonly archivedChats: Array<{ chatId: number; archived: boolean }> = [];
+  readonly approvedGuests: Array<{ chatId: number; guestAddr: string; scope: "chat" | "global" }> = [];
+  readonly ignoredGuests: Array<{ chatId: number; guestAddr: string }> = [];
 
   async sendText(chatId: number, text: string): Promise<number> {
     const msgId = this.#nextMsgId++;
@@ -65,6 +67,14 @@ class FakeTopicMessenger implements BotMessenger {
 
   async getChatOwnerAddr(): Promise<string | null> {
     return "marc@example.org";
+  }
+
+  async approveGroupGuest(chatId: number, guestAddr: string, scope: "chat" | "global"): Promise<void> {
+    this.approvedGuests.push({ chatId, guestAddr, scope });
+  }
+
+  async ignoreGroupGuest(chatId: number, guestAddr: string): Promise<void> {
+    this.ignoredGuests.push({ chatId, guestAddr });
   }
 }
 
@@ -393,6 +403,53 @@ describe("topic channels integration", () => {
       assert.ok(
         messenger.texts.some((m) => m.chatId === 10 && m.text.includes('Algú extern ha entrat a "Casa"')),
       );
+
+      // 7. Pending group guest sends 1 deduplicated approval card to primary DM and approves Marta
+      const sent1 = await agent.handlePendingGroupGuest({
+        chatId: 55,
+        chatName: "Casa",
+        guestContactId: 12,
+        guestAddr: "marta@example.org",
+        guestName: "Marta",
+      });
+      const sent2 = await agent.handlePendingGroupGuest({
+        chatId: 55,
+        chatName: "Casa",
+        guestContactId: 12,
+        guestAddr: "marta@example.org",
+        guestName: "Marta",
+      });
+      assert.equal(sent1, true);
+      assert.equal(sent2, true);
+      assert.equal(messenger.askCards.length, 1);
+      assert.equal(messenger.askCards[0]!.chatId, 10);
+
+      const res = await agent.handleWebxdcUpdate(10, messenger.askCards[0]!.msgId, 1, {
+        v: 1,
+        action: "answer",
+        options: ["allow_chat"],
+      });
+      assert.equal(res, "delivered");
+      assert.deepEqual(messenger.approvedGuests, [
+        { chatId: 55, guestAddr: "marta@example.org", scope: "chat" },
+      ]);
+
+      // 8. Approved guest cannot run owner-only slash commands like /model
+      await agent.handleIncomingMessage({
+        accountId: 1,
+        chatId: 55,
+        msgId: 8,
+        senderAddr: "marta@example.org",
+        senderRole: "guest",
+        text: "/model main",
+        viewType: "Text",
+        chatKind: "topic",
+        chatName: "Casa",
+      });
+      assert.ok(
+        messenger.texts.some((m) => m.chatId === 55 && m.text.includes("només la pot executar el propietari")),
+      );
+      assert.equal(loadTopics(join(workspaceDir, "topics"))[0]!.model, `${faux.provider.id}/fast-model`);
     } finally {
       await agent.close();
       rmSync(dir, { recursive: true, force: true });

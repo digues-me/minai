@@ -294,6 +294,7 @@ async function main(): Promise<void> {
         await agent.handleWebxdcUpdate(u.chatId, u.msgId, u.serial, u.payload);
       },
       onChatRevoked: (chatId, chatName, reason) => agent.handleChatRevoked(chatId, chatName, reason),
+      onPendingGroupGuest: (guest) => agent.handlePendingGroupGuest(guest),
     },
     openCards,
   );

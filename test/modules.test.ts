@@ -295,7 +295,7 @@ describe("Personal agent modules (identity, memory, skills, routines)", () => {
     }
   });
 
-  it("gates upsert_routine behind approval, lets pause run directly, and enforces guardrails", async () => {
+  it("runs upsert_routine and pause directly in interactive chat while enforcing guardrails", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ask-bot-routine-tools-"));
     try {
       const workspaceDir = join(dir, "workspace");
@@ -339,20 +339,9 @@ describe("Personal agent modules (identity, memory, skills, routines)", () => {
       try {
         await agent.startModules();
         await agent.handleIncomingText(88, 1, "Create morning-brief routine then pause it");
-        // upsert_routine MUST pause behind an approval card.
-        await waitFor(() => messenger.cards.length === 1);
-        assert.equal(messenger.cards[0]!.snapshot.kind, "approval");
-        assert.equal(loadRoutines(join(workspaceDir, "routines")).length, 0);
-
-        await agent.handleWebxdcUpdate(88, messenger.cards[0]!.msgId, 1, {
-          v: 1,
-          action: "answer",
-          options: ["approve"],
-        });
-
-        // toggle_routine(enabled: false) runs directly without a second approval card.
+        // Both upsert_routine (owner risk) and toggle_routine(enabled: false) run directly in interactive owner chat.
         await waitFor(() => messenger.texts.length === 1);
-        assert.equal(messenger.cards.length, 1);
+        assert.equal(messenger.cards.length, 0);
         assert.equal(messenger.texts[0]!.text, "Created and paused morning-brief.");
         const loaded = loadRoutines(join(workspaceDir, "routines"));
         assert.equal(loaded.length, 1);

@@ -5,13 +5,13 @@ import { evaluateChatMembership, type ChatMembershipSnapshot } from "../src/delt
 
 const SELF = C.DC_CONTACT_ID_SELF;
 const MARC = 10;
-const MARC_ALT = 11;
+const MARTA = 12;
 const OUTSIDER = 99;
 
-const ALLOWED = new Set(["marc@example.org", "marc2@example.org"]);
+const ALLOWED = new Set(["marc@example.org"]);
 const ADDRS: Record<number, string> = {
   [MARC]: "Marc@Example.org",
-  [MARC_ALT]: "marc2@example.org",
+  [MARTA]: "marta@example.org",
   [OUTSIDER]: "stranger@evil.org",
 };
 const addrOf = (id: number) => ADDRS[id];
@@ -25,7 +25,7 @@ function baseChat(overrides: Partial<ChatMembershipSnapshot>): ChatMembershipSna
     isContactRequest: false,
     isDeviceChat: false,
     isSelfTalk: false,
-    name: "Comptabilitat",
+    name: "Casa",
     ...overrides,
   };
 }
@@ -42,6 +42,9 @@ describe("evaluateChatMembership", () => {
       contactId: MARC,
       addr: "marc@example.org",
       chatName: "Marc",
+      ownerContactIds: [MARC],
+      approvedGuestContactIds: [],
+      pendingGuestContactIds: [],
     });
   });
 
@@ -54,50 +57,51 @@ describe("evaluateChatMembership", () => {
     assert.equal(res, null);
   });
 
-  it("allows a private 2-member Group containing strictly SELF + one allowlisted peer", () => {
+  it("allows a private 2-member Group containing SELF + owner", () => {
     const res = evaluateChatMembership(baseChat({}), addrOf, ALLOWED);
     assert.deepEqual(res, {
       kind: "topic",
       contactId: MARC,
       addr: "marc@example.org",
-      chatName: "Comptabilitat",
+      chatName: "Casa",
+      ownerContactIds: [MARC],
+      approvedGuestContactIds: [],
+      pendingGuestContactIds: [],
     });
   });
 
-  it("rejects a Group containing a 3rd outsider contact", () => {
+  it("marks an unapproved 3rd member (e.g. Marta before approval) as pendingGuest while keeping owner active", () => {
     const res = evaluateChatMembership(
-      baseChat({ contactIds: [SELF, MARC, OUTSIDER] }),
+      baseChat({ contactIds: [SELF, MARC, MARTA] }),
+      addrOf,
+      ALLOWED,
+    );
+    assert.ok(res);
+    assert.deepEqual(res.ownerContactIds, [MARC]);
+    assert.deepEqual(res.approvedGuestContactIds, []);
+    assert.deepEqual(res.pendingGuestContactIds, [MARTA]);
+  });
+
+  it("allows an approved guest (e.g. Marta after owner approval) in the group", () => {
+    const res = evaluateChatMembership(
+      baseChat({ contactIds: [SELF, MARC, MARTA] }),
+      addrOf,
+      ALLOWED,
+      new Set(["marta@example.org"]),
+    );
+    assert.ok(res);
+    assert.deepEqual(res.ownerContactIds, [MARC]);
+    assert.deepEqual(res.approvedGuestContactIds, [MARTA]);
+    assert.deepEqual(res.pendingGuestContactIds, []);
+  });
+
+  it("rejects a Group that does NOT contain any allowlisted owner (stranger-only group)", () => {
+    const res = evaluateChatMembership(
+      baseChat({ contactIds: [SELF, OUTSIDER] }),
       addrOf,
       ALLOWED,
     );
     assert.equal(res, null);
-  });
-
-  it("rejects a Group containing 2 allowlisted contacts + SELF (strictly 2 members)", () => {
-    const res = evaluateChatMembership(
-      baseChat({ contactIds: [SELF, MARC, MARC_ALT] }),
-      addrOf,
-      ALLOWED,
-    );
-    assert.equal(res, null);
-  });
-
-  it("permanently quarantines a Group if an outsider was ever in pastContactIds", () => {
-    const res = evaluateChatMembership(
-      baseChat({ contactIds: [SELF, MARC], pastContactIds: [OUTSIDER] }),
-      addrOf,
-      ALLOWED,
-    );
-    assert.equal(res, null);
-  });
-
-  it("allows a Group when pastContactIds only contains allowlisted contacts or SELF", () => {
-    const res = evaluateChatMembership(
-      baseChat({ contactIds: [SELF, MARC], pastContactIds: [SELF, MARC] }),
-      addrOf,
-      ALLOWED,
-    );
-    assert.equal(res?.kind, "topic");
   });
 
   it("rejects a Group when selfInGroup is false or SELF is missing", () => {

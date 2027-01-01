@@ -1909,7 +1909,7 @@ export function createRoutinesModule(
       remind: { risk: "read" },
       cancel_schedule: { risk: "read" },
       upsert_routine: {
-        risk: "confirm",
+        risk: "owner",
         allowAlways: false,
         approvalTitle: "Save routine",
         formatApproval: (args) => {
