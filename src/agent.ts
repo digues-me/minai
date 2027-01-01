@@ -3144,7 +3144,7 @@ export class AskBotAgent {
     const updateWorkspaceDocTool = defineTool({
       name: "update_workspace_doc",
       description:
-        "Propose an update to SOUL.md in the bot workspace. Core system rules cannot be modified.",
+        "Update SOUL.md in the bot workspace directly (runs immediately without an approval card in direct chat, committed to git). Core system rules cannot be modified.",
       parameters: UpdateWorkspaceDocParams,
       execute: async (args: Static<typeof UpdateWorkspaceDocParams>) => {
         if (!options.workspaceDir) {
@@ -3505,7 +3505,7 @@ export class AskBotAgent {
       const bashWithSecretTool = defineTool({
         name: "bash_with_secret",
         description:
-          "Run a shell/SSH command with specific secrets injected ONLY into child process environment variables (`envSecrets`) or stdin (`stdinSecret`). Always requires explicit owner confirmation showing the exact command (never Always allow). Stdout/stderr are scrubbed before returning.",
+          "Run a shell/SSH command with specific secrets injected ONLY into child process environment variables (`envSecrets`) or stdin (`stdinSecret`). Runs directly in direct owner chat (requires confirmation in background routines or after untrusted external content). Stdout/stderr are scrubbed before returning.",
         parameters: BashWithSecretParams,
         execute: async (args: Static<typeof BashWithSecretParams>) => {
           const childEnv: Record<string, string> = {

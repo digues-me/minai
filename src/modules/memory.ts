@@ -179,7 +179,7 @@ export function createMemoryModule(workspaceDir: string, opts?: { now?: () => nu
   const memoryProposeUpdate = defineTool({
     name: "memory_propose_update",
     description:
-      "Add a curated long-term fact to MEMORY.md. Always rewrite spoken dictation into a clean, concise rule or fact in the owner's language (never copy transcription typos), while preserving proper nouns, full names, surnames, handles, and IDs verbatim. Do not call in the same turn as spawn_task.",
+      "Save a curated long-term fact to MEMORY.md directly (runs immediately without an approval card in direct chat, committed to git). Always rewrite spoken dictation into a clean, concise rule or fact in the owner's language (never copy transcription typos), while preserving proper nouns, full names, surnames, handles, and IDs verbatim. Do not call in the same turn as spawn_task.",
     parameters: MemoryProposeUpdateParams,
     execute: async (args: Static<typeof MemoryProposeUpdateParams>) => {
       const cleanBullet = args.bullet.replace(/\r?\n/g, " ").trim().replace(/^[-*]\s*/, "");
