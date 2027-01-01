@@ -131,6 +131,7 @@ export interface BotMessenger {
   setDisplayName?(name: string): Promise<void>;
   createTopicChat?(name: string, ownerAddr: string, imagePath?: string, ownerContactId?: number): Promise<number>;
   renameChat?(chatId: number, name: string): Promise<void>;
+  setChatImage?(chatId: number, imagePath: string): Promise<void>;
   archiveChat?(chatId: number, archived: boolean): Promise<void>;
   getChatOwnerAddr?(chatId: number): Promise<string | null>;
   getChatOwnerContactId?(chatId: number): Promise<number | null>;
@@ -827,6 +828,18 @@ export class DeltaChatTransport implements BotMessenger {
     await this.#dc.rpc.setChatName(this.#accountId, chatId, cleanName);
   }
 
+  async setChatImage(chatId: number, imagePath: string): Promise<void> {
+    const auth = await this.#assertSendable(chatId);
+    if (auth.kind !== "topic") {
+      throw new Error("Group profile image can only be set on a topic group chat");
+    }
+    const clean = imagePath.trim();
+    if (!clean || !existsSync(clean) || !statSync(clean).isFile()) {
+      throw new Error(`Image file not found: ${imagePath}`);
+    }
+    await this.#dc.rpc.setChatProfileImage(this.#accountId, chatId, clean);
+  }
+
   async archiveChat(chatId: number, archived: boolean): Promise<void> {
     await this.#dc.rpc.setChatVisibility(this.#accountId, chatId, archived ? "Archived" : "Normal");
   }
@@ -1096,7 +1109,8 @@ export class DeltaChatTransport implements BotMessenger {
     for (const chatId of chatIds) {
       await this.#enqueueForChat(chatId, async () => {
         try {
-          if (!(await this.#authorizeChat(chatId))) return;
+          const auth = await this.#authorizeChat(chatId);
+          if (!auth || auth.kind !== "single") return;
           const sentRev = this.#avatarRevByChat.get(chatId) ?? 0;
           if (pack.rev <= sentRev) return;
           const msgId = await this.sendBotAvatarPack(chatId, pack.path);
@@ -1345,6 +1359,10 @@ export class DeltaChatTransport implements BotMessenger {
   ): Promise<void> {
     const built = buildPresenceEvent({ kind, label, ttlMs });
     if (!built.ok) return;
+
+    // Skip presence anchors in Group topic chats until Digues hides control .xdc cards in 2-member bot groups.
+    const known = this.#knownAuthorizedChats.get(chatId) ?? (await this.#authorizeChat(chatId));
+    if (!known || known.kind !== "single") return;
 
     const isTerminal =
       built.event.kind === "idle" ||
@@ -1679,7 +1697,7 @@ export class DeltaChatTransport implements BotMessenger {
     this.#latestUserMsgIdByChat.set(msg.chatId, msg.id);
 
     const avatarPackPath = this.#resolveAvatarPackPath();
-    if (avatarPackPath && !this.#avatarSentChats.has(msg.chatId)) {
+    if (auth.kind === "single" && avatarPackPath && !this.#avatarSentChats.has(msg.chatId)) {
       void this.sendBotAvatarPack(msg.chatId, avatarPackPath).catch(() => {});
     }
 

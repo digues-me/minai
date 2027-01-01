@@ -32,6 +32,7 @@ const TopicReadParams = obj({
 const TopicUpdateParams = obj({
   topic: opt(str({ description: "Topic slug, name, or chatId (defaults to the current topic channel)" })),
   name: opt(str({ description: "New display name for the topic channel (also renames the Delta Chat group)" })),
+  imagePath: opt(str({ description: "Local path to an image file to set as the topic channel's group profile photo" })),
   brief: opt(str({ description: "Full replacement brief/instructions for TOPIC.md" })),
   memoryAppend: opt(str({ description: "Single concise bullet line to append to the topic's MEMORY.md" })),
   model: opt(str({ description: "Optional model preset alias or provider/modelId override for this topic (empty string clears override)" })),
@@ -358,7 +359,7 @@ export function createTopicsModule(
   const topicUpdateTool = defineTool({
     name: "topic_update",
     description:
-      "Update a topic channel's name, brief (TOPIC.md), curated memory (append a bullet to MEMORY.md), or per-topic model override. Defaults to the current topic channel.",
+      "Update an existing topic channel's name, group profile photo (imagePath), brief (TOPIC.md), curated memory (append a bullet to MEMORY.md), or per-topic model override. Defaults to the current topic channel.",
     parameters: TopicUpdateParams,
     execute: async (args: Static<typeof TopicUpdateParams>, api) => {
       const topics = listAll();
@@ -376,6 +377,20 @@ export function createTopicsModule(
           output: [{ type: "text", text: "Topic not found (specify `topic` or run inside a topic channel)." }],
           isError: true,
         };
+      }
+
+      const nextImagePath = args.imagePath?.trim();
+      if (nextImagePath && !messenger.setChatImage) {
+        return {
+          output: [{ type: "text", text: "Changing the topic group photo is not supported by this transport." }],
+          isError: true,
+        };
+      }
+
+      let updatedImage = false;
+      if (nextImagePath && messenger.setChatImage) {
+        await messenger.setChatImage(target.chatId, nextImagePath);
+        updatedImage = true;
       }
 
       const nextName = args.name?.trim() || target.name;
@@ -438,6 +453,7 @@ export function createTopicsModule(
               ok: true,
               slug: updated.slug,
               name: updated.name,
+              ...(updatedImage ? { imageUpdated: true } : {}),
               ...(updated.model ? { model: updated.model } : {}),
               ...(appendedMemory ? { memoryAppended: appendedMemory } : {}),
             }),
