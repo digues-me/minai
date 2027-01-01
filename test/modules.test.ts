@@ -656,7 +656,8 @@ describe("Personal agent modules (identity, memory, skills, routines)", () => {
         }
         await waitFor(() => notices.length === 1);
         assert.equal(notices[0]!.chatId, 42);
-        assert.match(notices[0]!.text, /Paused after 5 consecutive failures: model_error: 503/);
+        assert.match(notices[0]!.text, /Broken job/i);
+        assert.doesNotMatch(notices[0]!.text, /model_error|503|broken_job/);
         const updatedRaw = readFileSync(join(routinesDir, "custom-file.md"), "utf8");
         assert.match(updatedRaw, /enabled: false/);
         assert.equal(schedulesState.routines.broken_job.failStreak, 0);

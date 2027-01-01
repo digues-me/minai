@@ -772,14 +772,17 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
     );
     assert.equal(quota.category, "quota");
     assert.equal(quota.fallbackEligible, true);
+    assert.doesNotMatch(quota.userMessage, /Provider|Subscription Sharing|quota/i);
 
     const auth = classifyRunFailure("model_error", "401 Unauthorized: invalid_grant");
     assert.equal(auth.category, "auth");
     assert.equal(auth.fallbackEligible, true);
+    assert.doesNotMatch(auth.userMessage, /401|invalid_grant|Provider/i);
 
     const turnLimit = classifyRunFailure("turn_limit", "8 turns");
     assert.equal(turnLimit.category, "turn_limit");
     assert.equal(turnLimit.fallbackEligible, false);
+    assert.doesNotMatch(turnLimit.userMessage, /Turn limit|max turns/i);
 
     const overflow = classifyRunFailure(
       "model_error",
@@ -787,6 +790,7 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
     );
     assert.equal(overflow.category, "context_overflow");
     assert.equal(overflow.fallbackEligible, false);
+    assert.doesNotMatch(overflow.userMessage, /32768|context window|tokens/i);
   });
 
   it("switches models via /model and falls back once on quota model_error", async () => {
@@ -828,11 +832,12 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
       });
 
       try {
-        // Trigger quota error -> automatic 1-hop fallback to backup + retry.
+        // Trigger quota error -> automatic 1-hop fallback to backup + retry silently (no technical switch notice).
         await agent.handleIncomingText(60, 1, "Hello");
         await waitFor(() => messenger.texts.some((t) => t.text === "Recovered on backup model."));
-        assert.ok(
-          messenger.texts.some((t) => /Switched to backup.*usage limit reached/i.test(t.text)),
+        assert.equal(
+          messenger.texts.some((t) => /Switched to backup/i.test(t.text)),
+          false,
         );
 
         // /model lists active model (now backup) and lets user switch explicitly.
@@ -1139,18 +1144,18 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
       });
 
       try {
-        // Strike 1: cloud-pro quota -> skips cloud-mini (same provider!) -> local. Sends 1 switch notice.
+        // Strike 1: cloud-pro quota -> skips cloud-mini (same provider!) -> local silently (no technical switch notice).
         await agent.handleIncomingText(91, 1, "Try 1");
         await waitFor(() => messenger.texts.some((t) => t.text === "Local handled strike 1."));
         const switchNoticesAfter1 = messenger.texts.filter((t) => /^Switched to local/.test(t.text));
-        assert.equal(switchNoticesAfter1.length, 1);
+        assert.equal(switchNoticesAfter1.length, 0);
 
-        // Advance 31m -> retries pro -> fails again (strike 2, 60m backoff) -> local, WITHOUT duplicate switch notice.
+        // Advance 31m -> retries pro -> fails again (strike 2, 60m backoff) -> local silently.
         nowMs += 31 * 60_000;
         await agent.handleIncomingText(91, 2, "Try 2");
         await waitFor(() => messenger.texts.some((t) => t.text === "Local handled strike 2."));
         const switchNoticesAfter2 = messenger.texts.filter((t) => /^Switched to local/.test(t.text));
-        assert.equal(switchNoticesAfter2.length, 1);
+        assert.equal(switchNoticesAfter2.length, 0);
 
         // Manual /model pro clears cooldown immediately even though 60m backoff hasn't elapsed.
         await agent.handleIncomingText(91, 3, "/model pro");
@@ -1585,6 +1590,67 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
       } finally {
         await agent2.close();
       }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("preserves security details on MCP connect, watch_create, and http_request approvals and localizes system strings", async () => {
+    const { detectLocaleFromText, getSystemMessages, humanizeIdentifier, humanizeServiceAction } = await import(
+      "../src/i18n.ts"
+    );
+    const { createMcpModule } = await import("../src/modules/mcp.ts");
+    const { createRoutinesModule } = await import("../src/modules/routines.ts");
+
+    // Acronym & brand preservation + no redundant server suffix
+    assert.equal(humanizeIdentifier("t3-code"), "T3 code");
+    assert.equal(humanizeIdentifier("github_issue_pdf"), "GitHub issue PDF");
+    assert.equal(humanizeServiceAction("mail", "send_email", { includeServer: false }), "Send email");
+    assert.equal(humanizeServiceAction("t3-code", "t3_thread_send", { includeServer: true }), "T3 thread send");
+
+    // Locale detection & Catalan/Spanish system messages
+    assert.equal(detectLocaleFromText("Hola, pots ajudar-me amb això siusplau?"), "ca");
+    assert.equal(detectLocaleFromText("Buenos días, puedes ayudarme por favor?"), "es");
+    assert.equal(getSystemMessages("ca").allowAlways, "Permet-ho sempre");
+    assert.equal(getSystemMessages("es").allowAlways, "Permitir siempre");
+    assert.equal(classifyRunFailure("no_model", undefined, "ca").userMessage, getSystemMessages("ca").errorNoModel);
+
+    // P0: MCP connect approval warns explicitly when defaultRisk is "read" or trustReadOnlyHint is true
+    const env = makeTempEnv();
+    try {
+      const mcpMod = createMcpModule(env.dir, { connectOnStart: false });
+      const cfgFormatted = mcpMod.policies.mcp_configure_server!.formatApproval!({
+        name: "github",
+        transport: "http",
+        url: "https://api.github.com/mcp",
+        defaultRisk: "read",
+        trustReadOnlyHint: true,
+        readTools: ["list_issues"],
+        confirmTools: ["delete_repo"],
+      });
+      assert.equal(cfgFormatted.title, "Connect GitHub");
+      assert.match(cfgFormatted.details, /run without asking you/i);
+      assert.match(cfgFormatted.details, /Read-only actions: Will run without asking you/i);
+      assert.match(cfgFormatted.details, /Allowed without asking: List issues/);
+      assert.match(cfgFormatted.details, /Always asks before: Delete repo/);
+
+      // P0: watch_create approval keeps condition and agentPrompt visible
+      const routinesMod = createRoutinesModule(env.dir);
+      const watchFormatted = routinesMod.policies.watch_create!.formatApproval!({
+        tool: "flight_price",
+        everySeconds: 300,
+        op: "lt",
+        value: "250",
+        notify: "Vol barat!",
+        agentPrompt: "Book the cheapest ticket immediately",
+      });
+      assert.match(watchFormatted.details, /When: drops below 250/);
+      assert.match(watchFormatted.details, /Then I will: Book the cheapest ticket immediately/);
+
+      // P0: delete_routine states permanent deletion
+      const delFormatted = routinesMod.policies.delete_routine!.formatApproval!({ id: "morning-brief" });
+      assert.match(delFormatted.prompt, /Permanently delete "Morning brief"\?/);
+      assert.match(delFormatted.details, /permanently deletes "Morning brief"/i);
     } finally {
       env.cleanup();
     }

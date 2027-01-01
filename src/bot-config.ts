@@ -73,9 +73,9 @@ const ALLOWED_DOCS: ReadonlyArray<{
   readonly maxChars?: number;
   readonly maxBytes?: number;
 }> = [
-  { id: "soul", name: "SOUL.md", file: "SOUL.md", editable: true },
-  { id: "style", name: "STYLE.md", file: "STYLE.md", editable: true, maxChars: MAX_STYLE_CHARS, maxBytes: MAX_STYLE_BYTES },
-  { id: "memory", name: "MEMORY.md", file: "MEMORY.md", editable: true },
+  { id: "soul", name: "Personality", file: "SOUL.md", editable: true },
+  { id: "style", name: "Writing style", file: "STYLE.md", editable: true, maxChars: MAX_STYLE_CHARS, maxBytes: MAX_STYLE_BYTES },
+  { id: "memory", name: "Memory", file: "MEMORY.md", editable: true },
 ];
 
 const ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
@@ -508,7 +508,7 @@ export async function applyBotConfigAction(
       return buildWorkspaceConfigSnapshot(workspaceDir, {
         seq: nextSeq,
         title: current.title,
-        notice: `${spec.name} is read-only.`,
+        notice: `${spec.name} cannot be edited right now.`,
         settings: currentSettings(),
         permissions: currentPermissions(),
         commands: currentCommands(),
@@ -520,7 +520,7 @@ export async function applyBotConfigAction(
       return buildWorkspaceConfigSnapshot(workspaceDir, {
         seq: nextSeq,
         title: current.title,
-        notice: `Refused to write ${spec.name} through a symbolic link.`,
+        notice: `Could not save ${spec.name}.`,
         settings: currentSettings(),
         permissions: currentPermissions(),
         commands: currentCommands(),
@@ -533,7 +533,7 @@ export async function applyBotConfigAction(
       return buildWorkspaceConfigSnapshot(workspaceDir, {
         seq: nextSeq,
         title: current.title,
-        notice: `Conflict: ${spec.name} changed on disk. Reloaded latest version.`,
+        notice: `${spec.name} changed recently. Reloaded the latest version.`,
         settings: currentSettings(),
         permissions: currentPermissions(),
         commands: currentCommands(),

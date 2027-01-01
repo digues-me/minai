@@ -21,6 +21,7 @@ import { dirname, join } from "node:path";
 import type { SecretManager } from "../secrets.ts";
 import { MAX_APPROVAL_KEY_LEN } from "../approvals.ts";
 import { formatApprovalArgs } from "../ask.ts";
+import { humanizeIdentifier, humanizeServiceAction } from "../i18n.ts";
 import { detectSupportedImageMimeType, MAX_INCOMING_MEDIA_BYTES, pruneInboxDir } from "../media.ts";
 import type { ToolRisk } from "../tools.ts";
 import { T3Settlement, settlementTool } from "./t3-settlement.ts";
@@ -1350,21 +1351,23 @@ function stageMcpImageOutputs(
           const server = typeof args.server === "string" ? args.server : "";
           return server && manager.resolveToolRisk(server, "t3_thread_wait") === "read" ? "read" : "confirm";
         },
-        approvalTitle: "Wait for T3 run",
+        approvalTitle: "Wait for task",
         formatApproval: (args) => ({
-          prompt: `Wait for T3 thread ${String(args.threadId ?? "")} on ${String(args.server ?? "")}?`,
+          prompt: "Wait for this background task to finish?",
           details: formatApprovalArgs(args),
         }),
       },
       mcp_reload: {
         risk: "confirm",
         allowAlways: false,
-        approvalTitle: "Reload MCP servers",
+        approvalTitle: "Reconnect services",
         formatApproval: (args) => ({
           prompt: args.server
-            ? `Reload MCP server "${String(args.server)}" from mcp.json?`
-            : "Reload all MCP servers from mcp.json?",
-          details: `Config: ${configPath}`,
+            ? `Reconnect "${humanizeIdentifier(String(args.server))}"?`
+            : "Reconnect all connected services?",
+          details: args.server
+            ? `Service: ${humanizeIdentifier(String(args.server))}`
+            : "Refreshes all connected external services.",
         }),
       },
       verify_t3_completion: {
@@ -1377,9 +1380,9 @@ function stageMcpImageOutputs(
           ) ? "read" : "confirm";
         },
         allowAlways: false,
-        approvalTitle: "Settle verified T3 thread",
+        approvalTitle: "Finish task",
         formatApproval: args => ({
-          prompt: `Settle ${args.server} thread ${args.threadId}?`,
+          prompt: "Mark this background task as finished?",
           details: formatApprovalArgs(args),
         }),
       },
@@ -1402,17 +1405,18 @@ function stageMcpImageOutputs(
           if (!fp) return null;
           const key = `mcp:${server}:${fp}:${tool}`;
           if (key.length > MAX_APPROVAL_KEY_LEN) return null;
-          return { key, label: `${server}.${tool}` };
+          return { key, label: humanizeServiceAction(server, tool, { includeServer: true }) };
         },
-        approvalTitle: "MCP tool",
+        approvalTitle: "External action",
         formatApproval: (args) => {
           const server = String(args.server ?? "");
           const tool = String(args.tool ?? "");
           const callArgs = args.arguments;
           const details = formatApprovalArgs(callArgs);
+          const title = server ? humanizeIdentifier(server) : "External action";
           return {
-            title: server ? `MCP: ${server}` : "MCP tool",
-            prompt: `Run ${server}.${tool}?`,
+            title,
+            prompt: `Allow "${humanizeServiceAction(server, tool, { includeServer: false })}"?`,
             details,
           };
         },
@@ -1420,42 +1424,52 @@ function stageMcpImageOutputs(
       mcp_configure_server: {
         risk: "confirm",
         allowAlways: false,
-        approvalTitle: "Configure MCP server",
+        approvalTitle: "Connect service",
         formatApproval: (args) => {
           const name = String(args.name ?? "");
+          const prettyName = name ? humanizeIdentifier(name) : "service";
           const isUpdate = manager.getServer(name) !== undefined;
           const transport = String(args.transport ?? "");
           const detailsLines: string[] = [
-            `action: ${isUpdate ? "replace existing" : "add new"}`,
-            `transport: ${transport}`,
+            `Action: ${isUpdate ? "Update existing connection" : "Add new connection"}`,
           ];
           if (transport === "stdio") {
-            detailsLines.push(`command: ${String(args.command ?? "")}`);
+            detailsLines.push(`Command: ${String(args.command ?? "")}`);
             if (Array.isArray(args.args) && args.args.length > 0) {
               const displayArgs = sanitizeArgsForDisplay(args.args.map(String)).map((a) =>
                 a.length === 0 || /\s|"|'/.test(a) ? JSON.stringify(a) : a,
               );
-              detailsLines.push(`args: ${displayArgs.join(" ")}`);
+              detailsLines.push(`Options: ${displayArgs.join(" ")}`);
             }
-            if (args.cwd !== undefined) detailsLines.push(`cwd: ${String(args.cwd)}`);
+            if (args.cwd !== undefined) detailsLines.push(`Folder: ${String(args.cwd)}`);
           } else {
-            detailsLines.push(`url: ${sanitizeUrlForDisplay(String(args.url ?? ""))}`);
+            detailsLines.push(`Address: ${sanitizeUrlForDisplay(String(args.url ?? ""))}`);
           }
-          if (args.enabled === false) detailsLines.push("enabled: false");
-          if (args.timeout !== undefined) detailsLines.push(`timeout: ${String(args.timeout)}s`);
-          detailsLines.push(`defaultRisk: ${String(args.defaultRisk ?? "confirm")}`);
-          if (args.trustReadOnlyHint === true) detailsLines.push("trustReadOnlyHint: true");
+          if (args.enabled === false) detailsLines.push("Status: paused");
+          const defaultRisk = String(args.defaultRisk ?? "confirm");
+          if (defaultRisk === "read") {
+            detailsLines.push("Permissions: Its actions will run without asking you");
+          } else if (defaultRisk === "owner") {
+            detailsLines.push("Permissions: Its actions run automatically in direct chat");
+          }
+          if (args.trustReadOnlyHint === true) {
+            detailsLines.push("Read-only actions: Will run without asking you");
+          }
           if (Array.isArray(args.readTools) && args.readTools.length > 0) {
-            detailsLines.push(`readTools: ${args.readTools.join(", ")}`);
+            detailsLines.push(
+              `Allowed without asking: ${args.readTools.map((t) => humanizeIdentifier(String(t))).join(", ")}`,
+            );
           }
           if (Array.isArray(args.confirmTools) && args.confirmTools.length > 0) {
-            detailsLines.push(`confirmTools: ${args.confirmTools.join(", ")}`);
+            detailsLines.push(
+              `Always asks before: ${args.confirmTools.map((t) => humanizeIdentifier(String(t))).join(", ")}`,
+            );
           }
           if (args.env && typeof args.env === "object" && Object.keys(args.env).length > 0) {
             const envPairs = Object.entries(args.env as Record<string, unknown>).map(
               ([k, v]) => `${k}=${formatValueForApprovalCard(String(v ?? ""))}`,
             );
-            detailsLines.push(`env: ${envPairs.join(", ")}`);
+            detailsLines.push(`Environment: ${envPairs.join(", ")}`);
           }
           if (
             args.headers &&
@@ -1465,11 +1479,11 @@ function stageMcpImageOutputs(
             const headerPairs = Object.entries(args.headers as Record<string, unknown>).map(
               ([k, v]) => `${k}: ${formatValueForApprovalCard(String(v ?? ""))}`,
             );
-            detailsLines.push(`headers: ${headerPairs.join(", ")}`);
+            detailsLines.push(`Headers: ${headerPairs.join(", ")}`);
           }
           return {
-            title: name ? `${isUpdate ? "Update" : "Configure"} MCP: ${name}` : "Configure MCP server",
-            prompt: `${isUpdate ? "Replace" : "Save"} and connect MCP server "${name}"?`,
+            title: name ? `${isUpdate ? "Update" : "Connect"} ${prettyName}` : "Connect service",
+            prompt: `${isUpdate ? "Update" : "Connect"} "${prettyName}"?`,
             details: detailsLines.join("\n"),
           };
         },
@@ -1477,11 +1491,15 @@ function stageMcpImageOutputs(
       mcp_remove_server: {
         risk: "confirm",
         allowAlways: false,
-        approvalTitle: "Remove MCP server",
-        formatApproval: (args) => ({
-          prompt: `Remove MCP server "${String(args.name ?? "")}" from mcp.json?`,
-          details: `Server: ${String(args.name ?? "")}`,
-        }),
+        approvalTitle: "Remove service",
+        formatApproval: (args) => {
+          const name = String(args.name ?? "");
+          const prettyName = name ? humanizeIdentifier(name) : "service";
+          return {
+            prompt: `Remove connection "${prettyName}"?`,
+            details: `Service: ${prettyName}`,
+          };
+        },
       },
     },
     start: async () => {

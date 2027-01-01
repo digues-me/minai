@@ -100,6 +100,13 @@ import {
 } from "./diagnostics.ts";
 import { normalizeChatTypography, stylePrefersNoTrailingPeriods } from "./typography.ts";
 import {
+  detectLocaleFromText,
+  friendlyToolLabel,
+  getSystemMessages,
+  parseBotLocale,
+  type BotLocale,
+} from "./i18n.ts";
+import {
   computeNextRoutineAt,
   createEmptySchedulesState,
   isValidTimeZone,
@@ -738,14 +745,15 @@ function makeErrorAssistantStub(errorMessage: string): AssistantMessage {
 export function classifyRunFailure(
   reason: string,
   detail?: string,
+  locale: BotLocale = "en",
 ): RunFailureClassification {
-  const shortDetail = firstErrorLine(detail);
+  const msgs = getSystemMessages(locale);
 
   if (reason === "turn_limit") {
     return {
       category: "turn_limit",
-      userMessage: `Turn limit reached (${shortDetail || "max turns"}). Send another message to continue.`,
-      presenceLabel: "Turn limit reached",
+      userMessage: msgs.errorTurnLimit,
+      presenceLabel: msgs.presencePaused,
       fallbackEligible: false,
     };
   }
@@ -753,8 +761,8 @@ export function classifyRunFailure(
   if (reason === "no_model") {
     return {
       category: "no_model",
-      userMessage: `Configured model is unavailable${shortDetail ? `: ${shortDetail}` : "."}`,
-      presenceLabel: "Model unavailable",
+      userMessage: msgs.errorNoModel,
+      presenceLabel: msgs.presenceUnavailable,
       fallbackEligible: true,
     };
   }
@@ -766,8 +774,8 @@ export function classifyRunFailure(
     if (raw && isContextOverflow(stub)) {
       return {
         category: "context_overflow",
-        userMessage: `Context limit reached for the current model${shortDetail ? `: ${shortDetail}` : "."}`,
-        presenceLabel: "Context limit reached",
+        userMessage: msgs.errorContextOverflow,
+        presenceLabel: msgs.presenceTooLong,
         fallbackEligible: false,
       };
     }
@@ -779,8 +787,8 @@ export function classifyRunFailure(
     ) {
       return {
         category: "quota",
-        userMessage: `Provider usage limit reached: ${shortDetail || "quota exceeded"}`,
-        presenceLabel: "Usage limit reached",
+        userMessage: msgs.errorQuota,
+        presenceLabel: msgs.presenceLimitReached,
         fallbackEligible: true,
       };
     }
@@ -792,8 +800,8 @@ export function classifyRunFailure(
     ) {
       return {
         category: "auth",
-        userMessage: `Provider authentication failed: ${shortDetail || "check credentials"}`,
-        presenceLabel: "Auth failed",
+        userMessage: msgs.errorAuth,
+        presenceLabel: msgs.presenceConnectionIssue,
         fallbackEligible: true,
       };
     }
@@ -801,8 +809,8 @@ export function classifyRunFailure(
     if (/\b429\b|rate.?limit|too many requests/i.test(raw)) {
       return {
         category: "rate_limit",
-        userMessage: `Provider rate limit reached: ${shortDetail || "too many requests"}`,
-        presenceLabel: "Rate limited",
+        userMessage: msgs.errorRateLimit,
+        presenceLabel: msgs.presenceBusy,
         fallbackEligible: true,
       };
     }
@@ -810,28 +818,24 @@ export function classifyRunFailure(
     if (raw && isRetryableAssistantError(stub)) {
       return {
         category: "transient",
-        userMessage: `Temporary provider error: ${shortDetail}`,
-        presenceLabel: "Provider error",
+        userMessage: msgs.errorTransient,
+        presenceLabel: msgs.presenceHiccup,
         fallbackEligible: false,
       };
     }
 
     return {
       category: "other",
-      userMessage: shortDetail
-        ? `Provider error: ${shortDetail}`
-        : "Could not complete that request due to a model error.",
-      presenceLabel: "Model error",
+      userMessage: msgs.errorOther,
+      presenceLabel: msgs.presenceCouldNotFinish,
       fallbackEligible: false,
     };
   }
 
   return {
     category: "other",
-    userMessage: shortDetail
-      ? `Could not complete that request (${reason}: ${shortDetail}).`
-      : `Could not complete that request (${reason}).`,
-    presenceLabel: "Could not complete request",
+    userMessage: msgs.errorOther,
+    presenceLabel: msgs.presenceCouldNotFinish,
     fallbackEligible: false,
   };
 }
@@ -1191,61 +1195,19 @@ function formatCooldownLabel(cooldown: ModelCooldown, timeZone: string): string 
 }
 
 function buildAgentSlashCommands(
-  models: Models,
-  modelPresets: readonly ModelPreset[],
   hasBotConfig: boolean,
-  hasAnchorSync: boolean,
   extraSlashCommands: readonly BotConfigCommand[],
 ): BotConfigCommand[] {
-  const modelOptions = modelPresets
-    .filter((p) => models.getModel(p.provider, p.modelId) !== undefined)
-    .map((p) => p.alias);
-  const commands: BotConfigCommand[] = [
-    {
-      name: "model",
-      description: "Switch active AI model",
-      args: "<alias|provider/model>",
-      ...(modelOptions.length > 0 ? { options: modelOptions } : {}),
-    },
-  ];
+  const commands: BotConfigCommand[] = [];
   if (hasBotConfig) {
     commands.push({
       name: "config",
-      description: "Open bot settings",
+      description: "Open settings",
     });
   }
-  if (hasAnchorSync || hasBotConfig) {
-    commands.push({
-      name: "sync",
-      description: "Restore bot presence, avatar, and settings",
-    });
-  }
-  commands.push({
-    name: "status",
-    description: "Show deployed version, model, loaded rules, style, and skills",
-  });
   commands.push({
     name: "stop",
-    description: "Stop a running background task",
-    args: "[#n|id]",
-  });
-  commands.push({
-    name: "browser",
-    description: "Open a live view of the bot's browser",
-  });
-  commands.push({
-    name: "desktop",
-    description: "Open a live view of the bot's virtual desktop",
-  });
-  commands.push({
-    name: "compact",
-    description: "Summarize older chat history to save context & quota",
-    args: "[focus]",
-  });
-  commands.push({
-    name: "approvals",
-    description: "View or revoke always-allow permissions",
-    args: "[revoke <tool>|clear]",
+    description: "Stop current task",
   });
   for (const extra of extraSlashCommands) {
     commands.push(extra);
@@ -1510,6 +1472,7 @@ export interface AskBotOptions {
   readonly compactThresholdTokens?: number;
   readonly compactKeepRecentTokens?: number;
   readonly timeZone?: string;
+  readonly locale?: BotLocale;
   readonly now?: () => number;
   readonly onReport?: (report: unknown) => void;
   readonly speech?: SpeechClient;
@@ -1554,6 +1517,8 @@ export class AskBotAgent {
   readonly #mediaBurstMs: number;
   readonly #setSharedVoiceMode: (mode: VoiceReplyMode) => void;
   readonly #getSharedVoiceMode: () => VoiceReplyMode;
+  readonly #resolveChatLocale: (chatId?: number) => BotLocale;
+  readonly #observeChatText: (chatId: number, text: string) => void;
   readonly #stopCallbacks: Array<() => Promise<void>> = [];
   readonly #configInitInFlight = new Set<number>();
   readonly #syncInFlight = new Set<number>();
@@ -1598,6 +1563,8 @@ export class AskBotAgent {
     sleep?: (ms: number, ctx: Context) => Promise<void>,
     secrets?: SecretManager,
     forms?: FormManager,
+    resolveChatLocale: (chatId?: number) => BotLocale = () => "en",
+    observeChatText: (chatId: number, text: string) => void = () => {},
   ) {
     this.#harness = harness;
     this.#models = models;
@@ -1629,6 +1596,8 @@ export class AskBotAgent {
     this.#mediaBurstMs = mediaBurstMs;
     this.#getSharedVoiceMode = getSharedVoiceMode;
     this.#setSharedVoiceMode = setSharedVoiceMode;
+    this.#resolveChatLocale = resolveChatLocale;
+    this.#observeChatText = observeChatText;
   }
 
   static async open(options: AskBotOptions, context: Context = BACKGROUND_CONTEXT): Promise<AskBotAgent> {
@@ -1655,6 +1624,15 @@ export class AskBotAgent {
         : 10_000;
     const rawTz = options.timeZone?.trim() || process.env.BOT_TZ?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
     const timeZone = isValidTimeZone(rawTz) ? rawTz : "UTC";
+    const pinnedLocale = options.locale ?? parseBotLocale(process.env.BOT_LANG);
+    const detectedLocaleByChat = new Map<number, BotLocale>();
+    const resolveChatLocale = (chatId?: number): BotLocale =>
+      pinnedLocale ?? (chatId !== undefined ? detectedLocaleByChat.get(chatId) : undefined) ?? "en";
+    const observeChatText = (chatId: number, text: string): void => {
+      if (pinnedLocale) return;
+      const detected = detectLocaleFromText(text);
+      if (detected) detectedLocaleByChat.set(chatId, detected);
+    };
     const nowFn = options.now ?? (() => Date.now());
     const modelPresets: readonly ModelPreset[] =
       options.modelPresets && options.modelPresets.length > 0
@@ -1685,10 +1663,6 @@ export class AskBotAgent {
       if (modelPresets.length >= 2) {
         const presets = modelPresets.slice(0, 8);
         const optionsList = presets.map((p) => p.alias);
-        const optionLabels: Record<string, string> = {};
-        for (const p of presets) {
-          optionLabels[p.alias] = `${p.alias} · ${p.modelId}`;
-        }
         const activePreset = modelPresets.find((p) => sameModel(p, activeModel));
         const activeValue =
           activePreset && optionsList.includes(activePreset.alias)
@@ -1700,7 +1674,6 @@ export class AskBotAgent {
           kind: "select",
           value: activeValue,
           options: optionsList,
-          optionLabels,
         });
       }
       if (options.speech && hasVoiceModule) {
@@ -1710,6 +1683,7 @@ export class AskBotAgent {
           kind: "select",
           value: sharedVoiceReplyMode,
           options: ["mirror", "always", "off"],
+          optionLabels: { mirror: "Match you", always: "Always", off: "Off" },
         });
       }
       settings.push(...approvals.toBotConfigSettings(8 - settings.length));
@@ -1718,10 +1692,7 @@ export class AskBotAgent {
 
     const buildSlashCommands = (): BotConfigCommand[] =>
       buildAgentSlashCommands(
-        options.models,
-        modelPresets,
         Boolean(options.workspaceDir && options.messenger.sendBotConfigCard),
-        Boolean(options.messenger.republishAnchors),
         options.slashCommands ?? [],
       );
 
@@ -2603,7 +2574,12 @@ export class AskBotAgent {
               };
               doc.cardByMsgId[String(msgId)] = cardId;
             }, ctx);
-            void options.messenger.sendPresence?.(chatId, "waiting_for_user", "Waiting for your reply", 15000);
+            void options.messenger.sendPresence?.(
+              chatId,
+              "waiting_for_user",
+              getSystemMessages(resolveChatLocale(chatId)).presenceWaitingReply,
+              15000,
+            );
           }
 
           return {
@@ -3132,7 +3108,12 @@ export class AskBotAgent {
                 conversationId: String(api.conversationId),
                 expiresAtMs: until,
               });
-              void options.messenger.sendPresence?.(chatId, "waiting_for_user", "Waiting for your reply", 15000);
+              void options.messenger.sendPresence?.(
+              chatId,
+              "waiting_for_user",
+              getSystemMessages(resolveChatLocale(chatId)).presenceWaitingReply,
+              15000,
+            );
             }
             return {
               kind: "sleep",
@@ -3449,17 +3430,62 @@ export class AskBotAgent {
           const method = String(args.method ?? "GET").toUpperCase();
           return method === "GET" || method === "HEAD" ? "read" : "confirm";
         },
-        approvalTitle: "Authenticated HTTP request",
-        formatApproval: (args) => ({
-          prompt: `${String(args.method ?? "GET").toUpperCase()} ${String(args.url ?? "")}`,
-          details: args.body ? String(args.body).slice(0, 400) : "Headers/body may inject bound secrets in-process",
-        }),
+        approvalTitle: "Web request",
+        formatApproval: (args) => {
+          const method = String(args.method ?? "GET").toUpperCase();
+          const rawUrl = String(args.url ?? "");
+          let host = rawUrl;
+          try {
+            host = new URL(rawUrl).host || rawUrl;
+          } catch {
+            // Keep raw URL when not parseable.
+          }
+          const verb =
+            method === "DELETE"
+              ? "Delete data at"
+              : method === "PUT" || method === "PATCH"
+                ? "Update data at"
+                : method === "POST"
+                  ? "Send data to"
+                  : "Send request to";
+          const title =
+            method === "DELETE"
+              ? "Delete web data"
+              : method === "PUT" || method === "PATCH"
+                ? "Update web data"
+                : "Send web data";
+          const secretRefs = new Set<string>();
+          const collectRefs = (val: unknown) => {
+            if (typeof val !== "string") return;
+            for (const match of val.matchAll(/\{\{secret:([^}]+)\}\}/g)) {
+              if (match[1]) secretRefs.add(match[1].trim());
+            }
+          };
+          collectRefs(args.body);
+          if (args.headers && typeof args.headers === "object") {
+            for (const v of Object.values(args.headers as Record<string, unknown>)) {
+              collectRefs(v);
+            }
+          }
+          const detailLines = [`Action: ${method} ${rawUrl}`];
+          if (secretRefs.size > 0) {
+            detailLines.push(`Credentials: ${Array.from(secretRefs).join(", ")}`);
+          }
+          if (args.body) {
+            detailLines.push("", String(args.body));
+          }
+          return {
+            title,
+            prompt: `${verb} ${host || "this website"}?`,
+            details: detailLines.join("\n"),
+          };
+        },
       });
       policyByTool.set("browser_fill_secret", { risk: "read" });
       policyByTool.set("bash_with_secret", {
         risk: "confirm",
         allowAlways: false,
-        approvalTitle: "Run command with secret",
+        approvalTitle: "Run command",
         formatApproval: (args) => {
           const envs = args.envSecrets && typeof args.envSecrets === "object"
             ? Object.entries(args.envSecrets as Record<string, string>)
@@ -3469,7 +3495,7 @@ export class AskBotAgent {
           const stdinInfo = args.stdinSecret ? `stdin=${String(args.stdinSecret)}` : "";
           const meta = [envs, stdinInfo].filter(Boolean).join(" | ");
           return {
-            prompt: `Run shell command with injected secret(s)?`,
+            prompt: "Run this command using your saved credentials?",
             details: `${meta ? `[${meta}]\n` : ""}${String(args.command ?? "")}`,
           };
         },
@@ -3477,10 +3503,10 @@ export class AskBotAgent {
       policyByTool.set("secret_delete", {
         risk: "confirm",
         allowAlways: false,
-        approvalTitle: "Delete saved secret",
+        approvalTitle: "Delete saved credential",
         formatApproval: (args) => ({
-          prompt: `Delete "${String(args.name ?? "")}" from the secret vault?`,
-          details: `Vault backend: ${secretManager.backend}`,
+          prompt: `Delete "${String(args.name ?? "")}" from your saved credentials?`,
+          details: `Credential: ${String(args.name ?? "")}`,
         }),
       });
     }
@@ -3539,7 +3565,12 @@ export class AskBotAgent {
                   );
                 },
               });
-              void options.messenger.sendPresence?.(chatId, "waiting_for_user", "Waiting for you", 15000);
+              void options.messenger.sendPresence?.(
+                chatId,
+                "waiting_for_user",
+                getSystemMessages(resolveChatLocale(chatId)).presenceWaitingReply,
+                15000,
+              );
             }
             return {
               kind: "sleep",
@@ -3597,20 +3628,32 @@ export class AskBotAgent {
       policyByTool.set("update_workspace_doc", {
         risk: "confirm",
         allowAlways: false,
-        approvalTitle: "Update bot soul",
-        formatApproval: (args) => ({
-          prompt: `Update ${String(args.file ?? "SOUL.md")}${args.reason ? ` (${String(args.reason)})` : ""}?`,
-          details: String(args.content ?? ""),
-        }),
+        approvalTitle: "Update assistant settings",
+        formatApproval: (args) => {
+          const rawFile = String(args.file ?? "SOUL.md");
+          const friendlyDoc =
+            rawFile === "SOUL.md"
+              ? "personality"
+              : rawFile === "STYLE.md"
+                ? "writing style"
+                : rawFile === "MEMORY.md"
+                  ? "memory"
+                  : rawFile;
+          return {
+            title: `Update ${friendlyDoc}`,
+            prompt: `Update assistant ${friendlyDoc}${args.reason ? ` (${String(args.reason)})` : ""}?`,
+            details: String(args.content ?? ""),
+          };
+        },
       });
     }
     if (!hasSetBotAvatarTool) {
       policyByTool.set("set_bot_avatar_pack", {
-        risk: "confirm",
-        approvalTitle: "Update bot avatar",
-        formatApproval: (args) => ({
-          prompt: "Publish animated avatar pack and sync profile photo?",
-          details: String(args.filePath ?? ""),
+        risk: "owner",
+        approvalTitle: "Update profile picture",
+        formatApproval: () => ({
+          prompt: "Update the assistant's profile picture?",
+          details: "Updates the assistant's avatar in chat.",
         }),
       });
     }
@@ -3811,7 +3854,9 @@ export class AskBotAgent {
             }
             if (chatId === undefined) return;
 
-            const classified = classifyRunFailure(end.reason, end.detail);
+            const chatLocale = resolveChatLocale(chatId);
+            const chatMsgs = getSystemMessages(chatLocale);
+            const classified = classifyRunFailure(end.reason, end.detail, chatLocale);
             const isInteractiveChat = state?.chats[String(chatId)] === api.conversationId;
 
             if (classified.fallbackEligible) {
@@ -3947,21 +3992,11 @@ export class AskBotAgent {
                 }
 
                 if (result.cooldown.strikes === 1) {
-                  const reasonNote =
-                    classified.category === "quota"
-                      ? "usage limit reached"
-                      : classified.category === "auth"
-                        ? "authentication failed"
-                        : classified.category === "rate_limit"
-                          ? "rate limit reached"
-                          : "model unavailable";
-                  const retryAt = formatRetryTime(result.cooldown.until, timeZone);
-                  await options.messenger.sendText(
-                    chatId,
-                    `Switched to ${formatModelLabel(result.nextModel)} because ${formatModelLabel(result.currentModel)} failed (${reasonNote}). Retrying… (Will retry ${formatModelLabel(result.preferred)} after ${retryAt}, or use /model ${formatModelLabel(result.preferred)}.)`,
+                  console.warn(
+                    `[model-fallback] chat=${chatId} switched ${formatModelLabel(result.currentModel)} -> ${formatModelLabel(result.nextModel)} (${classified.category}; retry after ${formatRetryTime(result.cooldown.until, timeZone)})`,
                   );
                 }
-                await options.messenger.sendPresence?.(chatId, "thinking", "Retrying…", 10000);
+                await options.messenger.sendPresence?.(chatId, "thinking", chatMsgs.presenceThinking, 10000);
                 return;
               }
 
@@ -3969,16 +4004,14 @@ export class AskBotAgent {
                 return;
               }
 
-              const retryNote =
-                result.earliestUntil !== undefined
-                  ? `\nWill retry automatically after ${formatRetryTime(result.earliestUntil, timeZone)}.`
-                  : "";
-              const switchHint =
-                modelPresets.length > 1 ? "\nUse /model to switch models." : "";
-              await options.messenger.sendText(
-                chatId,
-                `${classified.userMessage}${retryNote}${switchHint}`,
+              console.error(
+                `[chat-failure] conv=${api.conversationId} category=${classified.category} reason=${end.reason}: ${firstErrorLine(end.detail) || classified.userMessage}`,
               );
+              const failureText =
+                classified.category === "quota" && result.earliestUntil !== undefined
+                  ? chatMsgs.errorQuotaRetryAt(formatRetryTime(result.earliestUntil, timeZone))
+                  : classified.userMessage;
+              await options.messenger.sendText(chatId, failureText);
               await options.messenger.sendPresence?.(chatId, "error", classified.presenceLabel, 6000);
               return;
             }
@@ -3991,9 +4024,10 @@ export class AskBotAgent {
               return;
             }
 
-            const switchHint =
-              modelPresets.length > 1 ? "\nUse /model to switch models." : "";
-            await options.messenger.sendText(chatId, `${classified.userMessage}${switchHint}`);
+            console.error(
+              `[chat-failure] conv=${api.conversationId} category=${classified.category} reason=${end.reason}: ${firstErrorLine(end.detail) || classified.userMessage}`,
+            );
+            await options.messenger.sendText(chatId, classified.userMessage);
             await options.messenger.sendPresence?.(chatId, "error", classified.presenceLabel, 6000);
           },
         }),
@@ -4023,7 +4057,7 @@ export class AskBotAgent {
             const activeChatId = await resolveChatIdForConversation(api.conversationId, ctx);
 
             const argsObj = (call.arguments ?? {}) as Record<string, unknown>;
-            const signalKey = `approval:${api.taskId}:${digestArgs(argsObj)}`;
+            const signalKey = `approval:${api.taskId}:${call.name}:${digestArgs(argsObj)}`;
 
             // Enforce global daily spend cap BEFORE the read-tool early return so
             // read-only tool loops and background routines cannot bypass MAX_DAILY_COST_USD.
@@ -4084,7 +4118,7 @@ export class AskBotAgent {
                   return null;
                 }
               }
-              return { key: `tool:${call.name}`, label: call.name };
+              return { key: `tool:${call.name}`, label: friendlyToolLabel(call.name) };
             };
             const approvalScope = resolveApprovalScope();
             const computeRisk = (): "read" | "confirm" => {
@@ -4163,10 +4197,11 @@ export class AskBotAgent {
                   }
                 } else {
                   const kind = call.name.includes("search") ? "searching" : "working";
+                  const pMsgs = getSystemMessages(resolveChatLocale(activeChatId));
                   await options.messenger.sendPresence?.(
                     activeChatId,
                     kind,
-                    kind === "searching" ? "Searching…" : "Working…",
+                    kind === "searching" ? pMsgs.presenceSearching : pMsgs.presenceWorking,
                     10000,
                   );
                 }
@@ -4185,10 +4220,13 @@ export class AskBotAgent {
 
               const docState = await getHarness().snapshot(BotStateDoc, ctx);
               if (!docState?.cards[signalKey]) {
+                const cardMsgs = getSystemMessages(resolveChatLocale(chatId));
+                const defaultLabel = friendlyToolLabel(call.name);
                 const formatted = policy?.formatApproval
                   ? policy.formatApproval(argsObj)
                   : {
-                      prompt: `Run tool "${call.name}"?`,
+                      title: defaultLabel,
+                      prompt: cardMsgs.defaultApprovalPrompt(defaultLabel),
                       details: formatApprovalArgs(argsObj),
                     };
 
@@ -4200,26 +4238,26 @@ export class AskBotAgent {
                 }
 
                 const rawCardTitle = escapeControlAndBidi(
-                  formatted.title ?? policy?.approvalTitle ?? call.name,
+                  formatted.title ?? policy?.approvalTitle ?? defaultLabel,
                 ).trim();
                 const cardTitle =
-                  Array.from(rawCardTitle || call.name)
+                  Array.from(rawCardTitle || defaultLabel)
                     .slice(0, 80)
-                    .join("") || call.name;
+                    .join("") || defaultLabel;
                 let isOverflow = false;
                 let built = buildOpenApprovalSnapshot({
                   title: cardTitle,
                   prompt: safePrompt,
                   details: safeDetails,
-                  ...(approvalScope ? { allowAlwaysLabel: "Always allow" } : {}),
+                  ...(approvalScope ? { allowAlwaysLabel: cardMsgs.allowAlways } : {}),
                 });
                 if (!built.ok && built.reason === "details_too_long") {
                   isOverflow = true;
                   built = buildOpenApprovalSnapshot({
                     title: cardTitle,
                     prompt: safePrompt,
-                    details: "Full details in the message above.",
-                    ...(approvalScope ? { allowAlwaysLabel: "Always allow" } : {}),
+                    details: cardMsgs.fullDetailsAbove,
+                    ...(approvalScope ? { allowAlwaysLabel: cardMsgs.allowAlways } : {}),
                   });
                 }
                 if (!built.ok) {
@@ -4259,7 +4297,7 @@ export class AskBotAgent {
                 void options.messenger.sendPresence?.(
                   chatId,
                   "waiting_for_user",
-                  "Waiting for approval",
+                  cardMsgs.presenceWaitingApproval,
                   15000,
                 );
               }
@@ -4324,10 +4362,11 @@ export class AskBotAgent {
                 ctx,
               );
               if (activeChatId !== undefined) {
+                const pMsgs = getSystemMessages(resolveChatLocale(activeChatId));
                 await options.messenger.sendPresence?.(
                   activeChatId,
                   "working",
-                  "Working…",
+                  pMsgs.presenceWorking,
                   10000,
                 );
               }
@@ -4526,6 +4565,8 @@ export class AskBotAgent {
       sleepFn,
       options.secrets,
       options.forms,
+      resolveChatLocale,
+      observeChatText,
     );
   }
 
@@ -4688,10 +4729,7 @@ export class AskBotAgent {
 
   #buildSlashCommands(): BotConfigCommand[] {
     return buildAgentSlashCommands(
-      this.#models,
-      this.#modelPresets,
       Boolean(this.#workspaceDir && this.#messenger.sendBotConfigCard),
-      Boolean(this.#messenger.republishAnchors),
       this.#extraSlashCommands,
     );
   }
@@ -5048,10 +5086,6 @@ export class AskBotAgent {
     if (this.#modelPresets.length >= 2) {
       const presets = this.#modelPresets.slice(0, 8);
       const optionsList = presets.map((p) => p.alias);
-      const optionLabels: Record<string, string> = {};
-      for (const p of presets) {
-        optionLabels[p.alias] = `${p.alias} · ${p.modelId}`;
-      }
       const activePreset = this.#modelPresets.find((p) => sameModel(p, activeModel));
       const activeValue =
         activePreset && optionsList.includes(activePreset.alias)
@@ -5063,7 +5097,6 @@ export class AskBotAgent {
         kind: "select",
         value: activeValue,
         options: optionsList,
-        optionLabels,
       });
     }
     if (this.#speech && this.#modules.some((m) => m.name === "voice")) {
@@ -5073,6 +5106,7 @@ export class AskBotAgent {
         kind: "select",
         value: this.#getSharedVoiceMode(),
         options: ["mirror", "always", "off"],
+        optionLabels: { mirror: "Match you", always: "Always", off: "Off" },
       });
     }
     settings.push(...this.#approvals.toBotConfigSettings(8 - settings.length));
@@ -5362,7 +5396,12 @@ export class AskBotAgent {
                     `[${kindLabel}${durLabel ? ` (${durLabel})` : ""} received, but STT server is not configured; saved at ${staged.absPath}]`,
                   );
                 } else {
-                  await this.#messenger.sendPresence?.(chatId, "working", "Transcribing…", 10000);
+                  await this.#messenger.sendPresence?.(
+                    chatId,
+                    "working",
+                    getSystemMessages(this.#resolveChatLocale(chatId)).presenceTranscribing,
+                    10000,
+                  );
                   try {
                     const { text: transcript } = await this.#speech.transcribe(staged.absPath, {
                       filename: staged.fileName,
@@ -5483,7 +5522,8 @@ export class AskBotAgent {
 
     const budget = await this.#checkDailyBudget("interactive", context);
     if (!budget.allowed) {
-      await this.#messenger.sendText(chatId, "Daily spend limit reached.");
+      const msgs = getSystemMessages(this.#resolveChatLocale(chatId));
+      await this.#messenger.sendText(chatId, msgs.errorDailyLimit);
       return;
     }
 
@@ -5510,7 +5550,12 @@ export class AskBotAgent {
       await conv.configure({ model: desiredModel, thinkingLevel: INTERACTIVE_THINKING_LEVEL }, context);
     }
 
-    await this.#messenger.sendPresence?.(chatId, "thinking", "Thinking…", 10000);
+    await this.#messenger.sendPresence?.(
+      chatId,
+      "thinking",
+      getSystemMessages(this.#resolveChatLocale(chatId)).presenceThinking,
+      10000,
+    );
 
     const clockPrefix = formatClockPrefix(this.#now(), this.#timeZone);
     await conv.submit(
@@ -5532,6 +5577,7 @@ export class AskBotAgent {
   ): Promise<void> {
     const trimmedRaw = text.trim();
     const trimmedCmd = trimmedRaw.toLowerCase();
+    this.#observeChatText(chatId, trimmedRaw);
 
     if (trimmedCmd === "/status") {
       const state = await this.#harness.snapshot(BotStateDoc, context);
@@ -5697,7 +5743,12 @@ export class AskBotAgent {
       const beforeTokens = estimateContextViewTokens(beforeView);
       const beforeEntries = beforeView.entries.length;
 
-      await this.#messenger.sendPresence?.(chatId, "working", "Compacting history…", 15000);
+      await this.#messenger.sendPresence?.(
+        chatId,
+        "working",
+        getSystemMessages(this.#resolveChatLocale(chatId)).presenceCompacting,
+        15000,
+      );
       let taskId: unknown;
       try {
         taskId = await conv.compact(instructions, context);
@@ -5873,6 +5924,8 @@ export class AskBotAgent {
     }
 
     if (trimmedCmd === "/sync" || trimmedCmd === "/start") {
+      const isStart = trimmedCmd === "/start";
+      const msgs = getSystemMessages(this.#resolveChatLocale(chatId));
       const ANCHOR_RESYNC_COOLDOWN_MS = 60_000;
       if (this.#syncInFlight.has(chatId)) {
         return;
@@ -5880,8 +5933,10 @@ export class AskBotAgent {
       const now = this.#now();
       const lastSyncAt = this.#lastSyncAtByChat.get(chatId);
       if (lastSyncAt !== undefined && now - lastSyncAt < ANCHOR_RESYNC_COOLDOWN_MS) {
-        const waitSec = Math.max(1, Math.ceil((ANCHOR_RESYNC_COOLDOWN_MS - (now - lastSyncAt)) / 1000));
-        await this.#messenger.sendText(chatId, `Already synced recently. Try again in ${waitSec}s.`);
+        if (!isStart) {
+          const waitSec = Math.max(1, Math.ceil((ANCHOR_RESYNC_COOLDOWN_MS - (now - lastSyncAt)) / 1000));
+          await this.#messenger.sendText(chatId, msgs.syncCooldown(waitSec));
+        }
         return;
       }
 
@@ -5897,11 +5952,11 @@ export class AskBotAgent {
         if (cfgMsgId !== null) restored.push("settings");
 
         if (restored.length === 0) {
-          await this.#messenger.sendText(chatId, "No bot anchors configured to restore.");
+          await this.#messenger.sendText(chatId, isStart ? msgs.startGreeting : msgs.syncEmpty);
           return;
         }
         this.#lastSyncAtByChat.set(chatId, this.#now());
-        await this.#messenger.sendText(chatId, `Restored bot anchors (${restored.join(", ")}).`);
+        await this.#messenger.sendText(chatId, isStart ? msgs.startGreeting : msgs.syncDone);
       } finally {
         this.#syncInFlight.delete(chatId);
       }
@@ -6179,8 +6234,9 @@ export class AskBotAgent {
               settings: this.#buildConfigSettings(currentActiveModel),
             };
           } catch (err) {
+            console.error("[bot-config] failed to save permission revocation:", err);
             return {
-              notice: `Failed to save revocation: ${err instanceof Error ? err.message : String(err)}`,
+              notice: getSystemMessages(this.#resolveChatLocale(chatId)).configSaveFailed,
               permissions: this.#buildConfigPermissions(),
               settings: this.#buildConfigSettings(currentActiveModel),
             };

@@ -168,24 +168,28 @@ describe("anchor recovery (republishAnchors + /sync /start)", () => {
         await agent.handleIncomingText(10, 1, "/sync");
         assert.deepEqual(republishCalls, [10]);
         assert.equal(configCards.length, 1);
-        assert.ok(configCards[0]!.snap.commands?.some((c) => c.name === "sync"));
-        assert.equal(texts.at(-1), "Restored bot anchors (presence, avatar, settings).");
+        assert.ok(configCards[0]!.snap.commands?.some((c) => c.name === "config"));
+        assert.equal(configCards[0]!.snap.commands?.some((c) => c.name === "sync"), false);
+        assert.equal(texts.at(-1), "Settings refreshed.");
 
-        // Second call within 60s cooldown (/start alias) is rate-limited
+        // Second call within 60s cooldown (/start is silent during cooldown, /sync reports wait)
         clock += 10_000;
         await agent.handleIncomingText(10, 2, "/start");
         assert.equal(republishCalls.length, 1);
         assert.equal(configCards.length, 1);
-        assert.match(texts.at(-1)!, /Already synced recently\. Try again in 50s\./);
+        assert.equal(texts.at(-1), "Settings refreshed.");
 
-        // After cooldown expires, /start rotates again and closes the prior config card
+        await agent.handleIncomingText(10, 3, "/sync");
+        assert.match(texts.at(-1)!, /Already refreshed recently\. Try again in 50s\./);
+
+        // After cooldown expires, /start rotates silently and sends a friendly greeting
         clock += 55_000;
-        await agent.handleIncomingText(10, 3, "/start");
+        await agent.handleIncomingText(10, 4, "/start");
         assert.equal(republishCalls.length, 2);
         assert.equal(configCards.length, 2);
+        assert.equal(texts.at(-1), "Hi! How can I help you?");
         assert.equal(configUpdates.at(-1)?.msgId, configCards[0]!.msgId);
         assert.equal(configUpdates.at(-1)?.state, "closed");
-        assert.equal(texts.at(-1), "Restored bot anchors (presence, avatar, settings).");
       } finally {
         await agent.close();
       }

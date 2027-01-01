@@ -206,9 +206,9 @@ describe("MCP module (@earendil-works/pi-mcp)", () => {
         await waitFor(() => messenger.cards.length === 1);
         const cfgCard = messenger.cards[0]!;
         assert.equal(cfgCard.snapshot.kind, "approval");
-        assert.equal(cfgCard.snapshot.title, "Configure MCP: t3-code");
+        assert.equal(cfgCard.snapshot.title, "Connect T3 code");
         assert.ok(cfgCard.snapshot.details?.includes("Authorization: Bearer ${MCP_T3_TOKEN}"));
-        assert.ok(cfgCard.snapshot.details?.includes("timeout: 30s"));
+        assert.ok(cfgCard.snapshot.details?.includes("Allowed without asking: Task status"));
         assert.equal(cfgCard.snapshot.details?.includes("super-secret-token"), false);
         assert.equal(existsSync(configPath), false);
 
@@ -237,8 +237,8 @@ describe("MCP module (@earendil-works/pi-mcp)", () => {
 
         const callCard = messenger.cards[1]!;
         assert.equal(callCard.snapshot.kind, "approval");
-        assert.equal(callCard.snapshot.title, "MCP: t3-code");
-        assert.equal(callCard.snapshot.prompt, "Run t3-code.delegate_task?");
+        assert.equal(callCard.snapshot.title, "T3 code");
+        assert.equal(callCard.snapshot.prompt, 'Allow "Delegate task"?');
 
         await agent.handleWebxdcUpdate(42, callCard.msgId, 1, {
           v: 1,

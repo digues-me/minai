@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { formatApprovalArgs } from "../ask.ts";
+import { getSystemMessages, humanizeIdentifier, parseBotLocale } from "../i18n.ts";
 import type { ToolRisk } from "../tools.ts";
 import type { BotModule, BotModuleRuntime } from "./types.ts";
 import { commitWorkspaceChange } from "./workspace-git.ts";
@@ -955,10 +956,15 @@ export function createRoutinesModule(
           }
         });
         if (didPause) {
+          console.warn(
+            `[watch-paused] id=${watch.id} failures=${MAX_WATCH_FAILURES}: ${res.text.slice(0, 160)}`,
+          );
+          const msgs = getSystemMessages(parseBotLocale(process.env.BOT_LANG) ?? "en");
+          const label = humanizeIdentifier(watch.probe.tool);
           await runtimeRef.sendDirectMessage
             ?.(
               watch.ownerChatId,
-              `[Watch ${watch.id}] Paused after ${MAX_WATCH_FAILURES} probe failures: ${res.text.slice(0, 160)}`,
+              msgs.watchPausedNotice(label),
               `watch:${watch.id}`,
             )
             .catch((err) => logError(`watch ${watch.id} failure notice failed`, err));
@@ -1129,10 +1135,15 @@ export function createRoutinesModule(
           const targetChatId =
             r.ownerChatId ?? rt.ownerChatId ?? (await activeRuntime.getDefaultChatId?.().catch(() => undefined));
           if (targetChatId !== undefined) {
+            console.warn(
+              `[routine-paused] id=${r.id} failures=${MAX_ROUTINE_FAILURES}: ${errorMsg.slice(0, 160)}`,
+            );
+            const msgs = getSystemMessages(parseBotLocale(process.env.BOT_LANG) ?? "en");
+            const label = humanizeIdentifier(r.id);
             try {
               await activeRuntime.sendDirectMessage?.(
                 targetChatId,
-                `[Routine ${r.id}] Paused after ${MAX_ROUTINE_FAILURES} consecutive failures: ${errorMsg.slice(0, 160)}`,
+                msgs.routinePausedNotice(label),
                 `routine:${r.id}`,
               );
             } catch {
@@ -1768,6 +1779,75 @@ export function createRoutinesModule(
     ],
   });
 
+  const humanizeRoutineName = (raw: string): string => humanizeIdentifier(raw);
+
+  const humanizeSchedule = (raw: unknown, intervalMinutes: unknown): string => {
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      const dailyMatch = /^daily\s+(.+)$/i.exec(trimmed);
+      if (dailyMatch) return `every day at ${dailyMatch[1]}`;
+      const weekdaysMatch = /^weekdays\s+(.+)$/i.exec(trimmed);
+      if (weekdaysMatch) return `weekdays at ${weekdaysMatch[1]}`;
+      const everyMin = /^every\s+(\d+)\s*m$/i.exec(trimmed);
+      if (everyMin) {
+        const mins = Number(everyMin[1]);
+        if (mins >= 60 && mins % 60 === 0) return mins === 60 ? "every hour" : `every ${mins / 60} hours`;
+        return `every ${mins} minutes`;
+      }
+      return trimmed;
+    }
+    if (intervalMinutes !== undefined) {
+      const mins = Math.max(MIN_INTERVAL_MINUTES, Math.floor(Number(intervalMinutes)));
+      if (mins >= 60 && mins % 60 === 0) return mins === 60 ? "every hour" : `every ${mins / 60} hours`;
+      return `every ${mins} minutes`;
+    }
+    return "every hour";
+  };
+
+  const humanizeDate = (raw: unknown): string => {
+    const str = String(raw ?? "").trim();
+    const parsed = Date.parse(str);
+    if (!Number.isFinite(parsed)) return str;
+    try {
+      return new Intl.DateTimeFormat("en-GB", {
+        dateStyle: "medium",
+        timeStyle: "short",
+        timeZone: getDefaultTz(),
+      }).format(new Date(parsed));
+    } catch {
+      return str;
+    }
+  };
+
+  const humanizeWatchCondition = (op: unknown, value: unknown): string => {
+    const opStr = String(op ?? "").trim().toLowerCase();
+    const valStr = value !== undefined && value !== null ? String(value) : "";
+    switch (opStr) {
+      case "changed":
+        return "value changes";
+      case "equals":
+      case "eq":
+        return `equals "${valStr}"`;
+      case "not_equals":
+      case "neq":
+        return `is not "${valStr}"`;
+      case "contains":
+        return `contains "${valStr}"`;
+      case "not_contains":
+        return `does not contain "${valStr}"`;
+      case "lt":
+        return `drops below ${valStr}`;
+      case "lte":
+        return `is at most ${valStr}`;
+      case "gt":
+        return `goes above ${valStr}`;
+      case "gte":
+        return `is at least ${valStr}`;
+      default:
+        return valStr ? `${opStr} ${valStr}`.trim() : opStr || "matches condition";
+    }
+  };
+
   return {
     name: "routines",
     extension,
@@ -1782,72 +1862,89 @@ export function createRoutinesModule(
         approvalTitle: "Save routine",
         formatApproval: (args) => {
           const id = String(args.id ?? "");
-          const sched =
-            typeof args.schedule === "string"
-              ? args.schedule
-              : args.intervalMinutes !== undefined
-                ? `every ${Math.max(MIN_INTERVAL_MINUTES, Math.floor(Number(args.intervalMinutes)))}m`
-                : "every 60m";
-          const extras = [
-            args.maxRuns !== undefined ? `Max runs: ${String(args.maxRuns)}` : "",
-            args.expiresAt ? `Expires: ${String(args.expiresAt)}` : "",
-          ].filter(Boolean);
+          const label = humanizeRoutineName(id);
+          const sched = humanizeSchedule(args.schedule, args.intervalMinutes);
+          const detailsLines = [`Schedule: ${sched}`];
+          if (args.enabled === false) detailsLines.push("Starts paused");
+          if (args.maxRuns !== undefined) detailsLines.push(`Stops after: ${String(args.maxRuns)} runs`);
+          if (args.expiresAt) detailsLines.push(`Ends: ${humanizeDate(args.expiresAt)}`);
+          const promptText = String(args.prompt ?? "").trim();
+          if (promptText) detailsLines.push("", promptText);
           return {
-            title: `Routine: ${id}`,
-            prompt: `Save recurring routine "${id}" (${sched})?`,
-            details: `Schedule: ${sched}\nMax turns: ${args.maxTurns ?? 4}\nEnabled: ${args.enabled ?? true}${extras.length ? `\n${extras.join("\n")}` : ""}\n\nPrompt:\n${String(args.prompt ?? "")}`,
+            title: `Routine: ${label}`,
+            prompt: `Save routine "${label}" (${sched})?`,
+            details: detailsLines.join("\n"),
           };
         },
       },
       toggle_routine: {
         risk: "owner",
         allowAlways: false,
-        approvalTitle: "Enable routine",
+        approvalTitle: "Turn on routine",
         resolveRisk: (args) => (args.enabled === false ? "read" : "owner"),
-        formatApproval: (args) => ({
-          title: `Enable routine: ${String(args.id ?? "")}`,
-          prompt: `Enable recurring routine "${String(args.id ?? "")}"?`,
-          details: `Routine "${String(args.id ?? "")}" will start running automatically on its schedule.`,
-        }),
+        formatApproval: (args) => {
+          const label = humanizeRoutineName(String(args.id ?? ""));
+          return {
+            title: `Routine: ${label}`,
+            prompt: `Turn on "${label}"?`,
+            details: `"${label}" will run automatically on its schedule.`,
+          };
+        },
       },
       delete_routine: {
         risk: "confirm",
         allowAlways: false,
         approvalTitle: "Delete routine",
-        formatApproval: (args) => ({
-          title: `Delete routine: ${String(args.id ?? "")}`,
-          prompt: `Permanently delete routine "${String(args.id ?? "")}"?`,
-          details: `This removes workspace/routines/${String(args.id ?? "")}.md.`,
-        }),
+        formatApproval: (args) => {
+          const label = humanizeRoutineName(String(args.id ?? ""));
+          return {
+            title: "Delete routine",
+            prompt: `Permanently delete "${label}"?`,
+            details: `This permanently deletes "${label}" and stops it from running.`,
+          };
+        },
       },
       run_routine: {
         risk: "owner",
         allowAlways: false,
         approvalTitle: "Run routine",
-        formatApproval: (args) => ({
-          title: `Run routine: ${String(args.id ?? "")}`,
-          prompt: `Run routine "${String(args.id ?? "")}" now?`,
-          details: `Triggers an immediate background execution of "${String(args.id ?? "")}".`,
-        }),
+        formatApproval: (args) => {
+          const label = humanizeRoutineName(String(args.id ?? ""));
+          return {
+            title: "Run routine",
+            prompt: `Run "${label}" now?`,
+            details: `Starts "${label}" right away.`,
+          };
+        },
       },
       watch_create: {
         risk: "owner",
         allowAlways: false,
-        approvalTitle: "Create watch",
+        approvalTitle: "Monitor update",
         resolveRisk: (args) => resolveWatchRisk(args),
         formatApproval: (args) => {
+          const label = humanizeRoutineName(String(args.tool ?? "update"));
+          const everySec = Number(args.everySeconds ?? WATCH_DEFAULT_SECONDS);
+          const cadence =
+            everySec >= 60 && everySec % 60 === 0
+              ? everySec === 60
+                ? "every minute"
+                : `every ${everySec / 60} minutes`
+              : `every ${everySec}s`;
           const formattedArgs = formatApprovalArgs(args.args);
-          const argsSection =
-            formattedArgs === "(no arguments)"
-              ? "Args: (no arguments)"
-              : `Args:\n${formattedArgs
-                  .split("\n")
-                  .map((line) => `  ${line}`)
-                  .join("\n")}`;
+          const detailsLines = [
+            `Checks: ${label} (${cadence})`,
+            `When: ${humanizeWatchCondition(args.op, args.value)}`,
+          ];
+          if (args.notify) detailsLines.push(`Message: ${String(args.notify)}`);
+          if (args.agentPrompt) detailsLines.push(`Then I will: ${String(args.agentPrompt)}`);
+          if (formattedArgs !== "(no arguments)") {
+            detailsLines.push("", formattedArgs);
+          }
           return {
-            title: `Watch: ${String(args.tool ?? "probe")}`,
-            prompt: `Create watch polling "${String(args.tool ?? "")}" every ${args.everySeconds ?? WATCH_DEFAULT_SECONDS}s?`,
-            details: `Tool: ${String(args.tool ?? "")}\n${argsSection}\nCondition: ${String(args.op ?? "")} ${String(args.value ?? "")}\nNotify: ${String(args.notify ?? "")}${args.agentPrompt ? `\nAgent prompt: ${String(args.agentPrompt)}` : ""}`,
+            title: `Monitor: ${label}`,
+            prompt: `Check "${label}" ${cadence}?`,
+            details: detailsLines.join("\n"),
           };
         },
       },

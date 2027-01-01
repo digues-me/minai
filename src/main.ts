@@ -23,6 +23,7 @@ import { createSpeechClientFromEnv, parseVoiceReplyMode } from "./speech.ts";
 import { SecretManager, type SecretsVaultBackend } from "./secrets.ts";
 import { FormManager } from "./form.ts";
 import { createExampleTools, type RegisteredBotTool } from "./tools.ts";
+import { parseBotLocale } from "./i18n.ts";
 import { createWebSearchTool } from "./web-search.ts";
 
 function requireEnv(name: string): string {
@@ -189,9 +190,9 @@ async function main(): Promise<void> {
         }),
         policy: {
           risk: bashRisk,
-          approvalTitle: "Run shell command",
+          approvalTitle: "Run command",
           formatApproval: (args) => ({
-            prompt: "Run shell command?",
+            prompt: "Run this command?",
             details: String(args.command ?? ""),
           }),
         },
@@ -268,6 +269,7 @@ async function main(): Promise<void> {
     compactThresholdTokens,
     compactKeepRecentTokens,
     timeZone,
+    locale: parseBotLocale(process.env.BOT_LANG),
     speech,
     defaultVoiceReplyMode,
     imageProcessor,

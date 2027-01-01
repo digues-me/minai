@@ -67,19 +67,19 @@ export function classifyToolCategory(
 
 const DEFAULT_SARCASTIC_FALLBACKS: Record<NarratorInput["kind"], readonly string[]> = {
   image: [
-    "barrejant píxels a ull, un segon",
-    "negociant amb la GPU perquè no es queixi",
+    "preparant la imatge, un moment",
+    "donant els últims retocs a la imatge",
     "buscant la millor llum per a la imatge",
   ],
   t3: [
-    "encarregant la feina a T3 Code",
-    "revisant fonts i contrastant dades",
-    "esperant que T3 Code enllesteixi la feina",
+    "posant-me amb el que m'has demanat",
+    "revisant-ho tot amb calma",
+    "encara hi estic treballant, un moment",
   ],
   local: [
-    "remenant dades en segon pla",
-    "fent la feina pesada sense bloquejar-te el xat",
-    "revisant fonts i lligant caps",
+    "hi estic treballant, un moment",
+    "revisant la informació per a tu",
+    "lligant caps per donar-te una bona resposta",
   ],
 };
 
@@ -169,9 +169,9 @@ export function createTaskNarrator(options: {
 
       const category = input.toolCategory ?? "general";
       const promptLines = [
-        "Escriu entre 3 i 5 frases molt curtes en catala (maxim 65 caracters cadascuna, en minuscules, sense punt final) sobre el que esta fent un assistent en segon pla.",
-        "To: ironic, simpatic i lleugerament sarcastic (estil: 'ostres, ara em fa obrir el Chrome, vinga som-hi'), mai ofensiu ni tecnic.",
-        "No assumeixis que es tracta de codi, tests o un repositori tret que l'accio general sigui 'code' o 'tests' (una tasca 't3' pot ser una recerca web o qualsevol encàrrec).",
+        "Escriu entre 3 i 5 frases molt curtes en catala (maxim 65 caracters cadascuna, en minuscules, sense punt final) sobre el que esta fent un assistent mentre prepara la resposta.",
+        "To: proper, simpatic i planer (estil: 'un segon que t'ho miro amb calma', 'ja gairebe ho tinc llest'), mai ofensiu ni tecnic.",
+        "Prohibit fer servir paraules tecniques o noms d'eines (mai diguis GPU, Chrome, T3, MCP, JSON, API, servidor, codi, tests, logs ni repositori): escriu per a algu gens tecnic.",
         "Respon NOMES amb un array JSON de strings, sense text extra.",
         `Tipus de tasca: ${input.kind}`,
         `Accio general: ${category}`,

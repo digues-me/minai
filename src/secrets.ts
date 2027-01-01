@@ -448,12 +448,12 @@ export class SecretManager {
     try {
       unsealed = unsealSecretValues(pending.snapshot.handoff_pk, pending.privateKey, action.sealed);
     } catch {
-      return rotateForRetry("Could not decrypt secret, please try again");
+      return rotateForRetry("Could not read what you sent, please try again");
     }
 
     const validated = validateSecretPlaintextValues(pending.snapshot, unsealed);
     if (!validated.ok) {
-      return rotateForRetry("Missing or invalid required fields, please try again");
+      return rotateForRetry("Some required fields are missing or invalid, please try again");
     }
 
     const label = pending.snapshot.title ?? pending.snapshot.prompt.slice(0, 60);
@@ -466,7 +466,7 @@ export class SecretManager {
         savedVaultName = name;
       }
     } catch {
-      return rotateForRetry("Could not save secret, please try again");
+      return rotateForRetry("Could not save your credentials, please try again");
     }
 
     // Register values in memory behind an opaque handle and in the scrubber.

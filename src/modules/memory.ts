@@ -208,10 +208,12 @@ export function createMemoryModule(workspaceDir: string, opts?: { now?: () => nu
       memory_propose_update: {
         risk: "owner",
         allowAlways: false,
-        approvalTitle: "Update MEMORY.md",
+        approvalTitle: "Remember this",
         formatApproval: (args) => ({
-          prompt: "Add this fact to long-term MEMORY.md?",
-          details: `Add: - ${String(args.bullet ?? "")}\nReason: ${String(args.reason ?? "")}`,
+          prompt: "Save this to memory?",
+          details: args.reason
+            ? `${String(args.bullet ?? "")}\n\nWhy: ${String(args.reason)}`
+            : String(args.bullet ?? ""),
         }),
       },
     },

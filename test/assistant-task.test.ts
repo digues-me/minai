@@ -75,8 +75,10 @@ describe("task narrator", () => {
     const t3Initial = initialTaskPhrases("t3");
     assert.ok(t3Initial.length >= 2);
     assert.ok(
-      t3Initial.every((p) => !/repositori|\btest\b/i.test(p)),
-      "t3 initial phrases should stay neutral and not assume a git repository",
+      [...initialTaskPhrases("local"), ...initialTaskPhrases("image"), ...t3Initial].every(
+        (p) => !/repositori|\btest\b|\bgpu\b|\bt3\b|\bmcp\b|\bchrome\b|\bjson\b/i.test(p),
+      ),
+      "initial task phrases should stay plain and free of technical jargon",
     );
 
     const batch = await narrator.generateBatch({

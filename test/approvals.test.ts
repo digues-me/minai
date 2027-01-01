@@ -245,11 +245,11 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
         await waitFor(() => messenger.texts.length === 3);
         assert.match(messenger.texts[2]!.text, /save_note/);
 
-        // /config shows toggle for Allow: save_note
+        // /config shows toggle for Allow: Save note
         await agent.handleIncomingText(10, 4, "/config");
         const latestConfig = messenger.configCards.at(-1)!;
-        const allowSetting = latestConfig.snapshot.settings.find((s) => s.label === "Allow: save_note");
-        assert.ok(allowSetting, "Expected Allow: save_note toggle in bot-config");
+        const allowSetting = latestConfig.snapshot.settings.find((s) => s.label === "Allow: Save note");
+        assert.ok(allowSetting, "Expected Allow: Save note toggle in bot-config");
         assert.equal(allowSetting.value, true);
 
         // Toggling it off revokes always-allow
@@ -390,7 +390,7 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
 
         // Card 3: second t3_thread_send skipped approval, t3_thread_delete still asks!
         await waitFor(() => messenger.cards.length === 3);
-        assert.equal(messenger.cards[2]!.snapshot.prompt, "Run t3-code.t3_thread_delete?");
+        assert.equal(messenger.cards[2]!.snapshot.prompt, 'Allow "T3 thread delete"?');
         assert.equal(
           calls.filter((c) => c.name === "t3_thread_send").length,
           2,
@@ -546,7 +546,7 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
 
         // Card 5: srv.send_msg on v2 MUST require approval again (fingerprint changed)
         await waitFor(() => messenger.cards.length === 5);
-        assert.equal(messenger.cards[4]!.snapshot.prompt, "Run srv.send_msg?");
+        assert.equal(messenger.cards[4]!.snapshot.prompt, 'Allow "Send msg"?');
         await agent.handleWebxdcUpdate(10, messenger.cards[4]!.msgId, 1, {
           v: 1,
           action: "answer",
@@ -638,7 +638,7 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
 
         assert.equal(messenger.texts.length, 1);
         const detailMsg = messenger.texts[0]!.text;
-        assert.match(detailMsg, /^MCP: mail — Run mail\.send_email\?\n\n/);
+        assert.match(detailMsg, /^Mail — Allow "Send email"\?\n\n/);
         assert.ok(detailMsg.includes("To: marc@ondori.dev"));
         assert.ok(detailMsg.includes("Subject: Factura"));
         assert.ok(detailMsg.includes(`Body:\n  | ${longBody}`));
@@ -652,6 +652,90 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
           options: ["deny"],
         });
         await waitFor(() => messenger.texts.length === 2);
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("isolates approval signalKey by tool name when two tools share identical arguments", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "minai-approvals-sigkey-"));
+    try {
+      const { defineTool } = await import("@earendil-works/pi-durable");
+      const { obj, str } = await import("@earendil-works/pi-schema");
+      const executed: string[] = [];
+      const SharedParams = obj({ id: str() });
+      const toolA = defineTool({
+        name: "archive_item",
+        description: "Archive an item",
+        parameters: SharedParams,
+        execute: async () => {
+          executed.push("archive_item");
+          return { output: [{ type: "text", text: "archived" }] };
+        },
+      });
+      const toolB = defineTool({
+        name: "delete_item",
+        description: "Delete an item",
+        parameters: SharedParams,
+        execute: async () => {
+          executed.push("delete_item");
+          return { output: [{ type: "text", text: "deleted" }] };
+        },
+      });
+
+      const faux = fauxProvider();
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const model = faux.getModel();
+
+      faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall("archive_item", { id: "42" }),
+            fauxToolCall("delete_item", { id: "42" }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("Done."),
+      ]);
+
+      const messenger = new FakeMessenger();
+      const agent = await AskBotAgent.open({
+        sqlitePath: join(dir, "bot.sqlite"),
+        models,
+        model: { provider: model.provider, modelId: model.id },
+        messenger,
+        tools: [
+          { tool: toolA, policy: { risk: "confirm", allowAlways: false } },
+          { tool: toolB, policy: { risk: "confirm", allowAlways: false } },
+        ],
+      });
+
+      try {
+        await agent.handleIncomingText(10, 1, "Handle item 42");
+        await waitFor(() => messenger.cards.length >= 1);
+        const firstCard = messenger.cards[0]!;
+        assert.equal(firstCard.snapshot.prompt, 'Allow "Archive item"?');
+        await agent.handleWebxdcUpdate(10, firstCard.msgId, 1, {
+          v: 1,
+          action: "answer",
+          options: ["approve"],
+        });
+
+        await waitFor(() => messenger.cards.length >= 2);
+        const secondCard = messenger.cards[1]!;
+        assert.equal(secondCard.snapshot.prompt, 'Allow "Delete item"?');
+        await agent.handleWebxdcUpdate(10, secondCard.msgId, 1, {
+          v: 1,
+          action: "answer",
+          options: ["deny"],
+        });
+
+        await waitFor(() => messenger.texts.length === 1);
+        assert.deepEqual(executed, ["archive_item"]);
       } finally {
         await agent.close();
       }

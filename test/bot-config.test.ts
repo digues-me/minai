@@ -76,7 +76,7 @@ describe("minai bot-config v1", () => {
 
       const snap2 = await applyBotConfigAction(dir, snap1, validEdit);
       assert.equal(snap2.seq, 2);
-      assert.equal(snap2.notice, "Saved SOUL.md");
+      assert.equal(snap2.notice, "Saved Personality");
       assert.equal(readFileSync(join(dir, "SOUL.md"), "utf8"), "Be concise in Catalan.");
 
       // Stale baseRev must trigger conflict notice and keep disk content intact.
@@ -86,7 +86,7 @@ describe("minai bot-config v1", () => {
       );
       assert.ok(staleEdit);
       const snap3 = await applyBotConfigAction(dir, snap2, staleEdit);
-      assert.match(snap3.notice ?? "", /Conflict/i);
+      assert.match(snap3.notice ?? "", /changed recently/i);
       assert.equal(readFileSync(join(dir, "SOUL.md"), "utf8"), "Be concise in Catalan.");
 
       // Toggle routine on disk.
