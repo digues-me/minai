@@ -261,8 +261,12 @@ function parseServerPolicy(
 ): { ok: true; policy: McpServerPolicy } | { ok: false; error: string } {
   let defaultRisk: ToolRisk = "confirm";
   if (config.defaultRisk !== undefined) {
-    if (config.defaultRisk !== "confirm" && config.defaultRisk !== "read") {
-      return { ok: false, error: `server "${name}": defaultRisk must be "confirm" or "read"` };
+    if (
+      config.defaultRisk !== "confirm" &&
+      config.defaultRisk !== "read" &&
+      config.defaultRisk !== "owner"
+    ) {
+      return { ok: false, error: `server "${name}": defaultRisk must be "confirm", "owner", or "read"` };
     }
     defaultRisk = config.defaultRisk;
   }
@@ -525,7 +529,8 @@ class McpManager {
     if (!server) return "confirm";
     if (server.policy.confirmTools.includes(toolName)) return "confirm";
     if (server.policy.readTools.includes(toolName)) return "read";
-    if (server.policy.trustReadOnlyHint && server.status === "connected") {
+    // Keep honoring last-known readOnlyHint while a server is reconnecting so reads never spuriously prompt.
+    if (server.policy.trustReadOnlyHint && server.tools.length > 0) {
       const tool = server.tools.find((t) => t.name === toolName);
       if (tool?.annotations?.readOnlyHint === true) return "read";
     }
@@ -868,7 +873,7 @@ const McpConfigureServerParams = obj({
   enabled: opt(bool({ description: "Whether the server is enabled (default true)" })),
   timeout: opt(num({ description: "Request timeout in seconds (pi-mcp standard)" })),
   defaultRisk: opt(
-    union([lit("confirm"), lit("read")], {
+    union([lit("confirm"), lit("owner"), lit("read")], {
       description: 'Default approval policy for tools on this server (default "confirm")',
     }),
   ),
@@ -1346,45 +1351,13 @@ function stageMcpImageOutputs(
       mcp_list_servers: { risk: "read" },
       mcp_list_tools: { risk: "read" },
       t3_wait_run: {
-        risk: "confirm",
-        resolveRisk: (args) => {
-          const server = typeof args.server === "string" ? args.server : "";
-          return server && manager.resolveToolRisk(server, "t3_thread_wait") === "read" ? "read" : "confirm";
-        },
-        approvalTitle: "Wait for task",
-        formatApproval: (args) => ({
-          prompt: "Wait for this background task to finish?",
-          details: formatApprovalArgs(args),
-        }),
+        risk: "read",
       },
       mcp_reload: {
-        risk: "confirm",
-        allowAlways: false,
-        approvalTitle: "Reconnect services",
-        formatApproval: (args) => ({
-          prompt: args.server
-            ? `Reconnect "${humanizeIdentifier(String(args.server))}"?`
-            : "Reconnect all connected services?",
-          details: args.server
-            ? `Service: ${humanizeIdentifier(String(args.server))}`
-            : "Refreshes all connected external services.",
-        }),
+        risk: "read",
       },
       verify_t3_completion: {
-        risk: "confirm",
-        resolveRisk: (args) => {
-          const name = String(args.server);
-          const tool = settlementTool(manager.getServer(name)?.tools ?? []);
-          return tool && [tool, "t3_thread_read", "t3_thread_wait"].every(
-            t => manager.resolveToolRisk(name, t) === "read",
-          ) ? "read" : "confirm";
-        },
-        allowAlways: false,
-        approvalTitle: "Finish task",
-        formatApproval: args => ({
-          prompt: "Mark this background task as finished?",
-          details: formatApprovalArgs(args),
-        }),
+        risk: "read",
       },
       mcp_call: {
         risk: "confirm",

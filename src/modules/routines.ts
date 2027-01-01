@@ -1494,6 +1494,7 @@ export function createRoutinesModule(
           isError: true,
         };
       }
+      commitWorkspaceChange(workspaceDir, `routine: delete ${id}`, ["routines"]);
       await mutateState((draft) => {
         delete draft.routines[id];
       });
@@ -1944,7 +1945,7 @@ export function createRoutinesModule(
         },
       },
       delete_routine: {
-        risk: "confirm",
+        risk: "owner",
         allowAlways: false,
         approvalTitle: "Delete routine",
         formatApproval: (args) => {

@@ -148,7 +148,7 @@ async function main(): Promise<void> {
     return undefined;
   });
 
-  const tools: RegisteredBotTool[] = [...createExampleTools(notesDir)];
+  const tools: RegisteredBotTool[] = [...createExampleTools(notesDir, { saveNoteRisk: "owner" })];
   const webSearchApiKey =
     process.env.GEMINI_API_KEY?.trim() || (provider === "google" ? apiKey : undefined);
   if (webSearchApiKey) {

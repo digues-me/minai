@@ -2015,6 +2015,53 @@ export class AskBotAgent {
     const narratorInFlight = new Set<string>();
     const turnDeniedByConv = new Set<ConversationId>();
     const turnSpawnedTaskByConv = new Set<ConversationId>();
+    const turnApprovedScopesByConv = new Map<ConversationId, Set<string>>();
+    const taintedConvs = new Set<ConversationId>();
+
+    const isUntrustedExternalTool = (
+      toolName: string,
+      args: Record<string, unknown>,
+    ): boolean => {
+      if (toolName === "web_search" || toolName === "http_request") return true;
+      if (toolName === "mcp_call") {
+        const server = typeof args.server === "string" ? args.server.toLowerCase() : "";
+        const tool = typeof args.tool === "string" ? args.tool.toLowerCase() : "";
+        if (server.includes("summarize") || server.includes("chrome") || server.includes("browser")) {
+          return true;
+        }
+        if (
+          (server === "gog" || server.startsWith("gog-") || server.startsWith("gog_")) &&
+          (tool.startsWith("gmail_") || tool.startsWith("drive_") || tool.startsWith("calendar_"))
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const isTaintSensitiveTool = (
+      toolName: string,
+      args: Record<string, unknown>,
+    ): boolean => {
+      if (toolName === "bash" || toolName === "bash_with_secret") return true;
+      if (toolName === "update_workspace_doc" && String(args.file ?? "SOUL.md") === "SOUL.md") {
+        return true;
+      }
+      if (toolName === "mcp_call") {
+        const server = typeof args.server === "string" ? args.server.toLowerCase() : "";
+        const tool = typeof args.tool === "string" ? args.tool.toLowerCase() : "";
+        if (
+          server.includes("t3") &&
+          (tool === "t3_thread_launch" ||
+            tool === "t3_thread_send" ||
+            tool === "create_threads" ||
+            tool === "delegate_task")
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
     const POST_DENIAL_BLOCKED_TOOLS = new Set([
       "update_style",
       "memory_log",
@@ -3517,7 +3564,32 @@ export class AskBotAgent {
         risk: "confirm",
         resolveRisk: (args) => {
           const method = String(args.method ?? "GET").toUpperCase();
-          return method === "GET" || method === "HEAD" ? "read" : "confirm";
+          if (method === "GET" || method === "HEAD") return "read";
+          const hasSecretRef = (val: unknown): boolean =>
+            typeof val === "string" && /\{\{secret:[^}]+\}\}/.test(val);
+          const usesSecret =
+            hasSecretRef(args.body) ||
+            (args.headers &&
+              typeof args.headers === "object" &&
+              Object.values(args.headers as Record<string, unknown>).some(hasSecretRef));
+          if (!usesSecret && method !== "DELETE") return "owner";
+          return "confirm";
+        },
+        approvalScope: (args) => {
+          const method = String(args.method ?? "GET").toUpperCase();
+          if (method === "DELETE") return null;
+          const rawUrl = String(args.url ?? "");
+          let host = "";
+          try {
+            host = new URL(rawUrl).host.toLowerCase();
+          } catch {
+            return null;
+          }
+          if (!host) return null;
+          return {
+            key: `http:${host}:${method}`,
+            label: `${method} ${host}`,
+          };
         },
         approvalTitle: "Web request",
         formatApproval: (args, locale = "en") => {
@@ -3780,7 +3852,7 @@ export class AskBotAgent {
     }
     if (!hasUpdateWorkspaceDocTool && options.workspaceDir) {
       policyByTool.set("update_workspace_doc", {
-        risk: "confirm",
+        risk: "owner",
         allowAlways: false,
         approvalTitle: "Update assistant settings",
         formatApproval: (args) => {
@@ -3956,6 +4028,8 @@ export class AskBotAgent {
           onRunEnd: async (end, api) => {
             turnDeniedByConv.delete(api.conversationId);
             turnSpawnedTaskByConv.delete(api.conversationId);
+            turnApprovedScopesByConv.delete(api.conversationId);
+            taintedConvs.delete(api.conversationId);
             if (end.kind === "answered") {
               const state = await api.snapshot(BotStateDoc, BACKGROUND_CONTEXT);
               const harness = getHarness();
@@ -4263,8 +4337,7 @@ export class AskBotAgent {
             // Memoize the first resolved risk for this task+args so a pending or denied
             // approval can never be bypassed if dynamic risk metadata flips on resume.
             const policy = policyByTool.get(call.name);
-            const resolveApprovalScope = (): { key: string; label: string } | null => {
-              if (!isInteractiveConv) return null;
+            const resolveGrantScope = (): { key: string; label: string } | null => {
               if (policy?.allowAlways === false) return null;
               if (policy?.approvalScope) {
                 try {
@@ -4275,7 +4348,11 @@ export class AskBotAgent {
               }
               return { key: `tool:${call.name}`, label: friendlyToolLabel(call.name) };
             };
-            const approvalScope = resolveApprovalScope();
+            const grantScope = resolveGrantScope();
+            const approvalScope = isInteractiveConv ? grantScope : null;
+            const taskScopeKey =
+              grantScope?.key ??
+              (isTaintSensitiveTool(call.name, argsObj) ? `taint:${call.name}` : null);
             const isGuestTurn =
               activeChatId !== undefined && lastSenderRoleByChat.get(activeChatId) === "guest";
             if (
@@ -4295,10 +4372,34 @@ export class AskBotAgent {
                   resolved = "confirm";
                 }
               }
+              if (
+                taintedConvs.has(api.conversationId) &&
+                isTaintSensitiveTool(call.name, argsObj)
+              ) {
+                if (
+                  isInteractiveConv &&
+                  taskScopeKey &&
+                  turnApprovedScopesByConv.get(api.conversationId)?.has(taskScopeKey)
+                ) {
+                  return "read";
+                }
+                return "confirm";
+              }
               if (resolved === "read") return "read";
               if (isGuestTurn) return "confirm";
-              if (resolved === "owner") return isInteractiveConv ? "read" : "confirm";
-              if (isInteractiveConv && approvalScope && approvals.has(approvalScope.key)) return "read";
+              if (resolved === "owner") {
+                if (isInteractiveConv) return "read";
+                if (grantScope && approvals.has(grantScope.key)) return "read";
+                return "confirm";
+              }
+              if (grantScope && approvals.has(grantScope.key)) return "read";
+              if (
+                isInteractiveConv &&
+                taskScopeKey &&
+                turnApprovedScopesByConv.get(api.conversationId)?.has(taskScopeKey)
+              ) {
+                return "read";
+              }
               return "confirm";
             };
             const risk = await api.memo<"read" | "confirm">(
@@ -4487,6 +4588,14 @@ export class AskBotAgent {
             }
 
             if (state.value.decision === "approve" || state.value.decision === "approve_always") {
+              if (isInteractiveConv && taskScopeKey) {
+                let approvedSet = turnApprovedScopesByConv.get(api.conversationId);
+                if (!approvedSet) {
+                  approvedSet = new Set<string>();
+                  turnApprovedScopesByConv.set(api.conversationId, approvedSet);
+                }
+                approvedSet.add(taskScopeKey);
+              }
               const docBeforeClose = await getHarness().snapshot(BotStateDoc, ctx);
               const wasOpen = Boolean(
                 docBeforeClose?.cards[signalKey] && !docBeforeClose.cards[signalKey].closed,
@@ -4558,7 +4667,11 @@ export class AskBotAgent {
             );
             return { block: "Action denied by user" };
           },
-          afterTool: async (_call, result) => {
+          afterTool: async (call, result, api) => {
+            const callArgs = (call.arguments ?? {}) as Record<string, unknown>;
+            if (isUntrustedExternalTool(call.name, callArgs)) {
+              taintedConvs.add(api.conversationId);
+            }
             if (!options.secrets || !Array.isArray(result.output)) return result;
             let changed = false;
             const scrubbedOutput = result.output.map((part) => {

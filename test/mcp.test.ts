@@ -443,27 +443,18 @@ describe("MCP module (@earendil-works/pi-mcp)", () => {
           options: ["approve"],
         });
 
-        // Card 2: broken server
+        // Card 2: broken server — corrupt mcp.json right after approving so mcp_reload (risk: read) surfaces the error
         await waitFor(() => messenger.cards.length === 2);
         await agent.handleWebxdcUpdate(70, messenger.cards[1]!.msgId, 1, {
           v: 1,
           action: "answer",
           options: ["approve"],
         });
-
-        // Wait for Card 3 (mcp_reload now requires approval) and verify broken client was closed
-        await waitFor(() => messenger.cards.length === 3);
-        assert.equal(closedAfterListFail, true);
-
-        // Corrupt mcp.json before approving reload
+        await waitFor(() => closedAfterListFail === true);
         writeFileSync(configPath, "{ invalid json", "utf8");
-        await agent.handleWebxdcUpdate(70, messenger.cards[2]!.msgId, 1, {
-          v: 1,
-          action: "answer",
-          options: ["approve"],
-        });
 
         await waitFor(() => messenger.texts.length === 1);
+        assert.equal(messenger.cards.length, 2, "mcp_reload runs as read without an approval card");
       } finally {
         await agent.close();
       }

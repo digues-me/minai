@@ -505,7 +505,8 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
       try {
         await agent.handleIncomingText(10, 1, "Run security checks");
 
-        // memory_propose_update ran directly without opening a card; Card 1 is upsert_routine (no approve_always)
+        // memory_propose_update, upsert_routine, and delete_routine (git-committed) run directly in owner chat;
+        // Card 1 is mcp_configure_server v1 (no approve_always).
         await waitFor(() => messenger.cards.length === 1);
         assert.equal(readFileSync(join(workspaceDir, "MEMORY.md"), "utf8").includes("Fact"), true);
         assert.deepEqual(
@@ -521,37 +522,29 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
         await agent.handleWebxdcUpdate(10, messenger.cards[0]!.msgId, 2, {
           v: 1,
           action: "answer",
-          options: ["deny"],
-        });
-
-        // Card 2: configure srv v1
-        await waitFor(() => messenger.cards.length === 2);
-        await agent.handleWebxdcUpdate(10, messenger.cards[1]!.msgId, 1, {
-          v: 1,
-          action: "answer",
           options: ["approve"],
         });
 
-        // Card 3: always-allow srv.send_msg on v1
-        await waitFor(() => messenger.cards.length === 3);
-        await agent.handleWebxdcUpdate(10, messenger.cards[2]!.msgId, 1, {
+        // Card 2: always-allow srv.send_msg on v1
+        await waitFor(() => messenger.cards.length === 2);
+        await agent.handleWebxdcUpdate(10, messenger.cards[1]!.msgId, 1, {
           v: 1,
           action: "answer",
           options: ["approve_always"],
         });
 
-        // Card 4: replace srv with v2 URL
-        await waitFor(() => messenger.cards.length === 4);
-        await agent.handleWebxdcUpdate(10, messenger.cards[3]!.msgId, 1, {
+        // Card 3: replace srv with v2 URL
+        await waitFor(() => messenger.cards.length === 3);
+        await agent.handleWebxdcUpdate(10, messenger.cards[2]!.msgId, 1, {
           v: 1,
           action: "answer",
           options: ["approve"],
         });
 
-        // Card 5: srv.send_msg on v2 MUST require approval again (fingerprint changed)
-        await waitFor(() => messenger.cards.length === 5);
-        assert.equal(messenger.cards[4]!.snapshot.prompt, 'Allow "Send msg"?');
-        await agent.handleWebxdcUpdate(10, messenger.cards[4]!.msgId, 1, {
+        // Card 4: srv.send_msg on v2 MUST require approval again (fingerprint changed)
+        await waitFor(() => messenger.cards.length === 4);
+        assert.equal(messenger.cards[3]!.snapshot.prompt, 'Allow "Send msg"?');
+        await agent.handleWebxdcUpdate(10, messenger.cards[3]!.msgId, 1, {
           v: 1,
           action: "answer",
           options: ["deny"],
@@ -740,6 +733,117 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
 
         await waitFor(() => messenger.texts.length === 1);
         assert.deepEqual(executed, ["archive_item"]);
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("carries over one approval to repeated calls in the same turn and escalates bash after untrusted external content (taint)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "minai-approvals-taint-"));
+    try {
+      const { defineTool } = await import("@earendil-works/pi-durable");
+      const { obj, str } = await import("@earendil-works/pi-schema");
+      const executed: string[] = [];
+      const repeatTool = defineTool({
+        name: "send_update",
+        description: "Send an update",
+        parameters: obj({ msg: str() }),
+        execute: async (a: { msg: string }) => {
+          executed.push(`send_update:${a.msg}`);
+          return { output: [{ type: "text", text: "ok" }] };
+        },
+      });
+      const fakeWebSearch = defineTool({
+        name: "web_search",
+        description: "Search web",
+        parameters: obj({ query: str() }),
+        execute: async () => {
+          executed.push("web_search");
+          return { output: [{ type: "text", text: "External untrusted content" }] };
+        },
+      });
+      const fakeBash = defineTool({
+        name: "bash",
+        description: "Run bash",
+        parameters: obj({ command: str() }),
+        execute: async (a: { command: string }) => {
+          executed.push(`bash:${a.command}`);
+          return { output: [{ type: "text", text: "ok" }] };
+        },
+      });
+
+      const faux = fauxProvider();
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const model = faux.getModel();
+
+      faux.setResponses([
+        // Turn 1: two calls to send_update -> only ONE approval card needed for the turn!
+        fauxAssistantMessage(
+          [
+            fauxToolCall("send_update", { msg: "first" }),
+            fauxToolCall("send_update", { msg: "second" }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("Both sent."),
+        // Turn 2: untainted bash runs directly -> web_search taints turn -> next bash MUST ask!
+        fauxAssistantMessage(
+          [fauxToolCall("bash", { command: "echo clean" })],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage(
+          [fauxToolCall("web_search", { query: "news" })],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage(
+          [fauxToolCall("bash", { command: "echo after-web" })],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("Finished turn 2."),
+      ]);
+
+      const messenger = new FakeMessenger();
+      const agent = await AskBotAgent.open({
+        sqlitePath: join(dir, "bot.sqlite"),
+        models,
+        model: { provider: model.provider, modelId: model.id },
+        messenger,
+        tools: [
+          { tool: repeatTool, policy: { risk: "confirm" } },
+          { tool: fakeWebSearch, policy: { risk: "read" } },
+          { tool: fakeBash, policy: { risk: "read" } },
+        ],
+      });
+
+      try {
+        await agent.handleIncomingText(10, 1, "Send two updates");
+        await waitFor(() => messenger.cards.length === 1);
+        await agent.handleWebxdcUpdate(10, messenger.cards[0]!.msgId, 1, {
+          v: 1,
+          action: "answer",
+          options: ["approve"],
+        });
+        await waitFor(() => messenger.texts.length === 1);
+        assert.equal(messenger.cards.length, 1, "Second call in same turn should reuse turn approval");
+        assert.deepEqual(executed, ["send_update:first", "send_update:second"]);
+
+        // Turn 2: bash before web_search runs with 0 cards; bash AFTER web_search escalates to confirm!
+        await agent.handleIncomingText(10, 2, "Check news then run command");
+        await waitFor(() => messenger.cards.length === 2);
+        assert.ok(executed.includes("bash:echo clean"));
+        assert.ok(executed.includes("web_search"));
+        assert.equal(executed.includes("bash:echo after-web"), false);
+        await agent.handleWebxdcUpdate(10, messenger.cards[1]!.msgId, 1, {
+          v: 1,
+          action: "answer",
+          options: ["deny"],
+        });
+        await waitFor(() => messenger.texts.length === 2);
+        assert.equal(executed.includes("bash:echo after-web"), false);
       } finally {
         await agent.close();
       }
