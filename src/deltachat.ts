@@ -137,6 +137,7 @@ export interface BotMessenger {
   getChatOwnerAddr?(chatId: number): Promise<string | null>;
   getChatOwnerContactId?(chatId: number): Promise<number | null>;
   getChatName?(chatId: number): Promise<string | null>;
+  isNativeBotUiChat?(chatId: number): Promise<boolean>;
   approveGroupGuest?(chatId: number, guestAddr: string, scope: "chat" | "global"): Promise<void>;
   ignoreGroupGuest?(chatId: number, guestAddr: string): Promise<void>;
 }
@@ -946,6 +947,17 @@ export class DeltaChatTransport implements BotMessenger {
     }
   }
 
+  #supportsNativeBotUi(auth: AuthorizedChatInfo | null): boolean {
+    if (!auth) return false;
+    if (auth.kind === "single") return true;
+    return auth.approvedGuestContactIds.length === 0 && auth.pendingGuestContactIds.length === 0;
+  }
+
+  async isNativeBotUiChat(chatId: number): Promise<boolean> {
+    const auth = this.#knownAuthorizedChats.get(chatId) ?? (await this.#authorizeChat(chatId));
+    return this.#supportsNativeBotUi(auth);
+  }
+
   async approveGroupGuest(
     chatId: number,
     guestAddr: string,
@@ -1238,7 +1250,7 @@ export class DeltaChatTransport implements BotMessenger {
       await this.#enqueueForChat(chatId, async () => {
         try {
           const auth = await this.#authorizeChat(chatId);
-          if (!auth || auth.kind !== "single") return;
+          if (!this.#supportsNativeBotUi(auth)) return;
           const sentRev = this.#avatarRevByChat.get(chatId) ?? 0;
           if (pack.rev <= sentRev) return;
           const msgId = await this.sendBotAvatarPack(chatId, pack.path);
@@ -1488,9 +1500,9 @@ export class DeltaChatTransport implements BotMessenger {
     const built = buildPresenceEvent({ kind, label, ttlMs });
     if (!built.ok) return;
 
-    // Skip presence anchors in Group topic chats until Digues hides control .xdc cards in 2-member bot groups.
+    // Publish presence in 1:1 DMs and strictly 2-member bot topic groups (matching Digues).
     const known = this.#knownAuthorizedChats.get(chatId) ?? (await this.#authorizeChat(chatId));
-    if (!known || known.kind !== "single") return;
+    if (!this.#supportsNativeBotUi(known)) return;
 
     const isTerminal =
       built.event.kind === "idle" ||
@@ -1880,7 +1892,7 @@ export class DeltaChatTransport implements BotMessenger {
     this.#latestUserMsgIdByChat.set(msg.chatId, msg.id);
 
     const avatarPackPath = this.#resolveAvatarPackPath();
-    if (auth.kind === "single" && avatarPackPath && !this.#avatarSentChats.has(msg.chatId)) {
+    if (this.#supportsNativeBotUi(auth) && avatarPackPath && !this.#avatarSentChats.has(msg.chatId)) {
       void this.sendBotAvatarPack(msg.chatId, avatarPackPath).catch(() => {});
     }
 

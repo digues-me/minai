@@ -5696,12 +5696,15 @@ export class AskBotAgent {
   ): Promise<void> {
     const conversationId = await this.#getOrCreateConversation(chatId, context);
 
-    // Transparently ensure a live bot-config card exists once per 1:1 chat so Digues's header gear works without /config.
-    // Skip auto-publishing in topic Group chats until Digues renders bot-config natively in 2-member bot groups.
+    // Transparently ensure a live bot-config card exists once per 1:1 DM or strictly 2-member bot topic chat
+    // so Digues's header gear works without /config.
+    const supportsNativeBotUi = this.#messenger.isNativeBotUiChat
+      ? await this.#messenger.isNativeBotUiChat(chatId)
+      : !this.#isTopicChat(chatId);
     if (
       this.#workspaceDir &&
       this.#messenger.sendBotConfigCard &&
-      !this.#isTopicChat(chatId) &&
+      supportsNativeBotUi &&
       !this.#configInitInFlight.has(chatId)
     ) {
       this.#configInitInFlight.add(chatId);
