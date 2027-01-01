@@ -129,10 +129,11 @@ export interface BotMessenger {
   republishAnchors?(chatId: number): Promise<{ presenceMsgId: number; avatarMsgId: number | null }>;
   getDisplayName?(): Promise<string | null>;
   setDisplayName?(name: string): Promise<void>;
-  createTopicChat?(name: string, ownerAddr: string, imagePath?: string): Promise<number>;
+  createTopicChat?(name: string, ownerAddr: string, imagePath?: string, ownerContactId?: number): Promise<number>;
   renameChat?(chatId: number, name: string): Promise<void>;
   archiveChat?(chatId: number, archived: boolean): Promise<void>;
   getChatOwnerAddr?(chatId: number): Promise<string | null>;
+  getChatOwnerContactId?(chatId: number): Promise<number | null>;
   getChatName?(chatId: number): Promise<string | null>;
 }
 
@@ -151,7 +152,7 @@ export interface DeltaChatHandlers {
   onMessage?(msg: IncomingMessage): Promise<void>;
   onWebxdcUpdate(update: IncomingWebxdcUpdate): Promise<void>;
   onWebxdcRealtimeData?(msgId: number, data: Uint8Array): Promise<void>;
-  onChatRevoked?(chatId: number, chatName?: string): Promise<void>;
+  onChatRevoked?(chatId: number, chatName?: string, reason?: "outsider" | "left"): Promise<void>;
 }
 
 export class UnauthorizedChatError extends Error {
@@ -507,9 +508,15 @@ export class DeltaChatTransport implements BotMessenger {
         anchors?: Record<string, number>;
         avatarSentChats?: number[];
         avatarRevByChat?: Record<string, number>;
+        revokedChats?: number[];
       };
       if (raw.accountId !== undefined && raw.accountId !== this.#accountId) {
         return;
+      }
+      if (Array.isArray(raw.revokedChats)) {
+        for (const id of raw.revokedChats) {
+          if (Number.isInteger(id) && id > 0) this.#revokedChats.add(id);
+        }
       }
       if (raw.anchors && typeof raw.anchors === "object") {
         for (const [k, v] of Object.entries(raw.anchors)) {
@@ -556,6 +563,7 @@ export class DeltaChatTransport implements BotMessenger {
             anchors,
             avatarSentChats: Array.from(this.#avatarSentChats),
             avatarRevByChat,
+            revokedChats: Array.from(this.#revokedChats),
           },
           null,
           2,
@@ -643,12 +651,18 @@ export class DeltaChatTransport implements BotMessenger {
     events.on("WebxdcRealtimeAdvertisementReceived", (ev) => {
       const taskFrame = this.#lastTaskTickFrameByMsgId.get(ev.msgId);
       if (taskFrame) {
-        void this.#dc.rpc
-          .sendWebxdcRealtimeData(this.#accountId, ev.msgId, Array.from(taskFrame))
-          .catch(() => {});
+        void (async () => {
+          try {
+            const msg = await this.#dc.rpc.getMessage(this.#accountId, ev.msgId);
+            if (this.#revokedChats.has(msg.chatId)) return;
+            await this.#dc.rpc.sendWebxdcRealtimeData(this.#accountId, ev.msgId, Array.from(taskFrame));
+          } catch {
+            // Ignore realtime advertisement errors.
+          }
+        })();
       }
       for (const [chatId, anchorMsgId] of this.#realtimeAnchorByChat) {
-        if (anchorMsgId !== ev.msgId) continue;
+        if (anchorMsgId !== ev.msgId || this.#revokedChats.has(chatId)) continue;
         const active = this.#activePresenceByChat.get(chatId);
         if (active && this.#presenceGenByChat.get(chatId) === active.gen) {
           this.#scheduleRetransmitBurst(chatId, active.frame, active.gen, true);
@@ -776,7 +790,12 @@ export class DeltaChatTransport implements BotMessenger {
     });
   }
 
-  async createTopicChat(name: string, ownerAddr: string, imagePath?: string): Promise<number> {
+  async createTopicChat(
+    name: string,
+    ownerAddr: string,
+    imagePath?: string,
+    ownerContactId?: number,
+  ): Promise<number> {
     const normalized = ownerAddr.trim().toLowerCase();
     if (!this.#config.allowedContacts.has(normalized)) {
       throw new Error(`Owner address "${ownerAddr}" is not in ALLOWED_CONTACTS`);
@@ -785,7 +804,10 @@ export class DeltaChatTransport implements BotMessenger {
     if (!cleanName) {
       throw new Error("Topic chat name cannot be empty");
     }
-    const contactId = await this.#dc.rpc.lookupContactIdByAddr(this.#accountId, normalized);
+    const contactId =
+      ownerContactId !== undefined && Number.isInteger(ownerContactId) && ownerContactId > 0
+        ? ownerContactId
+        : await this.#dc.rpc.lookupContactIdByAddr(this.#accountId, normalized);
     if (contactId === null || contactId === undefined) {
       throw new Error(`Owner contact "${normalized}" is not known yet`);
     }
@@ -812,6 +834,11 @@ export class DeltaChatTransport implements BotMessenger {
   async getChatOwnerAddr(chatId: number): Promise<string | null> {
     const auth = await this.#authorizeChat(chatId);
     return auth?.addr ?? null;
+  }
+
+  async getChatOwnerContactId(chatId: number): Promise<number | null> {
+    const auth = await this.#authorizeChat(chatId);
+    return auth?.contactId ?? null;
   }
 
   async getChatName(chatId: number): Promise<string | null> {
@@ -1020,7 +1047,8 @@ export class DeltaChatTransport implements BotMessenger {
     );
   }
 
-  async sendAssistantTaskTick(_chatId: number, msgId: number, tick: AssistantTaskTick): Promise<void> {
+  async sendAssistantTaskTick(chatId: number, msgId: number, tick: AssistantTaskTick): Promise<void> {
+    if (this.#revokedChats.has(chatId)) return;
     try {
       const frame = encodeControlFrame(this.#realtimeSid, this.#realtimeSeq++, tick);
       this.#lastTaskTickFrameByMsgId.set(msgId, frame);
@@ -1436,10 +1464,57 @@ export class DeltaChatTransport implements BotMessenger {
     if (chatId <= 0) return;
     const prev = this.#knownAuthorizedChats.get(chatId);
     if (!prev || this.#revokedChats.has(chatId)) return;
-    const current = await this.#authorizeChat(chatId);
+
+    // Distinguish transient RPC errors from genuine membership violations so we never
+    // permanently lock out a valid chat (or the primary DM) on a momentary RPC glitch.
+    let chat: T.FullChat;
+    try {
+      chat = await this.#dc.rpc.getFullChatById(this.#accountId, chatId);
+    } catch {
+      return;
+    }
+
+    const idsToResolve = new Set<number>();
+    for (const id of chat.contactIds) {
+      if (id !== C.DC_CONTACT_ID_SELF) idsToResolve.add(id);
+    }
+    for (const id of chat.pastContactIds ?? []) {
+      if (id !== C.DC_CONTACT_ID_SELF) idsToResolve.add(id);
+    }
+
+    const addrMap = new Map<number, string>();
+    for (const id of idsToResolve) {
+      try {
+        const contact = await this.#dc.rpc.getContact(this.#accountId, id);
+        addrMap.set(id, contact.address);
+      } catch {
+        // Transient contact lookup failure: bail without falsely quarantining.
+        return;
+      }
+    }
+
+    const current = evaluateChatMembership(
+      chat,
+      (id) => addrMap.get(id),
+      this.#config.allowedContacts,
+    );
     if (current) return;
 
-    this.#revokedChats.add(chatId);
+    // Only treat as an outsider intrusion when an unauthorized contact is present (or in pastContactIds),
+    // not when the owner or bot simply left the group.
+    const peers = chat.contactIds.filter((id) => id !== C.DC_CONTACT_ID_SELF);
+    const allIds = [...peers, ...(chat.pastContactIds ?? []).filter((id) => id !== C.DC_CONTACT_ID_SELF)];
+    const hasOutsider =
+      peers.length > 1 ||
+      allIds.some((id) => {
+        const addr = addrMap.get(id)?.trim().toLowerCase();
+        return !addr || !this.#config.allowedContacts.has(addr);
+      });
+    const reason: "outsider" | "left" = hasOutsider ? "outsider" : "left";
+
+    if (reason === "outsider") {
+      this.#revokedChats.add(chatId);
+    }
     this.#knownAuthorizedChats.delete(chatId);
     this.#stopPresenceTimers(chatId);
     this.#activePresenceByChat.delete(chatId);
@@ -1447,10 +1522,10 @@ export class DeltaChatTransport implements BotMessenger {
     if (oldAnchor !== undefined) {
       this.#lastAdvertisedAtByMsgId.delete(oldAnchor);
       this.#realtimeAnchorByChat.delete(chatId);
-      this.#persistAnchors();
     }
+    this.#persistAnchors();
     if (handlers.onChatRevoked) {
-      await handlers.onChatRevoked(chatId, prev.chatName || undefined).catch(() => {});
+      await handlers.onChatRevoked(chatId, prev.chatName || undefined, reason).catch(() => {});
     }
   }
 

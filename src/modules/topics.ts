@@ -256,6 +256,9 @@ export function createTopicsModule(
         (currentChatId !== undefined ? await messenger.getChatOwnerAddr?.(currentChatId) : null) ??
         opts?.defaultOwnerAddr ??
         null;
+      const ownerContactId =
+        (currentChatId !== undefined ? await messenger.getChatOwnerContactId?.(currentChatId) : null) ??
+        undefined;
       if (!ownerAddr) {
         return {
           output: [{ type: "text", text: "Could not resolve owner address for topic creation." }],
@@ -263,10 +266,21 @@ export function createTopicsModule(
         };
       }
 
-      const chatId = await messenger.createTopicChat(name, ownerAddr, args.imagePath?.trim() || undefined);
+      const chatId = await messenger.createTopicChat(
+        name,
+        ownerAddr,
+        args.imagePath?.trim() || undefined,
+        ownerContactId,
+      );
       const slug = slugifyTopicName(name, new Set(existing.map((t) => t.slug)));
       const dir = join(topicsDir, slug);
       const brief = args.brief?.trim() ?? "";
+      const welcome = brief
+        ? `Canal "${name}" creat. ${brief}`
+        : `Canal "${name}" creat. Escriu-me aquí tot el que vulguis d'aquest tema.`;
+      // Promote the group first so a failed send never leaves an orphan TOPIC.md blocking retries.
+      await messenger.sendText(chatId, welcome);
+
       const def: TopicDefinition = {
         slug,
         name,
@@ -276,11 +290,6 @@ export function createTopicsModule(
         brief,
       };
       writeTopic(def, `topics: create ${slug}`);
-
-      const welcome = brief
-        ? `Canal "${name}" creat. ${brief}`
-        : `Canal "${name}" creat. Escriu-me aquí tot el que vulguis d'aquest tema.`;
-      await messenger.sendText(chatId, welcome);
 
       return {
         output: [

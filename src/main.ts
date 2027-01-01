@@ -293,7 +293,7 @@ async function main(): Promise<void> {
       onWebxdcUpdate: async (u) => {
         await agent.handleWebxdcUpdate(u.chatId, u.msgId, u.serial, u.payload);
       },
-      onChatRevoked: (chatId, chatName) => agent.handleChatRevoked(chatId, chatName),
+      onChatRevoked: (chatId, chatName, reason) => agent.handleChatRevoked(chatId, chatName, reason),
     },
     openCards,
   );

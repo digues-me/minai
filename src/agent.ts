@@ -2905,13 +2905,26 @@ export class AskBotAgent {
         }
 
         const harness = getHarness();
-        await harness.commit(async (tx) => {
-          const doc = await tx.doc(BotStateDoc);
-          doc.activeModel = resolved.ref;
-          clearCooldownsForModel(doc.modelCooldowns, resolved.ref);
-        }, ctx);
-
         const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
+        const isTopic =
+          chatId !== undefined && (options.modules ?? []).some((m) => m.isTopicChat?.(chatId) === true);
+        if (isTopic && chatId !== undefined) {
+          const spec = `${resolved.ref.provider}/${resolved.ref.modelId}`;
+          for (const mod of options.modules ?? []) {
+            if (mod.setTopicModel?.(chatId, spec)) break;
+          }
+          await harness.commit(async (tx) => {
+            const doc = await tx.doc(BotStateDoc);
+            clearCooldownsForModel(doc.modelCooldowns, resolved.ref);
+          }, ctx);
+        } else {
+          await harness.commit(async (tx) => {
+            const doc = await tx.doc(BotStateDoc);
+            doc.activeModel = resolved.ref;
+            clearCooldownsForModel(doc.modelCooldowns, resolved.ref);
+          }, ctx);
+        }
+
         const state = await harness.snapshot(BotStateDoc, ctx);
         const targetConvId =
           (chatId !== undefined ? (state?.chats[String(chatId)] as ConversationId | undefined) : undefined) ??
@@ -4744,8 +4757,10 @@ export class AskBotAgent {
   async handleChatRevoked(
     chatId: number,
     chatName?: string,
+    reason: "outsider" | "left" = "outsider",
     context: Context = BACKGROUND_CONTEXT,
   ): Promise<void> {
+    if (reason === "left") return;
     const primaryId = await this.#resolveDefaultChatId(context);
     if (primaryId === undefined || primaryId === chatId) return;
     const label = chatName?.trim() || this.#getTopicByChatId(chatId)?.name || `el canal #${chatId}`;
@@ -5329,7 +5344,7 @@ export class AskBotAgent {
   async #publishFreshConfigCard(chatId: number, context: Context): Promise<number | null> {
     if (!this.#workspaceDir || !this.#messenger.sendBotConfigCard) return null;
     const priorSnap = await this.#harness.snapshot(BotStateDoc, context);
-    const activeModel = priorSnap?.activeModel ?? this.#model;
+    const activeModel = this.#resolvePreferredModelForChat(priorSnap, chatId);
     const priorOpen = Object.values(priorSnap?.configCardsByMsgId ?? {}).filter(
       (c) => c.chatId === chatId && c.snapshot.state === "open",
     );
@@ -5596,7 +5611,7 @@ export class AskBotAgent {
           (c) => c.chatId === chatId && c.snapshot.state === "open",
         );
         if (!hasOpenConfig) {
-          const activeModel = snapDoc?.activeModel ?? this.#model;
+          const activeModel = this.#resolvePreferredModelForChat(snapDoc, chatId);
           const routineStates = await this.#getRoutineRuntimeStates(context);
           const cfgSnap = buildWorkspaceConfigSnapshot(this.#workspaceDir, {
             seq: 1,
