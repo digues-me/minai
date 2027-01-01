@@ -38,6 +38,6 @@ To invent a new character (e.g., rabbit, goat, owl, cat, robot):
 2. Follow the **3-color flat geometric rules**:
    - **Maximum 3 flat solid colors** (no 3D shading, no gradients, no drop shadows).
    - **Separate layered polygons** (`_rounded_poly` for head, articulated left/right ears, inner ears, nose/muzzle, and white vertical capsule eyes) — never one melted blob.
-   - **Light + Dark + OLED contrast:** if the face has white cheeks or chin, inset them inside a thin colored rim so the silhouette never disappears on `#FFFFFF`.
+   - **Light + Dark + OLED contrast:** if the face has white cheeks or chin, inset them inside a thin colored rim so the silhouette never disappears on `#FFFFFF`; never place dark `#161920` tips on outer silhouette edges (like ear tips) or they will look chopped off in Dark/OLED Mode.
    - **Zero-cut transitions:** keep frame `0` and frame `31` strictly equal to neutral (`assert frames[0].tobytes() == frames[-1].tobytes() == neutral_144`).
 3. Keep the technical limits: `144×144` px, `32` frames/state lossless WebP (`15.19 MiB < 16 MiB` Digues RAM limit, total archive `< 1 MB`), `manifest.toml` `name = "Bot Avatar"`, `presentation: "floating"`.

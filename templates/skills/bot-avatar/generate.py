@@ -197,8 +197,7 @@ _FOX_EARS = [
     (
         sign,
         _rounded_poly([(sign * 0.16, -0.32), (sign * 0.64, -0.78), (sign * 0.72, -0.04)], 0.065),
-        _rounded_poly([(sign * 0.40, -0.54), (sign * 0.64, -0.78), (sign * 0.68, -0.44)], 0.045),
-        _rounded_poly([(sign * 0.28, -0.30), (sign * 0.56, -0.58), (sign * 0.58, -0.18)], 0.04),
+        _rounded_poly([(sign * 0.28, -0.30), (sign * 0.54, -0.58), (sign * 0.57, -0.18)], 0.04),
         (sign * 0.44, -0.26),
     )
     for sign in (-1, 1)
@@ -272,9 +271,9 @@ def render_avatar(shape: str, color: str, s: str, f: float, size: int) -> Image.
     elif shape == "fox":
         scale = 63.0
         eye_x, eye_y = 16.5, 0.5
-        for sign, outer, tip, inner, pivot in _FOX_EARS:
+        for sign, outer, inner, pivot in _FOX_EARS:
             angle = sign * (l if sign < 0 else h)
-            for pts, col in ((outer, color), (tip, black), (inner, white)):
+            for pts, col in ((outer, color), (inner, white)):
                 poly((rotate(np.array(pts) - pivot, angle) + pivot) * scale, col)
         poly(np.array(_FOX_HEAD) * scale, color)
         cheek_shift = np.array([u * 0.32, v * 0.28])
