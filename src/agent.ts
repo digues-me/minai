@@ -5837,6 +5837,70 @@ export class AskBotAgent {
     return cfgMsgId;
   }
 
+  async #handleSubbotCreateCommand(
+    chatId: number,
+    rawText: string,
+    imagePath: string | undefined,
+    context: Context,
+  ): Promise<void> {
+    const topicsMod = this.#modules.find((m) => typeof m.createSubbotChat === "function");
+    if (!topicsMod?.createSubbotChat) {
+      await this.#messenger.sendText(chatId, "Subbot creation is not available on this bot.");
+      return;
+    }
+    const body = rawText.slice("/subbot".length).trim();
+    if (!body) {
+      await this.#messenger.sendText(chatId, "Usage: /subbot <name>\n<optional instructions>");
+      return;
+    }
+    const newlineIdx = body.indexOf("\n");
+    const name = (newlineIdx === -1 ? body : body.slice(0, newlineIdx)).trim();
+    const brief = newlineIdx === -1 ? "" : body.slice(newlineIdx + 1).trim();
+    if (!name || name.length > 80) {
+      await this.#messenger.sendText(chatId, "Subbot name must be between 1 and 80 characters.");
+      return;
+    }
+    const ownerAddr = await this.#messenger.getChatOwnerAddr?.(chatId);
+    const ownerContactId = (await this.#messenger.getChatOwnerContactId?.(chatId)) ?? undefined;
+    if (!ownerAddr) {
+      await this.#messenger.sendText(chatId, "Could not resolve owner address for subbot creation.");
+      return;
+    }
+    try {
+      const created = await topicsMod.createSubbotChat({
+        name,
+        brief: brief || undefined,
+        imagePath,
+        ownerAddr,
+        ownerContactId,
+      });
+      if (created.alreadyExists) {
+        await this.#messenger.sendText(chatId, `Subbot "${created.name}" already exists.`);
+        return;
+      }
+      try {
+        await this.#publishFreshConfigCard(created.chatId, context);
+      } catch (err) {
+        console.error(`[subbot] initial config card failed for chat ${created.chatId}:`, err);
+      }
+    } catch (err) {
+      await this.#messenger.sendText(
+        chatId,
+        `Could not create subbot: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  async #handleSubbotArchiveCommand(chatId: number): Promise<void> {
+    const topicsMod = this.#modules.find((m) => typeof m.archiveTopicByChatId === "function");
+    if (!topicsMod?.archiveTopicByChatId) return;
+    try {
+      await topicsMod.archiveTopicByChatId(chatId);
+    } catch (err) {
+      console.error(`[subbot] archive failed for chat ${chatId}:`, err);
+    }
+  }
+
   async #flushPendingImageBurst(chatId: number): Promise<void> {
     const burst = this.#pendingImageBursts.get(chatId);
     if (!burst) return;
@@ -5874,7 +5938,28 @@ export class AskBotAgent {
     const senderRole: "owner" | "guest" = msg.senderRole === "guest" ? "guest" : "owner";
     this.#lastSenderRoleByChat.set(msg.chatId, senderRole);
 
-    const isSlashCommand = !msg.media && msg.text.trim().startsWith("/");
+    const trimmedText = msg.text.trim();
+    const lowerText = trimmedText.toLowerCase();
+    if (
+      senderRole === "owner" &&
+      (lowerText === "/subbot" || lowerText.startsWith("/subbot ") || lowerText.startsWith("/subbot\n"))
+    ) {
+      await this.#flushPendingImageBurst(msg.chatId);
+      const imagePath =
+        msg.media?.viewType === "Image" && msg.media.downloadState === "Done" && msg.media.filePath
+          ? msg.media.filePath
+          : undefined;
+      await this.#handleSubbotCreateCommand(msg.chatId, trimmedText, imagePath, context);
+      return;
+    }
+
+    if (senderRole === "owner" && lowerText === "/subbot-archive") {
+      await this.#flushPendingImageBurst(msg.chatId);
+      await this.#handleSubbotArchiveCommand(msg.chatId);
+      return;
+    }
+
+    const isSlashCommand = !msg.media && trimmedText.startsWith("/");
     const isPlainText =
       isSlashCommand ||
       (!msg.media &&

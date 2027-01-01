@@ -16,9 +16,10 @@ export interface TopicDefinition extends TopicSummary {
 }
 
 const TopicCreateParams = obj({
-  name: str({ description: "Human-friendly topic channel name (e.g. 'Comptabilitat', 'Feina', 'Casa')" }),
-  brief: opt(str({ description: "Short description of what this topic channel is for and any initial instructions" })),
-  imagePath: opt(str({ description: "Optional local path to a profile image/icon for the topic channel" })),
+  name: str({ description: "Human-friendly subbot / topic name (e.g. 'Comptabilitat', 'Feina', 'Cuina')" }),
+  brief: opt(str({ description: "Persona, role, and instructions for this subbot" })),
+  imagePath: opt(str({ description: "Optional local path to a static profile image/icon for the subbot" })),
+  avatarPackPath: opt(str({ description: "Optional local path to a validated animated .avatar.xdc pack for this subbot" })),
 });
 
 const TopicListParams = obj({
@@ -31,9 +32,10 @@ const TopicReadParams = obj({
 
 const TopicUpdateParams = obj({
   topic: opt(str({ description: "Topic slug, name, or chatId (defaults to the current topic channel)" })),
-  name: opt(str({ description: "New display name for the topic channel (also renames the Delta Chat group)" })),
-  imagePath: opt(str({ description: "Local path to an image file to set as the topic channel's group profile photo" })),
-  brief: opt(str({ description: "Full replacement brief/instructions for TOPIC.md" })),
+  name: opt(str({ description: "New display name for the subbot (also renames the Delta Chat group)" })),
+  imagePath: opt(str({ description: "Local path to an image file to set as the subbot's static profile photo" })),
+  avatarPackPath: opt(str({ description: "Local path to a validated animated .avatar.xdc pack to publish to this subbot" })),
+  brief: opt(str({ description: "Full replacement persona/brief/instructions for TOPIC.md" })),
   memoryAppend: opt(str({ description: "Single concise bullet line to append to the topic's MEMORY.md" })),
   model: opt(str({ description: "Optional model preset alias or provider/modelId override for this topic (empty string clears override)" })),
 });
@@ -220,10 +222,69 @@ export function createTopicsModule(
     commitWorkspaceChange(workspaceDir, commitMsg, relFiles);
   };
 
+  const createSubbotChat = async (params: {
+    readonly name: string;
+    readonly brief?: string;
+    readonly imagePath?: string;
+    readonly avatarPackPath?: string;
+    readonly ownerAddr: string;
+    readonly ownerContactId?: number;
+  }): Promise<{ readonly slug: string; readonly name: string; readonly chatId: number; readonly alreadyExists?: boolean }> => {
+    if (!messenger.createTopicChat) {
+      throw new Error("Topic channel creation is not supported by this transport.");
+    }
+    const name = params.name.trim();
+    if (!name || name.length > 80) {
+      throw new Error("Topic name must be between 1 and 80 characters.");
+    }
+    const existing = listAll();
+    const duplicate = existing.find(
+      (t) => !t.archived && t.name.toLowerCase() === name.toLowerCase(),
+    );
+    if (duplicate) {
+      return {
+        alreadyExists: true,
+        slug: duplicate.slug,
+        name: duplicate.name,
+        chatId: duplicate.chatId,
+      };
+    }
+
+    const resolvedImage = params.imagePath?.trim() ? resolveImagePath(params.imagePath) : undefined;
+    const chatId = await messenger.createTopicChat(
+      name,
+      params.ownerAddr,
+      resolvedImage,
+      params.ownerContactId,
+    );
+    const slug = slugifyTopicName(name, new Set(existing.map((t) => t.slug)));
+    const dir = join(topicsDir, slug);
+    const brief = params.brief?.trim() ?? "";
+    const welcome = `Hi, I'm ${name}.`;
+    // Promote the group first so a failed send never leaves an orphan TOPIC.md blocking retries.
+    await messenger.sendText(chatId, welcome);
+
+    if (params.avatarPackPath?.trim() && messenger.sendBotAvatarPack) {
+      const resolvedPack = resolveImagePath(params.avatarPackPath);
+      await messenger.sendBotAvatarPack(chatId, resolvedPack).catch(() => {});
+    }
+
+    const def: TopicDefinition = {
+      slug,
+      name,
+      chatId,
+      dir,
+      createdAt: new Date(nowFn()).toISOString(),
+      brief,
+    };
+    writeTopic(def, `topics: create ${slug}`);
+    return { slug, name, chatId };
+  };
+
   const topicCreateTool = defineTool({
     name: "topic_create",
     description:
-      "Create a new private 2-member topic channel (only you and the owner) in Delta Chat with its own conversation history, brief, and memory folder.",
+      "Create a new private 2-member subbot / topic chat (only you and the owner) in Delta Chat with its own name, avatar, conversation history, persona/brief, and memory folder.",
     parameters: TopicCreateParams,
     execute: async (args: Static<typeof TopicCreateParams>, api) => {
       if (!messenger.createTopicChat) {
@@ -237,27 +298,6 @@ export function createTopicsModule(
         return {
           output: [{ type: "text", text: "Topic name must be between 1 and 80 characters." }],
           isError: true,
-        };
-      }
-
-      const existing = listAll();
-      const duplicate = existing.find(
-        (t) => !t.archived && t.name.toLowerCase() === name.toLowerCase(),
-      );
-      if (duplicate) {
-        return {
-          output: [
-            {
-              type: "text",
-              text: JSON.stringify({
-                ok: true,
-                alreadyExists: true,
-                slug: duplicate.slug,
-                name: duplicate.name,
-                chatId: duplicate.chatId,
-              }),
-            },
-          ],
         };
       }
 
@@ -276,37 +316,42 @@ export function createTopicsModule(
         };
       }
 
-      const resolvedImage = args.imagePath?.trim() ? resolveImagePath(args.imagePath) : undefined;
-      const chatId = await messenger.createTopicChat(
+      const created = await createSubbotChat({
         name,
+        brief: args.brief,
+        imagePath: args.imagePath,
+        avatarPackPath: args.avatarPackPath,
         ownerAddr,
-        resolvedImage,
         ownerContactId,
-      );
-      const slug = slugifyTopicName(name, new Set(existing.map((t) => t.slug)));
-      const dir = join(topicsDir, slug);
-      const brief = args.brief?.trim() ?? "";
-      const welcome = brief
-        ? `Canal "${name}" creat. ${brief}`
-        : `Canal "${name}" creat. Escriu-me aquí tot el que vulguis d'aquest tema.`;
-      // Promote the group first so a failed send never leaves an orphan TOPIC.md blocking retries.
-      await messenger.sendText(chatId, welcome);
-
-      const def: TopicDefinition = {
-        slug,
-        name,
-        chatId,
-        dir,
-        createdAt: new Date(nowFn()).toISOString(),
-        brief,
-      };
-      writeTopic(def, `topics: create ${slug}`);
+      });
+      if (created.alreadyExists) {
+        return {
+          output: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: true,
+                alreadyExists: true,
+                slug: created.slug,
+                name: created.name,
+                chatId: created.chatId,
+              }),
+            },
+          ],
+        };
+      }
 
       return {
         output: [
           {
             type: "text",
-            text: JSON.stringify({ ok: true, slug, name, chatId, folder: `topics/${slug}` }),
+            text: JSON.stringify({
+              ok: true,
+              slug: created.slug,
+              name: created.name,
+              chatId: created.chatId,
+              folder: `topics/${created.slug}`,
+            }),
           },
         ],
       };
@@ -403,6 +448,25 @@ export function createTopicsModule(
         updatedImage = true;
       }
 
+      let updatedAvatarPack = false;
+      const nextAvatarPackPath = args.avatarPackPath?.trim() ? resolveImagePath(args.avatarPackPath) : undefined;
+      if (nextAvatarPackPath) {
+        if (!messenger.sendBotAvatarPack) {
+          return {
+            output: [{ type: "text", text: "Publishing an animated avatar pack is not supported by this transport." }],
+            isError: true,
+          };
+        }
+        const msgId = await messenger.sendBotAvatarPack(target.chatId, nextAvatarPackPath);
+        if (msgId === null) {
+          return {
+            output: [{ type: "text", text: `Invalid or unreadable .avatar.xdc pack at ${nextAvatarPackPath}` }],
+            isError: true,
+          };
+        }
+        updatedAvatarPack = true;
+      }
+
       const nextName = args.name?.trim() || target.name;
       if (nextName !== target.name && messenger.renameChat) {
         await messenger.renameChat(target.chatId, nextName);
@@ -464,6 +528,7 @@ export function createTopicsModule(
               slug: updated.slug,
               name: updated.name,
               ...(updatedImage ? { imageUpdated: true } : {}),
+              ...(updatedAvatarPack ? { avatarPackUpdated: true } : {}),
               ...(updated.model ? { model: updated.model } : {}),
               ...(appendedMemory ? { memoryAppended: appendedMemory } : {}),
             }),
@@ -521,8 +586,8 @@ export function createTopicsModule(
           .map((t) => `${t.name} (${t.slug})`);
 
         const lines = [
-          `You are in the private topic channel "${topic.name}" (slug: ${topic.slug}, folder: topics/${topic.slug}).`,
-          "Stay focused on this topic. Global SOUL, STYLE, and MEMORY still apply; store topic-specific facts in this topic's memory via `topic_update` (memoryAppend) and use `topic_read` when the owner asks about another topic.",
+          `You are the subbot "${topic.name}" (slug: ${topic.slug}, folder: topics/${topic.slug}).`,
+          "Adopt this subbot's name, role, and brief as your identity and voice in this chat (overriding the parent bot's display name and persona). Immutable system rules, tools, and owner permissions still apply; store subbot-specific facts in this subbot's memory via `topic_update` (memoryAppend) and use `topic_read` when the owner asks about another subbot.",
         ];
         if (topic.brief) {
           lines.push("<topic_brief>", topic.brief, "</topic_brief>");
@@ -587,6 +652,17 @@ export function createTopicsModule(
         { ...target, model: clean },
         `topics(${target.slug}): set model ${clean ?? "default"}`,
       );
+      return true;
+    },
+    createSubbotChat,
+    archiveTopicByChatId: async (chatId) => {
+      const target = byChatId(chatId);
+      if (!target) return false;
+      const updated: TopicDefinition = { ...target, archived: true };
+      writeTopic(updated, `topics: archive ${updated.slug}`);
+      if (messenger.archiveChat) {
+        await messenger.archiveChat(updated.chatId, true).catch(() => {});
+      }
       return true;
     },
   };

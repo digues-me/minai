@@ -58,6 +58,15 @@ export interface BotModule {
   getTopicByChatId?(chatId: number): TopicSummary | undefined;
   modelForChat?(chatId: number): string | undefined;
   setTopicModel?(chatId: number, modelSpec: string | undefined): boolean;
+  createSubbotChat?(params: {
+    readonly name: string;
+    readonly brief?: string;
+    readonly imagePath?: string;
+    readonly avatarPackPath?: string;
+    readonly ownerAddr: string;
+    readonly ownerContactId?: number;
+  }): Promise<{ readonly slug: string; readonly name: string; readonly chatId: number; readonly alreadyExists?: boolean }>;
+  archiveTopicByChatId?(chatId: number): Promise<boolean>;
 }
 
 /**

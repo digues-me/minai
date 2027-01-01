@@ -313,7 +313,7 @@ describe("topic channels integration", () => {
         chatKind: "single",
       });
       await waitFor(() => messenger.texts.some((m) => m.chatId === 10 && m.text.includes("DM principal")));
-      assert.ok(!seenSystemPrompts[0]!.includes("private topic channel"));
+      assert.ok(!seenSystemPrompts[0]!.includes('You are the subbot'));
 
       // 2. Manual 2-member group created by Marc in Digues -> auto-adopted as topic
       await agent.handleIncomingMessage({
@@ -329,7 +329,7 @@ describe("topic channels integration", () => {
       await waitFor(() => messenger.texts.some((m) => m.chatId === 55 && m.text.includes("Hola des de Casa")));
       assert.ok(existsSync(join(workspaceDir, "topics", "casa", "TOPIC.md")));
       assert.equal(loadTopics(join(workspaceDir, "topics")).length, 1);
-      assert.ok(seenSystemPrompts[1]!.includes('private topic channel \\"Casa\\"'));
+      assert.ok(seenSystemPrompts[1]!.includes('subbot \\"Casa\\"'));
 
       // 3. /model fast inside Casa overrides ONLY Casa
       await agent.handleIncomingMessage({

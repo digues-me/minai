@@ -369,11 +369,12 @@ export function buildWorkspaceConfigSnapshot(
   const fittedPermissions: BotConfigPermission[] = permissions.map((p) => ({ ...p }));
   let fittedDetail = routineDetail;
   for (let guard = 0; guard < 128; guard += 1) {
-    const candidate: BotConfigSnapshot = {
+    const candidate: BotConfigSnapshot & { readonly subbot?: boolean } = {
       v: 1,
       seq: opts.seq,
       state: "open",
       title,
+      ...(opts.topic ? { subbot: true } : {}),
       ...(notice ? { notice } : {}),
       documents,
       routines: fittedRoutines,

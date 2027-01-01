@@ -516,6 +516,7 @@ export class DeltaChatTransport implements BotMessenger {
   readonly #chatQueue = new Map<number, Promise<void>>();
   readonly #knownAuthorizedChats = new Map<number, AuthorizedChatInfo>();
   readonly #revokedChats = new Set<number>();
+  readonly #nativeRevokedChats = new Set<number>();
   readonly #globalGuests = new Set<string>();
   readonly #chatGuests = new Map<number, Set<string>>();
   readonly #ignoredGuests = new Map<number, Set<string>>();
@@ -548,6 +549,7 @@ export class DeltaChatTransport implements BotMessenger {
         avatarSentChats?: number[];
         avatarRevByChat?: Record<string, number>;
         revokedChats?: number[];
+        nativeRevokedChats?: number[];
         globalGuests?: string[];
         chatGuests?: Record<string, string[]>;
         ignoredGuests?: Record<string, string[]>;
@@ -558,6 +560,11 @@ export class DeltaChatTransport implements BotMessenger {
       if (Array.isArray(raw.revokedChats)) {
         for (const id of raw.revokedChats) {
           if (Number.isInteger(id) && id > 0) this.#revokedChats.add(id);
+        }
+      }
+      if (Array.isArray(raw.nativeRevokedChats)) {
+        for (const id of raw.nativeRevokedChats) {
+          if (Number.isInteger(id) && id > 0) this.#nativeRevokedChats.add(id);
         }
       }
       if (Array.isArray(raw.globalGuests)) {
@@ -641,6 +648,7 @@ export class DeltaChatTransport implements BotMessenger {
             avatarSentChats: Array.from(this.#avatarSentChats),
             avatarRevByChat,
             revokedChats: Array.from(this.#revokedChats),
+            nativeRevokedChats: Array.from(this.#nativeRevokedChats),
             globalGuests: Array.from(this.#globalGuests),
             chatGuests,
             ignoredGuests,
@@ -760,10 +768,7 @@ export class DeltaChatTransport implements BotMessenger {
     // Only accept WebXDC updates from 1:1 DMs or strictly 2-member owner-only groups.
     for (const card of openCards) {
       const auth = await this.#authorizeChat(card.chatId);
-      if (!auth) continue;
-      if (auth.kind === "topic" && (auth.approvedGuestContactIds.length > 0 || auth.pendingGuestContactIds.length > 0)) {
-        continue;
-      }
+      if (!this.#supportsNativeBotUi(auth, card.chatId)) continue;
       const updates = await this.fetchWebxdcUpdates(card.msgId, card.lastSerial);
       for (const update of updates) {
         await handlers.onWebxdcUpdate({
@@ -947,15 +952,28 @@ export class DeltaChatTransport implements BotMessenger {
     }
   }
 
-  #supportsNativeBotUi(auth: AuthorizedChatInfo | null): boolean {
+  #supportsNativeBotUi(auth: AuthorizedChatInfo | null, chatId?: number): boolean {
     if (!auth) return false;
     if (auth.kind === "single") return true;
-    return auth.approvedGuestContactIds.length === 0 && auth.pendingGuestContactIds.length === 0;
+    if (chatId !== undefined && this.#nativeRevokedChats.has(chatId)) return false;
+    const isStrictTwoMember =
+      auth.ownerContactIds.length === 1 &&
+      auth.approvedGuestContactIds.length === 0 &&
+      auth.pendingGuestContactIds.length === 0;
+    if (!isStrictTwoMember && chatId !== undefined) {
+      // Irreversibly revoke native/subbot trust once a 3rd member is observed in this group.
+      if (!this.#nativeRevokedChats.has(chatId)) {
+        this.#nativeRevokedChats.add(chatId);
+        this.#stopPresenceTimers(chatId);
+        this.#persistAnchors();
+      }
+    }
+    return isStrictTwoMember;
   }
 
   async isNativeBotUiChat(chatId: number): Promise<boolean> {
     const auth = this.#knownAuthorizedChats.get(chatId) ?? (await this.#authorizeChat(chatId));
-    return this.#supportsNativeBotUi(auth);
+    return this.#supportsNativeBotUi(auth, chatId);
   }
 
   async approveGroupGuest(
@@ -1265,36 +1283,68 @@ export class DeltaChatTransport implements BotMessenger {
     }
   }
 
+  #perChatAvatarPackPath(chatId: number): string {
+    return join(this.#xdcDir, `bot-avatar-chat-${chatId}.avatar.xdc`);
+  }
+
   async sendBotAvatarPack(chatId: number, filePath: string): Promise<number | null> {
-    await this.#assertSendable(chatId);
+    const auth = await this.#assertSendable(chatId);
+    if (!this.#supportsNativeBotUi(auth, chatId)) return null;
     const validated = validateBotAvatarXdcFile(filePath);
     if (!validated.ok) return null;
+    const previousRev = this.#avatarRevByChat.get(chatId) ?? 0;
     const msgId = await this.#dc.rpc.sendMsg(this.#accountId, chatId, {
       ...this.#emptyMessageData(),
       file: filePath,
       filename: validated.filename,
     });
-    // Cache the last published pack under data/ so anchor recovery (/sync) can re-send dynamic packs too.
-    try {
-      if (resolve(filePath) !== resolve(this.#cachedAvatarPackPath)) {
-        const tmp = `${this.#cachedAvatarPackPath}.tmp`;
-        copyFileSync(filePath, tmp);
-        renameSync(tmp, this.#cachedAvatarPackPath);
+    if (auth.kind === "single") {
+      // Cache the last published pack under data/ so anchor recovery (/sync) can re-send dynamic packs in 1:1 DMs.
+      try {
+        if (resolve(filePath) !== resolve(this.#cachedAvatarPackPath)) {
+          const tmp = `${this.#cachedAvatarPackPath}.tmp`;
+          copyFileSync(filePath, tmp);
+          renameSync(tmp, this.#cachedAvatarPackPath);
+        }
+        this.#resolvedAvatarPack = undefined;
+      } catch {
+        // Best-effort avatar pack caching.
       }
-      this.#resolvedAvatarPack = undefined;
-    } catch {
-      // Best-effort avatar pack caching.
-    }
-    // Keep the bot's Delta Chat profile photo in sync with `flat` when present (otherwise `poster`) so fallback clients look clean.
-    try {
-      const selfFilename = validated.flatFilename ?? validated.posterFilename;
-      const selfBytes = validated.flatBytes ?? validated.posterBytes;
-      const ext = extname(selfFilename) || ".png";
-      const avatarPath = join(this.#xdcDir, `bot-avatar-self${ext}`);
-      writeFileSync(avatarPath, selfBytes);
-      await this.#dc.rpc.setConfig(this.#accountId, "selfavatar", avatarPath);
-    } catch {
-      // Best-effort profile photo sync.
+      // Keep the bot's Delta Chat profile photo in sync with `flat` when present (otherwise `poster`) so fallback clients look clean.
+      try {
+        const selfFilename = validated.flatFilename ?? validated.posterFilename;
+        const selfBytes = validated.flatBytes ?? validated.posterBytes;
+        const ext = extname(selfFilename) || ".png";
+        const avatarPath = join(this.#xdcDir, `bot-avatar-self${ext}`);
+        writeFileSync(avatarPath, selfBytes);
+        await this.#dc.rpc.setConfig(this.#accountId, "selfavatar", avatarPath);
+      } catch {
+        // Best-effort profile photo sync.
+      }
+    } else {
+      // Subbot / topic group: cache per-chat only and update the group photo when rev advances, never touching global `selfavatar`.
+      try {
+        const perChatPath = this.#perChatAvatarPackPath(chatId);
+        if (resolve(filePath) !== resolve(perChatPath)) {
+          const tmp = `${perChatPath}.tmp`;
+          copyFileSync(filePath, tmp);
+          renameSync(tmp, perChatPath);
+        }
+      } catch {
+        // Best-effort per-chat avatar pack caching.
+      }
+      if (validated.rev > previousRev) {
+        try {
+          const selfFilename = validated.flatFilename ?? validated.posterFilename;
+          const selfBytes = validated.flatBytes ?? validated.posterBytes;
+          const ext = extname(selfFilename) || ".png";
+          const groupAvatarPath = join(this.#xdcDir, `bot-avatar-chat-${chatId}${ext}`);
+          writeFileSync(groupAvatarPath, selfBytes);
+          await this.#dc.rpc.setChatProfileImage(this.#accountId, chatId, groupAvatarPath);
+        } catch {
+          // Best-effort group profile photo sync.
+        }
+      }
     }
     // Keep the dedicated 3 KB `.presence.xdc` anchor separate from `.avatar.xdc` (large packs > 140 KB split into two topics).
     this.#avatarSentChats.add(chatId);
@@ -1308,7 +1358,7 @@ export class DeltaChatTransport implements BotMessenger {
    * Iroh realtime channel to it) and re-publishes `.avatar.xdc` when a pack is available.
    */
   async republishAnchors(chatId: number): Promise<{ presenceMsgId: number; avatarMsgId: number | null }> {
-    await this.#assertSendable(chatId);
+    const auth = await this.#assertSendable(chatId);
     const inFlight = this.#anchorPromises.get(chatId);
     if (inFlight) {
       await inFlight.catch(() => {});
@@ -1344,7 +1394,13 @@ export class DeltaChatTransport implements BotMessenger {
     }
 
     let avatarMsgId: number | null = null;
-    const avatarPackPath = this.#resolveAvatarPackPath();
+    const perChatPath = this.#perChatAvatarPackPath(chatId);
+    const avatarPackPath =
+      auth.kind === "single"
+        ? this.#resolveAvatarPackPath()
+        : existsSync(perChatPath)
+          ? perChatPath
+          : undefined;
     if (avatarPackPath) {
       avatarMsgId = await this.sendBotAvatarPack(chatId, avatarPackPath);
     } else {
@@ -1993,10 +2049,9 @@ export class DeltaChatTransport implements BotMessenger {
     try {
       const msg = await this.#dc.rpc.getMessage(this.#accountId, msgId);
       const auth = await this.#authorizeChat(msg.chatId);
-      if (!auth) return;
       // Never accept WebXDC card updates from groups containing >2 members (guests/pending outsiders
-      // cannot be distinguished by getWebxdcStatusUpdates).
-      if (auth.kind === "topic" && (auth.approvedGuestContactIds.length > 0 || auth.pendingGuestContactIds.length > 0)) {
+      // or multiple owners cannot be distinguished by getWebxdcStatusUpdates).
+      if (!this.#supportsNativeBotUi(auth, msg.chatId)) {
         return;
       }
 
