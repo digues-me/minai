@@ -2371,7 +2371,7 @@ export class AskBotAgent {
                 type: "input",
                 content:
                   `${clock} [Background task (${task.input.kind}): ${task.input.title}]\n${task.input.brief}${originalBlock}\n\n` +
-                  `[Execution requirements: verify everything with real tools before answering; preserve exact full names, second surnames, handles, and IDs verbatim from the user's request and never attribute a homonym's biography to the queried person (put any mismatch or caveat first); ${webSearchRule}; when results are visual and seeing each item helps the user decide (products, places, designs, screenshots, charts), attach up to 3-4 key images via send_file with each item's concise details in caption (and finish with NO_REPLY if those bubbles cover the whole answer, never spamming images or sending broken/logo placeholders); if blocked by a concrete technical issue like CAPTCHA, login wall, or error, state that exact blocker plainly.${t3Hint}]`,
+                  `[Execution requirements: verify everything with real tools before answering; preserve exact full names, second surnames, handles, and IDs verbatim from the user's request and never attribute a homonym's biography to the queried person (put any mismatch or caveat first); ${webSearchRule}; include 1-2 useful verified Markdown links [label](url) returned by tools in the reply or captions (official or store page first, never invented from memory); when results are visual and seeing each item helps the user recognize, judge, or compare (games, gameplay, apps, products, places, designs, screenshots, charts), attach up to 3-4 key images via send_file (or every requested item when asked for more) with concise details and a verified Markdown link in caption (fall back to text + verified links if clean images are unavailable, finish with NO_REPLY if those bubbles cover the whole answer, never spamming images or sending broken/logo placeholders); if blocked by a concrete technical issue like CAPTCHA, login wall, or error, state that exact blocker plainly.${t3Hint}]`,
                 requestId: `bgtask:${taskId}`,
               },
               ctx,
@@ -2461,7 +2461,7 @@ export class AskBotAgent {
 
     const SpawnTaskParams = obj({
       kind: union([lit("image"), lit("local"), lit("t3")], {
-        description: "Task category: 'image' for image generation, 'local' for slow shell/scripts/MCP, 't3' for T3 Code threads",
+        description: "Task category: 'image' for image generation, 'local' for slow shell/scripts/MCP/browser/collecting existing media, 't3' for T3 Code threads",
       }),
       title: str({ description: "Short 2-6 word title shown on the live task card (max 80 chars)" }),
       brief: str({ description: "Self-contained instructions for the background subagent to complete and deliver the result" }),
@@ -2470,7 +2470,7 @@ export class AskBotAgent {
     const spawnTaskTool = defineTool({
       name: "spawn_task",
       description:
-        "Call this FIRST for web research/investigation, image/media generation, multi-step local bash/scripts, or T3 Code delegation so the main chat stays free with a live Stop card (a single quick read or lookup may run inline). After calling this, reply with exact NO_REPLY so the live card itself serves as the confirmation.",
+        "Call this FIRST for multi-search web research, browser scraping, collecting visual screenshots/media for recommendations, image/media generation, multi-step local bash/scripts, or T3 Code delegation so the main chat stays free with a live Stop card (a single quick read or text+link web_search lookup may run inline). After calling this, reply with exact NO_REPLY so the live card itself serves as the confirmation.",
       parameters: SpawnTaskParams,
       replay: "safe",
       execute: async (args: Static<typeof SpawnTaskParams>, api, ctx) => {
