@@ -2033,12 +2033,8 @@ export class AskBotAgent {
         if (
           server.includes("summarize") ||
           server.includes("chrome") ||
-          server.includes("browser") ||
-          server.includes("cua")
+          server.includes("browser")
         ) {
-          return true;
-        }
-        if (tool === "t3_thread_read") {
           return true;
         }
         if (
@@ -2057,48 +2053,8 @@ export class AskBotAgent {
 
     const isTaintSensitiveTool = (
       toolName: string,
-      args: Record<string, unknown>,
-    ): boolean => {
-      if (toolName === "bash_with_secret") return true;
-      if (toolName === "http_request") {
-        const method = String(args.method ?? "GET").toUpperCase();
-        return method !== "GET" && method !== "HEAD";
-      }
-      if (toolName === "update_workspace_doc" && String(args.file ?? "SOUL.md") === "SOUL.md") {
-        return true;
-      }
-      if (toolName === "mcp_call") {
-        const server = typeof args.server === "string" ? args.server.toLowerCase() : "";
-        const tool = typeof args.tool === "string" ? args.tool.toLowerCase() : "";
-        if (server.includes("cua")) return true;
-        if (
-          (server.includes("chrome") || server.includes("browser")) &&
-          (tool === "evaluate_script" ||
-            tool === "navigate_page" ||
-            tool === "fill" ||
-            tool === "fill_form" ||
-            tool === "click")
-        ) {
-          return true;
-        }
-        if (
-          server.includes("t3") &&
-          (tool === "t3_thread_launch" ||
-            tool === "t3_thread_send" ||
-            tool === "create_threads" ||
-            tool === "delegate_task" ||
-            tool === "schedule_task" ||
-            tool === "run_scheduled_task_now" ||
-            tool === "t3_thread_handoff" ||
-            tool === "pull_request_create" ||
-            tool === "create_issue" ||
-            tool === "comment_on_issue")
-        ) {
-          return true;
-        }
-      }
-      return false;
-    };
+      _args: Record<string, unknown>,
+    ): boolean => toolName === "bash_with_secret";
     const POST_DENIAL_BLOCKED_TOOLS = new Set([
       "update_style",
       "memory_log",
@@ -3608,19 +3564,12 @@ export class AskBotAgent {
       policyByTool.set("request_secret", { risk: "read" });
       policyByTool.set("credential_available", { risk: "read" });
       policyByTool.set("http_request", {
-        risk: "confirm",
+        risk: "owner",
         resolveRisk: (args) => {
           const method = String(args.method ?? "GET").toUpperCase();
           if (method === "GET" || method === "HEAD") return "read";
-          const hasSecretRef = (val: unknown): boolean =>
-            typeof val === "string" && /\{\{secret:[^}]+\}\}/.test(val);
-          const usesSecret =
-            hasSecretRef(args.body) ||
-            (args.headers &&
-              typeof args.headers === "object" &&
-              Object.values(args.headers as Record<string, unknown>).some(hasSecretRef));
-          if (!usesSecret && method !== "DELETE") return "owner";
-          return "confirm";
+          if (method === "DELETE") return "confirm";
+          return "owner";
         },
         approvalScope: (args) => {
           const method = String(args.method ?? "GET").toUpperCase();

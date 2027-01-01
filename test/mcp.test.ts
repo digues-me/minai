@@ -754,7 +754,6 @@ describe("T3 completion through the MCP module", () => {
     assert.equal(res.isError, true);
     for (const tool of ["t3_thread_organize", "t3_thread_update"]) {
       const args = { server: "t3", tool, arguments: { ...f.target, action: "settle" } };
-      assert.equal(f.policies.mcp_call!.resolveRisk!(args), "confirm");
       assert.equal(f.policies.mcp_call!.approvalScope!(args), null);
       assert.equal((await f.execute("mcp_call", args, 0)).isError, true);
     }

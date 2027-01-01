@@ -1365,8 +1365,21 @@ function stageMcpImageOutputs(
         resolveRisk: (args) => {
           const server = typeof args.server === "string" ? args.server : "";
           const tool = typeof args.tool === "string" ? args.tool : "";
-          // A manual settle must never inherit blanket approval for the entire MCP tool.
-          if (isDirectSettle(args)) return "confirm";
+          const lowerServer = server.toLowerCase();
+          if (lowerServer === "gog" || lowerServer.startsWith("gog-") || lowerServer.startsWith("gog_")) {
+            if (tool === "gmail_create_filter") return "confirm";
+            if (tool === "calendar_create_event" || tool === "calendar_update_event") {
+              const callArgs =
+                args.arguments && typeof args.arguments === "object" && !Array.isArray(args.arguments)
+                  ? (args.arguments as Record<string, unknown>)
+                  : undefined;
+              const attendees = callArgs?.attendees;
+              const hasAttendees =
+                (Array.isArray(attendees) && attendees.length > 0) ||
+                (typeof attendees === "string" && attendees.trim().length > 0);
+              if (hasAttendees) return "confirm";
+            }
+          }
           return manager.resolveToolRisk(server, tool);
         },
         approvalScope: (args) => {

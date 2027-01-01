@@ -1650,6 +1650,24 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
       assert.match(cfgFormatted.details, /Allowed without asking: List issues/);
       assert.match(cfgFormatted.details, /Always asks before: Delete repo/);
 
+      // Third-party sends on gog (calendar invites with attendees, forwarding filters) always require confirmation
+      assert.equal(
+        mcpMod.policies.mcp_call!.resolveRisk!({
+          server: "gog-personal",
+          tool: "calendar_create_event",
+          arguments: { summary: "Dinar", attendees: ["anna@example.com"] },
+        }),
+        "confirm",
+      );
+      assert.equal(
+        mcpMod.policies.mcp_call!.resolveRisk!({
+          server: "gog-personal",
+          tool: "gmail_create_filter",
+          arguments: { criteria: { from: "x" } },
+        }),
+        "confirm",
+      );
+
       // P0: watch_create approval keeps condition and agentPrompt visible
       const routinesMod = createRoutinesModule(env.dir);
       const watchFormatted = routinesMod.policies.watch_create!.formatApproval!({
