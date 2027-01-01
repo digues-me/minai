@@ -285,4 +285,19 @@ describe("web_search tool (Gemini Google Search grounding)", () => {
     assert.ok(text.includes("NOT grounded in any web search sources"));
     assert.ok(text.includes("truncated at output token limit"));
   });
+
+  it("marks 403/CAPTCHA responses as terminal BLOCKED without retrying or delegating", async () => {
+    const fetchImpl: typeof fetch = async () =>
+      new Response(JSON.stringify({ error: { message: "403 Forbidden: blocked by CAPTCHA challenge" } }), {
+        status: 403,
+        headers: { "content-type": "application/json" },
+      });
+
+    const registered = createWebSearchTool({ apiKey: "test-key", fetchImpl });
+    const res = await registered.tool.execute({ query: "vol bcn roma" } as never, {} as never, {} as never);
+    assert.equal(res.isError, true);
+    const text = (res.output ?? []).map((b) => (b.type === "text" ? b.text : "")).join("\n");
+    assert.ok(text.includes("web_search BLOCKED"));
+    assert.ok(text.includes("do not retry or delegate via spawn_task"));
+  });
 });

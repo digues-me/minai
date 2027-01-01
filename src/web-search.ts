@@ -264,9 +264,19 @@ export function createWebSearchTool(options: WebSearchOptions): RegisteredBotToo
         const data = (await res.json()) as GeminiGenerateResponse;
         if (!res.ok) {
           const msg = data?.error?.message || `HTTP ${res.status}`;
+          const isHardBlock =
+            res.status === 403 ||
+            /captcha|cloudflare|anti-bot|forbidden|access denied|robot|verify you are human/i.test(msg);
           return {
             isError: true,
-            output: [{ type: "text", text: `web_search error: ${msg}` }],
+            output: [
+              {
+                type: "text",
+                text: isHardBlock
+                  ? `web_search BLOCKED (do not retry or delegate via spawn_task; tell the user plainly that the search was blocked): ${msg}`
+                  : `web_search error: ${msg}`,
+              },
+            ],
           };
         }
 
@@ -332,7 +342,7 @@ export function createWebSearchTool(options: WebSearchOptions): RegisteredBotToo
           );
         } else if (drift.missingConstraints.length > 0) {
           warnings.push(
-            `WARNING: Query drift detected: Google Search ran [${queries.join(" | ")}] and dropped required term(s): ${drift.missingConstraints.join(", ")}. Results below may be about a different person or homonym; do not attribute them to the queried subject without verifying directly.`,
+            `WARNING: Query drift detected: Google Search ran [${queries.join(" | ")}] and dropped required term(s): ${drift.missingConstraints.join(", ")}. Results below may be about a different person or homonym; do not attribute them to the queried subject without verifying directly. If browser tools are unavailable, retry web_search at most once with a refined query and then tell the user plainly that no reliable match was found.`,
           );
         }
         if (sources.length === 0) {

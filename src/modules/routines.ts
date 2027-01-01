@@ -1588,7 +1588,12 @@ export function createRoutinesModule(
         (await runtimeRef?.getDefaultChatId?.());
       if (ownerChatId === undefined) {
         return {
-          output: [{ type: "text", text: "No owner chat available for reminder." }],
+          output: [
+            {
+              type: "text",
+              text: "Reminder NOT created: no owner chat is available yet. Tell the user the reminder could not be set.",
+            },
+          ],
           isError: true,
         };
       }
@@ -1669,7 +1674,15 @@ export function createRoutinesModule(
         (await runtimeRef?.resolveChatIdForConversation?.(api.conversationId)) ??
         (await runtimeRef?.getDefaultChatId?.());
       if (ownerChatId === undefined) {
-        return { output: [{ type: "text", text: "No owner chat available for watch." }], isError: true };
+        return {
+          output: [
+            {
+              type: "text",
+              text: "Watch NOT created: no owner chat is available yet. Tell the user the watch could not be created.",
+            },
+          ],
+          isError: true,
+        };
       }
 
       const now = nowFn();

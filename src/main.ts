@@ -278,9 +278,11 @@ async function main(): Promise<void> {
   });
   getVoiceReplyMode = () => agent.getVoiceReplyMode();
 
-  // Startup order: sync Delta Chat and deliver pending card signals BEFORE resuming pi-durable
-  // so approvals clicked while the bot was offline do not falsely expire.
+  // Startup order: bind module runtimes before catch-up so tools like remind/watch/chat-media
+  // have runtimeRef ready for incoming messages, while still delivering offline card clicks
+  // BEFORE resuming pi-durable so approvals clicked offline do not falsely expire.
   const openCards = await agent.getOpenCards();
+  await agent.startModules();
   await dc.startIoAndCatchUp(
     {
       onMessage: (msg) => agent.handleIncomingMessage(msg),
@@ -292,7 +294,6 @@ async function main(): Promise<void> {
   );
   await agent.expireOrphanedSecretCards();
   agent.resume();
-  await agent.startModules();
 
   const addr = await dc.getAddress();
   const qr = await dc.getInviteQr();
