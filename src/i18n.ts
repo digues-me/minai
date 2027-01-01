@@ -120,6 +120,142 @@ export function friendlyToolLabel(toolName: string): string {
   return FRIENDLY_TOOL_NAMES[toolName] ?? humanizeIdentifier(toolName);
 }
 
+const FRIENDLY_SERVICES: Record<BotLocale, Readonly<Record<string, string>>> = {
+  ca: {
+    gog: "Google",
+    "chrome-devtools": "Navegador",
+    "cua-driver": "Escriptori",
+    "t3-code": "Tasques",
+    github: "GitHub",
+    summarize: "Resums",
+  },
+  es: {
+    gog: "Google",
+    "chrome-devtools": "Navegador",
+    "cua-driver": "Escritorio",
+    "t3-code": "Tareas",
+    github: "GitHub",
+    summarize: "Resúmenes",
+  },
+  en: {
+    gog: "Google",
+    "chrome-devtools": "Browser",
+    "cua-driver": "Desktop",
+    "t3-code": "Tasks",
+    github: "GitHub",
+    summarize: "Summaries",
+  },
+};
+
+const FRIENDLY_ACTIONS: Record<BotLocale, Readonly<Record<string, string>>> = {
+  ca: {
+    calendar_create_event: "Crear esdeveniment al calendari",
+    calendar_update_event: "Canviar esdeveniment del calendari",
+    calendar_delete_event: "Esborrar esdeveniment del calendari",
+    gmail_send: "Enviar correu",
+    send_email: "Enviar correu",
+    gmail_reply: "Respondre correu",
+    gmail_create_draft: "Crear esborrany de correu",
+    gmail_delete: "Esborrar correu",
+    tasks_create: "Crear tasca",
+    tasks_complete: "Marcar tasca com a feta",
+    drive_upload: "Pujar fitxer a Drive",
+    drive_share: "Compartir fitxer a Drive",
+    contacts_create: "Afegir contacte",
+    save_note: "Desar nota",
+    read_note: "Llegir nota",
+  },
+  es: {
+    calendar_create_event: "Crear evento en el calendario",
+    calendar_update_event: "Cambiar evento del calendario",
+    calendar_delete_event: "Borrar evento del calendario",
+    gmail_send: "Enviar correo",
+    send_email: "Enviar correo",
+    gmail_reply: "Responder correo",
+    gmail_create_draft: "Crear borrador de correo",
+    gmail_delete: "Borrar correo",
+    tasks_create: "Crear tarea",
+    tasks_complete: "Marcar tarea hecha",
+    drive_upload: "Subir archivo a Drive",
+    drive_share: "Compartir archivo en Drive",
+    contacts_create: "Añadir contacto",
+    save_note: "Guardar nota",
+    read_note: "Leer nota",
+  },
+  en: {
+    calendar_create_event: "Create calendar event",
+    calendar_update_event: "Update calendar event",
+    calendar_delete_event: "Delete calendar event",
+    gmail_send: "Send email",
+    send_email: "Send email",
+    gmail_reply: "Reply to email",
+    gmail_create_draft: "Create email draft",
+    gmail_delete: "Delete email",
+    tasks_create: "Create task",
+    tasks_complete: "Complete task",
+    drive_upload: "Upload file to Drive",
+    drive_share: "Share file on Drive",
+    contacts_create: "Add contact",
+    save_note: "Save note",
+    read_note: "Read note",
+  },
+};
+
+export function friendlyServiceName(server: string, locale: BotLocale = "en"): string {
+  const lower = server.trim().toLowerCase();
+  if (!lower) return "";
+  const exact = FRIENDLY_SERVICES[locale][lower];
+  if (exact) return exact;
+  if (lower.startsWith("gog-") || lower.startsWith("gog_")) {
+    const account = humanizeIdentifier(server.slice(4));
+    return account ? `Google (${account.toLowerCase()})` : "Google";
+  }
+  return humanizeIdentifier(server);
+}
+
+export function friendlyActionLabel(tool: string, locale: BotLocale = "en"): string {
+  const lower = tool.trim().toLowerCase();
+  if (!lower) return "";
+  const exact = FRIENDLY_ACTIONS[locale][lower];
+  if (exact) return exact;
+  return FRIENDLY_TOOL_NAMES[lower] ?? humanizeIdentifier(tool);
+}
+
+/**
+ * Formats a stored permission entry (including legacy `server.tool_name` labels)
+ * into plain everyday language suitable for the Permissions tab.
+ */
+export function formatPermissionLabel(
+  key: string,
+  storedLabel: string,
+  locale: BotLocale = "en",
+): string {
+  const mcpMatch = /^mcp:([^:]+):[^:]+:(.+)$/.exec(key);
+  if (mcpMatch) {
+    const server = mcpMatch[1]!;
+    const tool = mcpMatch[2]!;
+    const action = friendlyActionLabel(tool, locale);
+    const service = friendlyServiceName(server, locale);
+    if (!service || action.toLowerCase().includes(service.toLowerCase())) {
+      return action;
+    }
+    return `${action} · ${service}`;
+  }
+  if (key.startsWith("tool:")) {
+    return friendlyActionLabel(key.slice("tool:".length), locale);
+  }
+  const dotMatch = /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_:-]+)$/.exec(storedLabel.trim());
+  if (dotMatch) {
+    const action = friendlyActionLabel(dotMatch[2]!, locale);
+    const service = friendlyServiceName(dotMatch[1]!, locale);
+    return service ? `${action} · ${service}` : action;
+  }
+  if (/^[a-z0-9_.-]+$/.test(storedLabel.trim()) && /[_.-]/.test(storedLabel)) {
+    return friendlyActionLabel(storedLabel.trim(), locale);
+  }
+  return storedLabel;
+}
+
 /**
  * Formats an MCP server + tool pair cleanly without repeating the server name
  * when the card title already identifies it, and preserving acronyms/casing.
@@ -127,10 +263,11 @@ export function friendlyToolLabel(toolName: string): string {
 export function humanizeServiceAction(
   server: string,
   tool: string,
-  opts?: { includeServer?: boolean },
+  opts?: { includeServer?: boolean; locale?: BotLocale },
 ): string {
-  const prettyTool = humanizeIdentifier(tool);
-  const prettyServer = server ? humanizeIdentifier(server) : "";
+  const locale = opts?.locale ?? "en";
+  const prettyTool = friendlyActionLabel(tool, locale);
+  const prettyServer = server ? friendlyServiceName(server, locale) : "";
   if (!opts?.includeServer || !prettyServer) {
     return prettyTool || prettyServer || "this action";
   }
@@ -143,7 +280,7 @@ export function humanizeServiceAction(
   ) {
     return prettyTool;
   }
-  return `${prettyTool} (${prettyServer})`;
+  return `${prettyTool} · ${prettyServer}`;
 }
 
 export interface SystemMessages {

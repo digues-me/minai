@@ -21,7 +21,7 @@ import { dirname, join } from "node:path";
 import type { SecretManager } from "../secrets.ts";
 import { MAX_APPROVAL_KEY_LEN } from "../approvals.ts";
 import { formatApprovalArgs } from "../ask.ts";
-import { humanizeIdentifier, humanizeServiceAction } from "../i18n.ts";
+import { friendlyServiceName, humanizeIdentifier, humanizeServiceAction } from "../i18n.ts";
 import { detectSupportedImageMimeType, MAX_INCOMING_MEDIA_BYTES, pruneInboxDir } from "../media.ts";
 import type { ToolRisk } from "../tools.ts";
 import { T3Settlement, settlementTool } from "./t3-settlement.ts";
@@ -1413,7 +1413,7 @@ function stageMcpImageOutputs(
           const tool = String(args.tool ?? "");
           const callArgs = args.arguments;
           const details = formatApprovalArgs(callArgs);
-          const title = server ? humanizeIdentifier(server) : "External action";
+          const title = server ? friendlyServiceName(server) : "External action";
           return {
             title,
             prompt: `Allow "${humanizeServiceAction(server, tool, { includeServer: false })}"?`,

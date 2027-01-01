@@ -237,7 +237,7 @@ describe("MCP module (@earendil-works/pi-mcp)", () => {
 
         const callCard = messenger.cards[1]!;
         assert.equal(callCard.snapshot.kind, "approval");
-        assert.equal(callCard.snapshot.title, "T3 code");
+        assert.equal(callCard.snapshot.title, "Tasks");
         assert.equal(callCard.snapshot.prompt, 'Allow "Delegate task"?');
 
         await agent.handleWebxdcUpdate(42, callCard.msgId, 1, {

@@ -1596,17 +1596,33 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
   });
 
   it("preserves security details on MCP connect, watch_create, and http_request approvals and localizes system strings", async () => {
-    const { detectLocaleFromText, getSystemMessages, humanizeIdentifier, humanizeServiceAction } = await import(
+    const { detectLocaleFromText, formatPermissionLabel, getSystemMessages, humanizeIdentifier, humanizeServiceAction } = await import(
       "../src/i18n.ts"
     );
     const { createMcpModule } = await import("../src/modules/mcp.ts");
     const { createRoutinesModule } = await import("../src/modules/routines.ts");
 
-    // Acronym & brand preservation + no redundant server suffix
+    // Acronym & brand preservation + no redundant server suffix + legacy permission labels
     assert.equal(humanizeIdentifier("t3-code"), "T3 code");
     assert.equal(humanizeIdentifier("github_issue_pdf"), "GitHub issue PDF");
     assert.equal(humanizeServiceAction("mail", "send_email", { includeServer: false }), "Send email");
-    assert.equal(humanizeServiceAction("t3-code", "t3_thread_send", { includeServer: true }), "T3 thread send");
+    assert.equal(humanizeServiceAction("t3-code", "t3_thread_send", { includeServer: true }), "T3 thread send · Tasks");
+    assert.equal(
+      formatPermissionLabel(
+        "mcp:gog-personal:78417d2e69df:calendar_create_event",
+        "gog-personal.calendar_create_event",
+        "ca",
+      ),
+      "Crear esdeveniment al calendari · Google (personal)",
+    );
+    assert.equal(
+      formatPermissionLabel(
+        "mcp:gog-personal:78417d2e69df:calendar_create_event",
+        "gog-personal.calendar_create_event",
+        "en",
+      ),
+      "Create calendar event · Google (personal)",
+    );
 
     // Locale detection & Catalan/Spanish system messages
     assert.equal(detectLocaleFromText("Hola, pots ajudar-me amb això siusplau?"), "ca");

@@ -190,25 +190,31 @@ export class AlwaysAllowStore {
     return count;
   }
 
-  toBotConfigSettings(maxCount: number): BotConfigSetting[] {
+  toBotConfigSettings(
+    maxCount: number,
+    formatLabel?: (entry: AlwaysAllowEntry) => string,
+  ): BotConfigSetting[] {
     if (maxCount <= 0) return [];
     return this.list()
       .slice(0, maxCount)
       .map((entry) => ({
         id: alwaysAllowSettingId(entry.key),
-        label: truncateCodePoints(`Allow: ${entry.label}`, MAX_SETTING_LABEL_LEN),
+        label: truncateCodePoints(`Allow: ${formatLabel ? formatLabel(entry) : entry.label}`, MAX_SETTING_LABEL_LEN),
         kind: "toggle" as const,
         value: true,
       }));
   }
 
-  toBotConfigPermissions(maxCount = 20): BotConfigPermission[] {
+  toBotConfigPermissions(
+    maxCount = 20,
+    formatLabel?: (entry: AlwaysAllowEntry) => string,
+  ): BotConfigPermission[] {
     if (maxCount <= 0) return [];
     return this.list()
       .slice(0, maxCount)
       .map((entry) => ({
         id: alwaysAllowSettingId(entry.key),
-        label: truncateCodePoints(entry.label, MAX_SETTING_LABEL_LEN),
+        label: truncateCodePoints(formatLabel ? formatLabel(entry) : entry.label, MAX_SETTING_LABEL_LEN),
         ...(entry.grantedAt ? { grantedAt: entry.grantedAt } : {}),
       }));
   }
