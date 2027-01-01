@@ -3520,7 +3520,7 @@ export class AskBotAgent {
           return method === "GET" || method === "HEAD" ? "read" : "confirm";
         },
         approvalTitle: "Web request",
-        formatApproval: (args) => {
+        formatApproval: (args, locale = "en") => {
           const method = String(args.method ?? "GET").toUpperCase();
           const rawUrl = String(args.url ?? "");
           let host = rawUrl;
@@ -3529,20 +3529,49 @@ export class AskBotAgent {
           } catch {
             // Keep raw URL when not parseable.
           }
+          const targetHost = host || (locale === "ca" ? "aquest web" : locale === "es" ? "esta web" : "this website");
           const verb =
-            method === "DELETE"
-              ? "Delete data at"
-              : method === "PUT" || method === "PATCH"
-                ? "Update data at"
-                : method === "POST"
-                  ? "Send data to"
-                  : "Send request to";
+            locale === "ca"
+              ? method === "DELETE"
+                ? "Esborrar dades a"
+                : method === "PUT" || method === "PATCH"
+                  ? "Actualitzar dades a"
+                  : method === "POST"
+                    ? "Enviar dades a"
+                    : "Fer una petició a"
+              : locale === "es"
+                ? method === "DELETE"
+                  ? "Borrar datos en"
+                  : method === "PUT" || method === "PATCH"
+                    ? "Actualizar datos en"
+                    : method === "POST"
+                      ? "Enviar datos a"
+                      : "Hacer una petición a"
+                : method === "DELETE"
+                  ? "Delete data at"
+                  : method === "PUT" || method === "PATCH"
+                    ? "Update data at"
+                    : method === "POST"
+                      ? "Send data to"
+                      : "Send request to";
           const title =
-            method === "DELETE"
-              ? "Delete web data"
-              : method === "PUT" || method === "PATCH"
-                ? "Update web data"
-                : "Send web data";
+            locale === "ca"
+              ? method === "DELETE"
+                ? "Esborrar dades"
+                : method === "PUT" || method === "PATCH"
+                  ? "Actualitzar dades"
+                  : "Enviar dades"
+              : locale === "es"
+                ? method === "DELETE"
+                  ? "Borrar datos"
+                  : method === "PUT" || method === "PATCH"
+                    ? "Actualizar datos"
+                    : "Enviar datos"
+                : method === "DELETE"
+                  ? "Delete web data"
+                  : method === "PUT" || method === "PATCH"
+                    ? "Update web data"
+                    : "Send web data";
           const secretRefs = new Set<string>();
           const collectRefs = (val: unknown) => {
             if (typeof val !== "string") return;
@@ -3556,36 +3585,58 @@ export class AskBotAgent {
               collectRefs(v);
             }
           }
-          const detailLines = [`Action: ${method} ${rawUrl}`];
+          const detailLines = [`${method} ${rawUrl}`];
           if (secretRefs.size > 0) {
-            detailLines.push(`Credentials: ${Array.from(secretRefs).join(", ")}`);
+            const credLabel = locale === "ca" ? "Credencials" : locale === "es" ? "Credenciales" : "Credentials";
+            detailLines.push(`${credLabel}: ${Array.from(secretRefs).join(", ")}`);
           }
           if (args.body) {
             detailLines.push("", String(args.body));
           }
           return {
             title,
-            prompt: `${verb} ${host || "this website"}?`,
+            prompt: locale === "es" ? `¿${verb} ${targetHost}?` : `${verb} ${targetHost}?`,
             details: detailLines.join("\n"),
           };
         },
       });
       policyByTool.set("browser_fill_secret", { risk: "read" });
       policyByTool.set("bash_with_secret", {
-        risk: "confirm",
+        risk: "owner",
         allowAlways: false,
         approvalTitle: "Run command",
-        formatApproval: (args) => {
-          const envs = args.envSecrets && typeof args.envSecrets === "object"
-            ? Object.entries(args.envSecrets as Record<string, string>)
-                .map(([k, v]) => `${k}=${v}`)
-                .join(", ")
-            : "";
-          const stdinInfo = args.stdinSecret ? `stdin=${String(args.stdinSecret)}` : "";
-          const meta = [envs, stdinInfo].filter(Boolean).join(" | ");
+        formatApproval: (args, locale = "en") => {
+          const credNames = new Set<string>();
+          if (args.envSecrets && typeof args.envSecrets === "object") {
+            for (const v of Object.values(args.envSecrets as Record<string, string>)) {
+              const base = String(v).split(".")[0]?.trim();
+              if (base) credNames.add(base);
+            }
+          }
+          if (args.stdinSecret) {
+            const base = String(args.stdinSecret).split(".")[0]?.trim();
+            if (base) credNames.add(base);
+          }
+          const title =
+            locale === "ca"
+              ? "Acció amb credencials"
+              : locale === "es"
+                ? "Acción con credenciales"
+                : "Run command";
+          const prompt =
+            locale === "ca"
+              ? "Vols que faci aquesta consulta amb les teves credencials?"
+              : locale === "es"
+                ? "¿Quieres que haga esta consulta con tus credenciales?"
+                : "Run this command using your saved credentials?";
+          const credLine =
+            credNames.size > 0
+              ? `${locale === "ca" ? "Credencials" : locale === "es" ? "Credenciales" : "Credentials"}: ${Array.from(credNames).join(", ")}\n`
+              : "";
           return {
-            prompt: "Run this command using your saved credentials?",
-            details: `${meta ? `[${meta}]\n` : ""}${String(args.command ?? "")}`,
+            title,
+            prompt,
+            details: `${credLine}${String(args.command ?? "")}`,
           };
         },
       });
@@ -3593,10 +3644,24 @@ export class AskBotAgent {
         risk: "confirm",
         allowAlways: false,
         approvalTitle: "Delete saved credential",
-        formatApproval: (args) => ({
-          prompt: `Delete "${String(args.name ?? "")}" from your saved credentials?`,
-          details: `Credential: ${String(args.name ?? "")}`,
-        }),
+        formatApproval: (args, locale = "en") => {
+          const name = String(args.name ?? "");
+          return {
+            title:
+              locale === "ca"
+                ? "Esborrar credencial"
+                : locale === "es"
+                  ? "Borrar credencial"
+                  : "Delete saved credential",
+            prompt:
+              locale === "ca"
+                ? `Esborrar "${name}" de les teves credencials desades?`
+                : locale === "es"
+                  ? `¿Borrar "${name}" de tus credenciales guardadas?`
+                  : `Delete "${name}" from your saved credentials?`,
+            details: name,
+          };
+        },
       });
     }
 
@@ -4321,10 +4386,11 @@ export class AskBotAgent {
 
               const docState = await getHarness().snapshot(BotStateDoc, ctx);
               if (!docState?.cards[signalKey]) {
-                const cardMsgs = getSystemMessages(resolveChatLocale(chatId));
+                const cardLocale = resolveChatLocale(chatId);
+                const cardMsgs = getSystemMessages(cardLocale);
                 const defaultLabel = friendlyToolLabel(call.name);
                 const formatted = policy?.formatApproval
-                  ? policy.formatApproval(argsObj)
+                  ? policy.formatApproval(argsObj, cardLocale)
                   : {
                       title: defaultLabel,
                       prompt: cardMsgs.defaultApprovalPrompt(defaultLabel),
@@ -4350,6 +4416,8 @@ export class AskBotAgent {
                   title: cardTitle,
                   prompt: safePrompt,
                   details: safeDetails,
+                  approveLabel: cardMsgs.approveLabel,
+                  denyLabel: cardMsgs.denyLabel,
                   ...(approvalScope ? { allowAlwaysLabel: cardMsgs.allowAlways } : {}),
                 });
                 if (!built.ok && built.reason === "details_too_long") {
@@ -4358,6 +4426,8 @@ export class AskBotAgent {
                     title: cardTitle,
                     prompt: safePrompt,
                     details: cardMsgs.fullDetailsAbove,
+                    approveLabel: cardMsgs.approveLabel,
+                    denyLabel: cardMsgs.denyLabel,
                     ...(approvalScope ? { allowAlwaysLabel: cardMsgs.allowAlways } : {}),
                   });
                 }

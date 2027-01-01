@@ -2,6 +2,7 @@ import { obj, str, type Static } from "@earendil-works/pi-schema";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import type { BotLocale } from "./i18n.ts";
 
 export type ToolRisk = "read" | "owner" | "confirm";
 
@@ -23,7 +24,10 @@ export interface ToolPolicyMeta {
     key: string;
     label: string;
   } | null;
-  readonly formatApproval?: (args: Record<string, unknown>) => {
+  readonly formatApproval?: (
+    args: Record<string, unknown>,
+    locale?: BotLocale,
+  ) => {
     title?: string;
     prompt: string;
     details: string;

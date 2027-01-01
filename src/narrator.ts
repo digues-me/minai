@@ -170,7 +170,7 @@ export function createTaskNarrator(options: {
       const category = input.toolCategory ?? "general";
       const promptLines = [
         "Escriu entre 3 i 5 frases molt curtes en catala (maxim 65 caracters cadascuna, en minuscules, sense punt final) sobre el que esta fent un assistent mentre prepara la resposta.",
-        "To: proper, simpatic i planer (estil: 'un segon que t'ho miro amb calma', 'ja gairebe ho tinc llest'), mai ofensiu ni tecnic.",
+        "To: proper, simpatic i planer (estil: 'un segon que t'ho miro amb calma', 'revisant-ho tot amb detall'), mai ofensiu ni tecnic.",
         "Prohibit fer servir paraules tecniques o noms d'eines (mai diguis GPU, Chrome, T3, MCP, JSON, API, servidor, codi, tests, logs ni repositori): escriu per a algu gens tecnic.",
         "Respon NOMES amb un array JSON de strings, sense text extra.",
         `Tipus de tasca: ${input.kind}`,

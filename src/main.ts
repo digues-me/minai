@@ -192,8 +192,14 @@ async function main(): Promise<void> {
         policy: {
           risk: bashRisk,
           approvalTitle: "Run command",
-          formatApproval: (args) => ({
-            prompt: "Run this command?",
+          formatApproval: (args, locale = "en") => ({
+            title: locale === "ca" ? "Executar acció" : locale === "es" ? "Ejecutar acción" : "Run command",
+            prompt:
+              locale === "ca"
+                ? "Vols que executi aquesta comanda?"
+                : locale === "es"
+                  ? "¿Quieres que ejecute este comando?"
+                  : "Run this command?",
             details: String(args.command ?? ""),
           }),
         },

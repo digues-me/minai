@@ -1408,15 +1408,28 @@ function stageMcpImageOutputs(
           return { key, label: humanizeServiceAction(server, tool, { includeServer: true }) };
         },
         approvalTitle: "External action",
-        formatApproval: (args) => {
+        formatApproval: (args, locale = "en") => {
           const server = String(args.server ?? "");
           const tool = String(args.tool ?? "");
           const callArgs = args.arguments;
           const details = formatApprovalArgs(callArgs);
-          const title = server ? friendlyServiceName(server) : "External action";
+          const title = server
+            ? friendlyServiceName(server, locale)
+            : locale === "ca"
+              ? "Acció externa"
+              : locale === "es"
+                ? "Acción externa"
+                : "External action";
+          const actionText = humanizeServiceAction(server, tool, { includeServer: false, locale });
+          const prompt =
+            locale === "ca"
+              ? `Permets "${actionText}"?`
+              : locale === "es"
+                ? `¿Permites "${actionText}"?`
+                : `Allow "${actionText}"?`;
           return {
             title,
-            prompt: `Allow "${humanizeServiceAction(server, tool, { includeServer: false })}"?`,
+            prompt,
             details,
           };
         },

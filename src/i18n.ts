@@ -310,6 +310,8 @@ export interface SystemMessages {
   readonly presenceHiccup: string;
   readonly presenceCouldNotFinish: string;
   readonly allowAlways: string;
+  readonly approveLabel: string;
+  readonly denyLabel: string;
   readonly fullDetailsAbove: string;
   readonly defaultApprovalPrompt: (action: string) => string;
   readonly startGreeting: string;
@@ -349,6 +351,8 @@ const MESSAGES: Record<BotLocale, SystemMessages> = {
     presenceHiccup: "Entrebanc temporal",
     presenceCouldNotFinish: "No s'ha pogut acabar",
     allowAlways: "Permet-ho sempre",
+    approveLabel: "Acceptar",
+    denyLabel: "Cancel·lar",
     fullDetailsAbove: "Tens tots els detalls al missatge de dalt.",
     defaultApprovalPrompt: (action) => `Permets "${action}"?`,
     startGreeting: "Hola! En què et puc ajudar?",
@@ -388,6 +392,8 @@ const MESSAGES: Record<BotLocale, SystemMessages> = {
     presenceHiccup: "Fallo temporal",
     presenceCouldNotFinish: "No se pudo terminar",
     allowAlways: "Permitir siempre",
+    approveLabel: "Aceptar",
+    denyLabel: "Cancelar",
     fullDetailsAbove: "Tienes todos los detalles en el mensaje de arriba.",
     defaultApprovalPrompt: (action) => `¿Permites "${action}"?`,
     startGreeting: "¡Hola! ¿En qué te puedo ayudar?",
@@ -427,6 +433,8 @@ const MESSAGES: Record<BotLocale, SystemMessages> = {
     presenceHiccup: "Temporary hiccup",
     presenceCouldNotFinish: "Couldn't finish",
     allowAlways: "Always allow",
+    approveLabel: "Approve",
+    denyLabel: "Deny",
     fullDetailsAbove: "Full details in the message above.",
     defaultApprovalPrompt: (action) => `Allow "${action}"?`,
     startGreeting: "Hi! How can I help you?",
