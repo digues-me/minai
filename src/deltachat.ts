@@ -1287,7 +1287,11 @@ export class DeltaChatTransport implements BotMessenger {
     return join(this.#xdcDir, `bot-avatar-chat-${chatId}.avatar.xdc`);
   }
 
-  async sendBotAvatarPack(chatId: number, filePath: string): Promise<number | null> {
+  async sendBotAvatarPack(
+    chatId: number,
+    filePath: string,
+    opts?: { readonly skipGroupImageIfSameRev?: boolean },
+  ): Promise<number | null> {
     const auth = await this.#assertSendable(chatId);
     if (!this.#supportsNativeBotUi(auth, chatId)) return null;
     const validated = validateBotAvatarXdcFile(filePath);
@@ -1322,7 +1326,7 @@ export class DeltaChatTransport implements BotMessenger {
         // Best-effort profile photo sync.
       }
     } else {
-      // Subbot / topic group: cache per-chat only and update the group photo when rev advances, never touching global `selfavatar`.
+      // Subbot / topic group: cache per-chat only and update the group photo, never touching global `selfavatar`.
       try {
         const perChatPath = this.#perChatAvatarPackPath(chatId);
         if (resolve(filePath) !== resolve(perChatPath)) {
@@ -1333,7 +1337,8 @@ export class DeltaChatTransport implements BotMessenger {
       } catch {
         // Best-effort per-chat avatar pack caching.
       }
-      if (validated.rev > previousRev) {
+      const shouldSyncGroupImage = !opts?.skipGroupImageIfSameRev || validated.rev > previousRev;
+      if (shouldSyncGroupImage) {
         try {
           const selfFilename = validated.flatFilename ?? validated.posterFilename;
           const selfBytes = validated.flatBytes ?? validated.posterBytes;
@@ -1402,7 +1407,7 @@ export class DeltaChatTransport implements BotMessenger {
           ? perChatPath
           : undefined;
     if (avatarPackPath) {
-      avatarMsgId = await this.sendBotAvatarPack(chatId, avatarPackPath);
+      avatarMsgId = await this.sendBotAvatarPack(chatId, avatarPackPath, { skipGroupImageIfSameRev: true });
     } else {
       this.#avatarSentChats.delete(chatId);
       this.#persistAnchors();

@@ -240,7 +240,8 @@ export function buildWorkspaceConfigSnapshot(
 
   const seenPermissionIds = new Set<string>();
   const permissions: BotConfigPermission[] = [];
-  for (const rawPerm of opts.permissions ?? []) {
+  // Global always-allow grants belong to the parent bot; omit them from subbot config cards.
+  for (const rawPerm of opts.topic ? [] : opts.permissions ?? []) {
     if (!ID_RE.test(rawPerm.id) || seenPermissionIds.has(rawPerm.id)) continue;
     const label = sanitizeText(rawPerm.label, { min: 1, max: 60 });
     if (!label) continue;
