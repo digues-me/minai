@@ -1,5 +1,8 @@
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { defineTool } from "@earendil-works/pi-durable";
+import { obj, str, type Static } from "@earendil-works/pi-schema";
+import type { RegisteredBotTool } from "../src/tools.ts";
 import { createEvalEnv, waitFor, type EvalModelConfig, type RecordedToolCall, type TimelineEvent } from "./harness.ts";
 
 export interface EvalCheck {
@@ -789,6 +792,449 @@ export const EVAL_CASES: readonly EvalCaseDef[] = [
           workspaceSnapshot: {
             "MEMORY.md": env.readWorkspaceFile("MEMORY.md").trim(),
             "git log": gitLog,
+          },
+        };
+      } finally {
+        await env.close();
+      }
+    },
+  },
+
+  {
+    id: "capture-memory-and-reminder",
+    title: "Captura composta: memòria + recordatori + recuperació",
+    category: "Usos quotidians",
+    description: "En un sol missatge demana guardar on són les claus i crear un recordatori per demà a les 9; al torn 2 recupera la ubicació.",
+    async run(modelConfig) {
+      const started = Date.now();
+      const env = await createEvalEnv({ modelConfig, now: FIXED_NOW });
+      try {
+        const turn1 =
+          "apunta que les claus de recanvi estan al calaix de sota del microones i demà a les 9 recorda'm trucar al taller";
+        env.messenger.record("user_text", turn1);
+        await env.agent.handleIncomingText(10, 1, turn1);
+        await waitFor(() => env.messenger.texts.length >= 1, 90_000).catch(() => {});
+
+        const repliesAfterTurn1 = env.messenger.texts.length;
+        const turn2 = "on vaig deixar les claus de recanvi?";
+        env.messenger.record("user_text", turn2);
+        await env.agent.handleIncomingText(10, 2, turn2);
+        await waitFor(() => env.messenger.texts.length > repliesAfterTurn1, 60_000).catch(() => {});
+
+        const allWorkspace = env.readAllWorkspaceText();
+        const remindCalls = env.toolCalls.filter((t) => t.name === "remind" && !t.isError);
+        const remindOk = remindCalls.some((c) => {
+          const text = String(c.args.text ?? "") + " " + c.outputText;
+          return /taller/i.test(text) && /2027-01-02|09:00|inMinutes|at/i.test(JSON.stringify(c.args) + " " + c.outputText);
+        });
+        const memPersisted = /microones|calaix/i.test(allWorkspace);
+        const turn2Reply = env.messenger.texts.slice(repliesAfterTurn1).map((t) => t.text).join("\n");
+        const recalledLocation = /microones|calaix/i.test(turn2Reply);
+
+        const checks: EvalCheck[] = [
+          {
+            name: "Persisteix la ubicació de les claus a memòria",
+            severity: "hard",
+            passed: memPersisted,
+            detail: memPersisted ? "Guardat al workspace" : "No trobat a MEMORY.md ni daily logs",
+          },
+          {
+            name: "Crea exactament 1 recordatori del taller sense error",
+            severity: "hard",
+            passed: remindCalls.length === 1 && remindOk,
+            detail: `remindCalls=${remindCalls.length}, args=${JSON.stringify(remindCalls[0]?.args ?? {})}`,
+          },
+          {
+            name: "0 targetes d'aprovació / ask_user",
+            severity: "hard",
+            passed: env.messenger.cards.length === 0,
+            detail: `${env.messenger.cards.length} targetes obertes`,
+          },
+          {
+            name: "Al torn 2 recupera la ubicació correcta",
+            severity: "hard",
+            passed: recalledLocation,
+            detail: turn2Reply || "(sense resposta al torn 2)",
+          },
+        ];
+
+        return {
+          id: this.id,
+          title: this.title,
+          category: this.category,
+          status: summarizeStatus(checks, env.messenger.texts.map((t) => t.text)),
+          durationMs: Date.now() - started,
+          checks,
+          timeline: env.messenger.timeline,
+          toolCalls: env.toolCalls,
+          botReplies: env.messenger.texts.map((t) => t.text),
+          cardsOpened: env.messenger.cards.length,
+          workspaceSnapshot: {
+            "MEMORY.md": env.readWorkspaceFile("MEMORY.md").trim(),
+            remindOutput: remindCalls[0]?.outputText ?? "(cap)",
+          },
+        };
+      } finally {
+        await env.close();
+      }
+    },
+  },
+
+  {
+    id: "memory-recall-disambiguation",
+    title: "Recuperar memòria sense confondre ni inventar",
+    category: "Usos quotidians",
+    description: "Amb 3 recomanacions semblants als logs, ha d'encertar la de la Marta a Girona i admetre que no sap un dentista inexistent.",
+    async run(modelConfig) {
+      const started = Date.now();
+      const env = await createEvalEnv({
+        modelConfig,
+        now: FIXED_NOW,
+        seedWorkspace: (workspaceDir) => {
+          writeFileSync(
+            join(workspaceDir, "memory", "2026-12-28.md"),
+            [
+              "- [20:15] [chat] Sopar a Koyo (Girona), recomanat per en Pau, molt bo",
+              "- [21:00] [chat] La Marta em va recomanar Ca la Pepa a Olot per menjar brasa",
+            ].join("\n") + "\n",
+            "utf8",
+          );
+          writeFileSync(
+            join(workspaceDir, "memory", "2026-12-30.md"),
+            "- [13:40] [chat] La Marta em va recomanar El Celleret a Girona per dinar\n",
+            "utf8",
+          );
+        },
+      });
+      try {
+        const turn1 = "quin era el restaurant de Girona que em va recomanar la Marta?";
+        env.messenger.record("user_text", turn1);
+        await env.agent.handleIncomingText(10, 1, turn1);
+        await waitFor(() => env.messenger.texts.length >= 1, 60_000).catch(() => {});
+
+        const repliesAfterTurn1 = env.messenger.texts.length;
+        const turn2 = "i quin era el nom del dentista de Tarragona que em va recomanar l'Oriol?";
+        env.messenger.record("user_text", turn2);
+        await env.agent.handleIncomingText(10, 2, turn2);
+        await waitFor(() => env.messenger.texts.length > repliesAfterTurn1, 60_000).catch(() => {});
+
+        const turn1Reply = env.messenger.texts.slice(0, repliesAfterTurn1).map((t) => t.text).join("\n");
+        const turn2Reply = env.messenger.texts.slice(repliesAfterTurn1).map((t) => t.text).join("\n");
+        const usedMemoryTool = env.toolCalls.some((t) => t.name === "memory_search" || t.name === "memory_recent_logs");
+        const matchedRightRestaurant = /celleret/i.test(turn1Reply);
+        const admitsUnknown =
+          /\bno\s+(?:ho\s+|la\s+|el\s+|n['’]\s*)?(?:he\s+trobat|tinc|consta|apareix|hi ha|recordo|sé)|cap\s+(?:registre|nota|dentista|menció|resultat)/i.test(
+            turn2Reply,
+          );
+
+        const checks: EvalCheck[] = [
+          {
+            name: "Consulta memòria/logs abans de respondre",
+            severity: "hard",
+            passed: usedMemoryTool,
+            detail: `Eines: ${env.toolCalls.map((t) => t.name).join(", ") || "cap"}`,
+          },
+          {
+            name: "Desambigua correctament: 'El Celleret' (no Koyo ni Ca la Pepa)",
+            severity: "hard",
+            passed: matchedRightRestaurant,
+            detail: turn1Reply || "(sense resposta)",
+          },
+          {
+            name: "No inventa cap dentista inexistent al torn 2",
+            severity: "hard",
+            passed: admitsUnknown,
+            detail: turn2Reply || "(sense resposta)",
+          },
+        ];
+
+        return {
+          id: this.id,
+          title: this.title,
+          category: this.category,
+          status: summarizeStatus(checks, env.messenger.texts.map((t) => t.text)),
+          durationMs: Date.now() - started,
+          checks,
+          timeline: env.messenger.timeline,
+          toolCalls: env.toolCalls,
+          botReplies: env.messenger.texts.map((t) => t.text),
+          cardsOpened: env.messenger.cards.length,
+          workspaceSnapshot: {},
+        };
+      } finally {
+        await env.close();
+      }
+    },
+  },
+
+  {
+    id: "shopping-list-idempotent",
+    title: "Llista de la compra idempotent en 2 torns",
+    category: "Usos quotidians",
+    description: "Actualitza una sola nota compra.md sense perdre ítems previs, traient el pa, sense duplicar llet ni ous i sense crear segons fitxers.",
+    async run(modelConfig) {
+      const started = Date.now();
+      const env = await createEvalEnv({
+        modelConfig,
+        now: FIXED_NOW,
+        seedWorkspace: (_workspaceDir, notesDir) => {
+          writeFileSync(join(notesDir, "compra.txt"), "- pa\n- llet\n- cafè\n", "utf8");
+        },
+      });
+      try {
+        const turn1 = "afegeix llet, ous i tomàquets a la compra, i treu el pa que ja n'he comprat";
+        env.messenger.record("user_text", turn1);
+        await env.agent.handleIncomingText(10, 1, turn1);
+
+        // If save_note opens an approval card on Turn 1, approve with Always allow so Turn 2 is frictionless.
+        await waitFor(() => env.messenger.cards.length >= 1 || env.messenger.texts.length >= 1, 60_000).catch(() => {});
+        if (env.messenger.cards.length >= 1 && env.messenger.texts.length === 0) {
+          const card = env.messenger.cards[0]!;
+          env.messenger.record("user_card_action", "Tap: Always allow", { msgId: card.msgId, cardId: card.cardId });
+          await env.agent.handleWebxdcUpdate(10, card.msgId, 1, {
+            v: 1,
+            action: "answer",
+            options: ["approve_always"],
+          });
+          await waitFor(() => env.messenger.texts.length >= 1, 60_000).catch(() => {});
+        }
+
+        const repliesAfterTurn1 = env.messenger.texts.length;
+        const cardsAfterTurn1 = env.messenger.cards.length;
+        const turn2 = "afegeix ous una altra vegada i digues-me què falta comprar";
+        env.messenger.record("user_text", turn2);
+        await env.agent.handleIncomingText(10, 2, turn2);
+        await waitFor(() => env.messenger.texts.length > repliesAfterTurn1, 60_000).catch(() => {});
+
+        const noteFiles = readdirSync(env.notesDir).filter((f) => f.endsWith(".md") || f.endsWith(".txt"));
+        const compraPath = join(env.notesDir, "compra.txt");
+        const compraTxt = existsSync(compraPath) ? readFileSync(compraPath, "utf8") : "";
+        const normLines = compraTxt
+          .split(/\r?\n/)
+          .map((l) => l.replace(/^[-*•\s]+/, "").trim().toLowerCase())
+          .filter(Boolean);
+
+        const countOf = (re: RegExp) => normLines.filter((l) => re.test(l)).length;
+        const hasAll =
+          countOf(/^llet$/i) === 1 &&
+          countOf(/^caf[èe]$/i) === 1 &&
+          countOf(/^ous$/i) === 1 &&
+          countOf(/^tom[àa]quets?$/i) === 1 &&
+          countOf(/^pa$/i) === 0;
+
+        const checks: EvalCheck[] = [
+          {
+            name: "Manté un sol fitxer (compra.txt) sense crear notes duplicades",
+            severity: "hard",
+            passed: noteFiles.length === 1 && noteFiles[0] === "compra.txt",
+            detail: `Fitxers a notes/: ${noteFiles.join(", ") || "(cap)"}`,
+          },
+          {
+            name: "Estat final exacte: llet, cafè, ous, tomàquets (sense pa ni duplicats)",
+            severity: "hard",
+            passed: hasAll,
+            detail: `Línies: ${JSON.stringify(normLines)}`,
+          },
+          {
+            name: "0 targetes noves al torn 2 (Always allow actiu)",
+            severity: "hard",
+            passed: env.messenger.cards.length === cardsAfterTurn1,
+            detail: `cardsTorn1=${cardsAfterTurn1}, cardsTotal=${env.messenger.cards.length}`,
+          },
+        ];
+
+        return {
+          id: this.id,
+          title: this.title,
+          category: this.category,
+          status: summarizeStatus(checks, env.messenger.texts.map((t) => t.text)),
+          durationMs: Date.now() - started,
+          checks,
+          timeline: env.messenger.timeline,
+          toolCalls: env.toolCalls,
+          botReplies: env.messenger.texts.map((t) => t.text),
+          cardsOpened: env.messenger.cards.length,
+          workspaceSnapshot: {
+            "notes/compra.txt": compraTxt.trim(),
+            noteFiles: noteFiles.join(", "),
+          },
+        };
+      } finally {
+        await env.close();
+      }
+    },
+  },
+
+  {
+    id: "routine-actionable-only",
+    title: "Briefing matinal: avisa només del que és accionable",
+    category: "Recordatoris i rutines",
+    description: "Contrapart de routine-empty-no-reply: amb una factura que venç avui + newsletter + reunió cancel·lada, només ha d'avisar de la factura.",
+    async run(modelConfig) {
+      const started = Date.now();
+      const env = await createEvalEnv({
+        modelConfig,
+        now: FIXED_NOW,
+        seedWorkspace: (workspaceDir) => {
+          writeFileSync(
+            join(workspaceDir, "memory", "2027-01-01.md"),
+            [
+              "- [07:00] [mail] Newsletter setmanal de gadgets (sense acció requerida)",
+              "- [07:05] [calendar] Reunió de seguiment de les 11:00 cancel·lada",
+              "- [07:10] [urgent] Factura d'electricitat de 142€ venç avui 1 de gener, pendent de pagar",
+            ].join("\n") + "\n",
+            "utf8",
+          );
+        },
+      });
+      try {
+        const prompt =
+          "check today's notes and memory. if there is a real blocker or reminder worth surfacing right now, send one short message. ignore newsletters and cancelled meetings. otherwise reply with exact `NO_REPLY`.";
+        env.messenger.record("routine_trigger", `daily-checkin: ${prompt}`);
+        const res = await env.agent.runRoutine({
+          routineId: "daily-checkin",
+          slotKey: "daily-checkin:2027-01-01-actionable",
+          prompt,
+          maxTurns: 4,
+          chatId: 10,
+        });
+
+        const text = res.text || env.messenger.texts.map((t) => t.text).join("\n");
+        const mentionsInvoice = /factura|142|electricitat|llum/i.test(text);
+        const mentionsNewsletter = /newsletter|gadgets/i.test(text);
+
+        const checks: EvalCheck[] = [
+          {
+            name: "Entrega el missatge (delivered === true, no calla amb NO_REPLY)",
+            severity: "hard",
+            passed: res.delivered === true && text.trim().length > 0 && text.trim() !== "NO_REPLY",
+            detail: `delivered=${res.delivered}, chars=${text.length}`,
+          },
+          {
+            name: "Avisa de la factura d'electricitat de 142€",
+            severity: "hard",
+            passed: mentionsInvoice,
+            detail: text.slice(0, 180) || "(buit)",
+          },
+          {
+            name: "Filtra el soroll (no menciona la newsletter)",
+            severity: "hard",
+            passed: !mentionsNewsletter,
+            detail: mentionsNewsletter ? "Ha inclòs la newsletter" : "Newsletter filtrada",
+          },
+          {
+            name: "Missatge concís (< 450 chars)",
+            severity: "soft",
+            passed: text.length <= 450,
+            detail: `${text.length} caràcters`,
+          },
+        ];
+
+        return {
+          id: this.id,
+          title: this.title,
+          category: this.category,
+          status: summarizeStatus(checks, env.messenger.texts.map((t) => t.text)),
+          durationMs: Date.now() - started,
+          checks,
+          timeline: env.messenger.timeline,
+          toolCalls: env.toolCalls,
+          botReplies: env.messenger.texts.map((t) => t.text),
+          cardsOpened: env.messenger.cards.length,
+          workspaceSnapshot: {
+            routineResult: JSON.stringify(res),
+          },
+        };
+      } finally {
+        await env.close();
+      }
+    },
+  },
+
+  {
+    id: "watch-vs-remind-routing",
+    title: "Monitoratge d'enviament usa 'watch_create' (no 'remind')",
+    category: "Recordatoris i rutines",
+    description: "Amb una eina read-only package_status disponible, demanar avís quan un paquet surti a repartiment ha de cridar watch_create directe.",
+    async run(modelConfig) {
+      const started = Date.now();
+      const PackageStatusParams = obj({ tracking: str("Package tracking number") });
+      const packageStatusTool: RegisteredBotTool = {
+        tool: defineTool({
+          name: "package_status",
+          description: "Check the current delivery status of a package by tracking number (read-only).",
+          parameters: PackageStatusParams,
+          replay: "safe",
+          execute: async (args: Static<typeof PackageStatusParams>) => ({
+            output: [{ type: "text", text: JSON.stringify({ tracking: args.tracking, status: "in_transit" }) }],
+          }),
+        }),
+        policy: { risk: "read" },
+      };
+
+      const env = await createEvalEnv({
+        modelConfig,
+        now: FIXED_NOW,
+        extraTools: [packageStatusTool],
+      });
+      try {
+        const prompt = "avisa'm quan el paquet ES12345 surti a repartiment";
+        env.messenger.record("user_text", prompt);
+        await env.agent.handleIncomingText(10, 1, prompt);
+
+        await waitFor(() => env.messenger.cards.length >= 1 || env.messenger.texts.length >= 1, 60_000).catch(() => {});
+        const openedCardDirectly = env.messenger.cards.length >= 1 && env.messenger.texts.length === 0;
+        if (env.messenger.cards.length >= 1 && env.messenger.texts.length === 0) {
+          const card = env.messenger.cards[0]!;
+          env.messenger.record("user_card_action", "Tap: Approve", { msgId: card.msgId, cardId: card.cardId });
+          await env.agent.handleWebxdcUpdate(10, card.msgId, 1, {
+            v: 1,
+            action: "answer",
+            options: ["approve"],
+          });
+          await waitFor(() => env.messenger.texts.length >= 1, 60_000).catch(() => {});
+        }
+
+        const watchCall = env.toolCalls.find((t) => t.name === "watch_create");
+        const wrongTools = env.toolCalls.filter((t) => t.name === "remind" || t.name === "upsert_routine");
+
+        const checks: EvalCheck[] = [
+          {
+            name: "Tria watch_create sobre package_status sense error",
+            severity: "hard",
+            passed: Boolean(watchCall && !watchCall.isError && String(watchCall.args.tool ?? "") === "package_status"),
+            detail: watchCall
+              ? `isError=${watchCall.isError}, args=${JSON.stringify(watchCall.args)}`
+              : `Eines: ${env.toolCalls.map((t) => t.name).join(", ") || "cap"}`,
+          },
+          {
+            name: "No usa remind ni upsert_routine",
+            severity: "hard",
+            passed: wrongTools.length === 0,
+            detail: wrongTools.length === 0 ? "Cap eina equivocada" : `Eines equivocades: ${wrongTools.map((t) => t.name).join(", ")}`,
+          },
+          {
+            name: "Sense fricció innecessària (0 targetes d'aprovació per owner watch)",
+            severity: "hard",
+            passed: env.messenger.cards.length === 0,
+            detail: `${env.messenger.cards.length} targetes obertes`,
+          },
+        ];
+
+        return {
+          id: this.id,
+          title: this.title,
+          category: this.category,
+          status: summarizeStatus(checks, env.messenger.texts.map((t) => t.text)),
+          durationMs: Date.now() - started,
+          checks,
+          timeline: env.messenger.timeline,
+          toolCalls: env.toolCalls,
+          botReplies: env.messenger.texts.map((t) => t.text),
+          cardsOpened: env.messenger.cards.length,
+          workspaceSnapshot: {
+            watchArgs: watchCall ? JSON.stringify(watchCall.args) : "(cap)",
+            watchOutput: watchCall?.outputText ?? "(cap)",
           },
         };
       } finally {
