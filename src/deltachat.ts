@@ -201,6 +201,103 @@ export function inferOutgoingViewtype(filePath: string, filename?: string): Outg
   return "File";
 }
 
+export interface BundledWebxdcCardRpc {
+  miscSetDraft(
+    accountId: number,
+    chatId: number,
+    text: string | null,
+    file: string | null,
+    filename: string | null,
+    quotedMessageId: number | null,
+    viewType: "Webxdc" | null,
+  ): Promise<null>;
+  getDraft(accountId: number, chatId: number): Promise<{ id: number } | null>;
+  sendWebxdcStatusUpdate(
+    accountId: number,
+    msgId: number,
+    update: string,
+    descr: string,
+  ): Promise<null>;
+  miscSendDraft(accountId: number, chatId: number): Promise<number>;
+}
+
+/**
+ * Sends a WebXDC card with its opening status update bundled into a single Delta Chat email
+ * via the draft flow (`miscSetDraft` -> `getDraft` -> `sendWebxdcStatusUpdate` -> `miscSendDraft`).
+ *
+ * All native `.xdc` cards that require an opening snapshot (`seq: 1`) MUST use this helper
+ * instead of `sendMsg` + `sendWebxdcStatusUpdate`, otherwise core sends two separate emails and
+ * clients briefly flash the raw `.xdc` attachment before the opening update arrives.
+ */
+export async function sendBundledWebxdcCard(
+  rpc: BundledWebxdcCardRpc,
+  opts: {
+    accountId: number;
+    chatId: number;
+    file: string;
+    filename: string;
+    serializedUpdate: string;
+    summary: string;
+    draftQueues: Map<number, Promise<void>>;
+    onDraftId?: (draftId: number) => void;
+    onDraftAborted?: (draftId: number) => void;
+  },
+): Promise<number> {
+  const prev = opts.draftQueues.get(opts.chatId) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => gate);
+  opts.draftQueues.set(opts.chatId, tail);
+
+  await prev;
+  let draftId: number | undefined;
+  let draftCreated = false;
+  try {
+    await rpc.miscSetDraft(
+      opts.accountId,
+      opts.chatId,
+      null,
+      opts.file,
+      opts.filename,
+      null,
+      "Webxdc",
+    );
+    draftCreated = true;
+    const draft = await rpc.getDraft(opts.accountId, opts.chatId);
+    if (!draft) {
+      throw new Error(`Failed to read Webxdc draft for ${opts.filename}`);
+    }
+    draftId = draft.id;
+    opts.onDraftId?.(draftId);
+    await rpc.sendWebxdcStatusUpdate(
+      opts.accountId,
+      draftId,
+      opts.serializedUpdate,
+      opts.summary,
+    );
+    const msgId = await rpc.miscSendDraft(opts.accountId, opts.chatId);
+    draftCreated = false;
+    return msgId;
+  } catch (err) {
+    if (draftId !== undefined) {
+      opts.onDraftAborted?.(draftId);
+    }
+    if (draftCreated) {
+      await rpc
+        .miscSetDraft(opts.accountId, opts.chatId, null, null, null, null, null)
+        .catch(() => {});
+    }
+    throw err;
+  } finally {
+    release();
+    if (opts.draftQueues.get(opts.chatId) === tail) {
+      opts.draftQueues.delete(opts.chatId);
+    }
+  }
+}
+
 /**
  * Ensures the Delta Chat bot account exists and is marked as a bot without
  * clobbering an existing persisted `displayname` or `selfavatar`.
@@ -288,6 +385,7 @@ export class DeltaChatTransport implements BotMessenger {
   readonly #chatQueue = new Map<number, Promise<void>>();
   readonly #anchorStatePath: string;
   readonly #cachedAvatarPackPath: string;
+  readonly #draftSendQueues = new Map<number, Promise<void>>();
   #accountId = 0;
   #started = false;
 
@@ -572,22 +670,50 @@ export class DeltaChatTransport implements BotMessenger {
     });
   }
 
+  async #sendBundledCard(
+    chatId: number,
+    file: string,
+    filename: string,
+    envelope: { payload: unknown; summary: string },
+  ): Promise<number> {
+    const serializedUpdate = JSON.stringify(envelope);
+    const payloadJson = JSON.stringify(envelope.payload);
+    return sendBundledWebxdcCard(this.#dc.rpc, {
+      accountId: this.#accountId,
+      chatId,
+      file,
+      filename,
+      serializedUpdate,
+      summary: envelope.summary,
+      draftQueues: this.#draftSendQueues,
+      onDraftId: (draftId) => {
+        const key = `${draftId}:${payloadJson}`;
+        this.#selfUpdatePayloads.set(key, (this.#selfUpdatePayloads.get(key) ?? 0) + 1);
+      },
+      onDraftAborted: (draftId) => {
+        const key = `${draftId}:${payloadJson}`;
+        const count = this.#selfUpdatePayloads.get(key) ?? 0;
+        if (count <= 1) {
+          this.#selfUpdatePayloads.delete(key);
+        } else {
+          this.#selfUpdatePayloads.set(key, count - 1);
+        }
+      },
+    });
+  }
+
   async sendAskCard(
     chatId: number,
     cardId: string,
     openSnapshot: AskSnapshot,
   ): Promise<number> {
     const safeId = cardId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48);
-    const xdcPath = join(this.#xdcDir, `${safeId}.ask.xdc`);
+    const filename = `${safeId}.ask.xdc`;
+    const xdcPath = join(this.#xdcDir, filename);
     writeFileSync(xdcPath, getAskXdcBuffer());
 
-    const msgId = await this.#dc.rpc.sendMsg(this.#accountId, chatId, {
-      ...this.#emptyMessageData(),
-      file: xdcPath,
-      filename: `${safeId}.ask.xdc`,
-    });
-    await this.sendAskUpdate(chatId, msgId, openSnapshot, true);
-    return msgId;
+    const envelope = buildStatusUpdateEnvelope(openSnapshot, { isOpening: true });
+    return this.#sendBundledCard(chatId, xdcPath, filename, envelope);
   }
 
   async sendAskUpdate(
@@ -614,16 +740,12 @@ export class DeltaChatTransport implements BotMessenger {
     openSnapshot: SecretSnapshot,
   ): Promise<number> {
     const safeId = cardId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48);
-    const xdcPath = join(this.#xdcDir, `${safeId}.secret.xdc`);
+    const filename = `${safeId}.secret.xdc`;
+    const xdcPath = join(this.#xdcDir, filename);
     writeFileSync(xdcPath, getSecretXdcBuffer());
 
-    const msgId = await this.#dc.rpc.sendMsg(this.#accountId, chatId, {
-      ...this.#emptyMessageData(),
-      file: xdcPath,
-      filename: `${safeId}.secret.xdc`,
-    });
-    await this.sendSecretUpdate(chatId, msgId, openSnapshot, true);
-    return msgId;
+    const envelope = buildSecretEnvelope(openSnapshot, { isOpening: true });
+    return this.#sendBundledCard(chatId, xdcPath, filename, envelope);
   }
 
   async sendSecretUpdate(
@@ -650,16 +772,12 @@ export class DeltaChatTransport implements BotMessenger {
     openSnapshot: FormSnapshot,
   ): Promise<number> {
     const safeId = cardId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48);
-    const xdcPath = join(this.#xdcDir, `${safeId}.form.xdc`);
+    const filename = `${safeId}.form.xdc`;
+    const xdcPath = join(this.#xdcDir, filename);
     writeFileSync(xdcPath, getFormXdcBuffer());
 
-    const msgId = await this.#dc.rpc.sendMsg(this.#accountId, chatId, {
-      ...this.#emptyMessageData(),
-      file: xdcPath,
-      filename: `${safeId}.form.xdc`,
-    });
-    await this.sendFormUpdate(chatId, msgId, openSnapshot, true);
-    return msgId;
+    const envelope = buildFormEnvelope(openSnapshot, { isOpening: true });
+    return this.#sendBundledCard(chatId, xdcPath, filename, envelope);
   }
 
   async sendFormUpdate(
@@ -681,15 +799,12 @@ export class DeltaChatTransport implements BotMessenger {
   }
 
   async sendBotConfigCard(chatId: number, snapshot: BotConfigSnapshot): Promise<number> {
-    const xdcPath = join(this.#xdcDir, "settings.config.xdc");
+    const filename = "settings.config.xdc";
+    const xdcPath = join(this.#xdcDir, filename);
     writeFileSync(xdcPath, getBotConfigXdcBuffer());
-    const msgId = await this.#dc.rpc.sendMsg(this.#accountId, chatId, {
-      ...this.#emptyMessageData(),
-      file: xdcPath,
-      filename: "settings.config.xdc",
-    });
-    await this.sendBotConfigUpdate(chatId, msgId, snapshot, true);
-    return msgId;
+
+    const envelope = buildBotConfigEnvelope(snapshot, { isOpening: true, silent: true });
+    return this.#sendBundledCard(chatId, xdcPath, filename, envelope);
   }
 
   async sendBotConfigUpdate(
@@ -716,15 +831,12 @@ export class DeltaChatTransport implements BotMessenger {
     snapshot: AssistantTaskSnapshot,
   ): Promise<number> {
     const safeId = taskId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48);
-    const xdcPath = join(this.#xdcDir, `${safeId}.task.xdc`);
+    const filename = `${safeId}.task.xdc`;
+    const xdcPath = join(this.#xdcDir, filename);
     writeFileSync(xdcPath, getAssistantTaskXdcBuffer());
-    const msgId = await this.#dc.rpc.sendMsg(this.#accountId, chatId, {
-      ...this.#emptyMessageData(),
-      file: xdcPath,
-      filename: `${safeId}.task.xdc`,
-    });
-    await this.sendAssistantTaskUpdate(chatId, msgId, snapshot, true);
-    return msgId;
+
+    const envelope = buildAssistantTaskEnvelope(snapshot, { isOpening: true });
+    return this.#sendBundledCard(chatId, xdcPath, filename, envelope);
   }
 
   async sendAssistantTaskUpdate(

@@ -12,6 +12,7 @@
 ## `agent-chat-controls` + `webxdc-native` ecosystem parity
 - `minai` consumes `agent-chat-controls` (transport-agnostic primitives) and `webxdc-native` (WebXDC transport binding + canonical `.xdc` packs), both pinned by git tag. Do not re-introduce a `vendor/` tree.
 - Whenever you change protocol or binding behavior, bump the git tags in `minai` and `/Volumes/development/projects/webxdc-native-bridge`, and run `./scripts/deploy-vm.sh --install` on the next VM deploy so `node_modules` updates.
+- **Bundle opening WebXDC status updates in a single email:** any `.xdc` card that requires an opening snapshot (`seq: 1`, such as `ask`, `secret`, `form`, `bot-config`, `assistant-task`, or any future interactive card) MUST be sent via `sendBundledWebxdcCard` (`miscSetDraft` -> `getDraft` -> `sendWebxdcStatusUpdate` on `draft.id` -> `miscSendDraft`, serialized per `chatId`). Never call `sendMsg` followed by `sendWebxdcStatusUpdate` for the opening snapshot — that sends two separate emails and causes clients to flash the raw `.xdc` attachment before `seq: 1` arrives.
 
 ## Live deployment (Lima VM `minai`)
 - The live bot runs inside the `minai` Lima VM at `/home/marc.guest/minai` under `systemctl --user` (`minai.service`), not directly from this git checkout. Committing and pushing to `origin/main` does not update the running bot.
