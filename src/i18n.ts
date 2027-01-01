@@ -244,6 +244,24 @@ export function formatPermissionLabel(
   if (key.startsWith("tool:")) {
     return friendlyActionLabel(key.slice("tool:".length), locale);
   }
+  const httpMatch = /^http:([^:]+):([A-Z]+)$/.exec(key);
+  if (httpMatch) {
+    const host = httpMatch[1]!;
+    const method = httpMatch[2]!;
+    const verb =
+      locale === "ca"
+        ? method === "PUT" || method === "PATCH"
+          ? "Actualitzar dades"
+          : "Enviar dades"
+        : locale === "es"
+          ? method === "PUT" || method === "PATCH"
+            ? "Actualizar datos"
+            : "Enviar datos"
+          : method === "PUT" || method === "PATCH"
+            ? "Update data"
+            : "Send data";
+    return `${verb} · ${host}`;
+  }
   const dotMatch = /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_:-]+)$/.exec(storedLabel.trim());
   if (dotMatch) {
     const action = friendlyActionLabel(dotMatch[2]!, locale);
@@ -310,6 +328,8 @@ export interface SystemMessages {
   readonly presenceHiccup: string;
   readonly presenceCouldNotFinish: string;
   readonly allowAlways: string;
+  readonly allowPrefix: string;
+  readonly alwaysAllowEnabled: (label: string) => string;
   readonly approveLabel: string;
   readonly denyLabel: string;
   readonly fullDetailsAbove: string;
@@ -351,6 +371,8 @@ const MESSAGES: Record<BotLocale, SystemMessages> = {
     presenceHiccup: "Entrebanc temporal",
     presenceCouldNotFinish: "No s'ha pogut acabar",
     allowAlways: "Permet-ho sempre",
+    allowPrefix: "Permès",
+    alwaysAllowEnabled: (label) => `Permès sempre: ${label}`,
     approveLabel: "Acceptar",
     denyLabel: "Cancel·lar",
     fullDetailsAbove: "Tens tots els detalls al missatge de dalt.",
@@ -392,6 +414,8 @@ const MESSAGES: Record<BotLocale, SystemMessages> = {
     presenceHiccup: "Fallo temporal",
     presenceCouldNotFinish: "No se pudo terminar",
     allowAlways: "Permitir siempre",
+    allowPrefix: "Permitido",
+    alwaysAllowEnabled: (label) => `Permitido siempre: ${label}`,
     approveLabel: "Aceptar",
     denyLabel: "Cancelar",
     fullDetailsAbove: "Tienes todos los detalles en el mensaje de arriba.",
@@ -433,6 +457,8 @@ const MESSAGES: Record<BotLocale, SystemMessages> = {
     presenceHiccup: "Temporary hiccup",
     presenceCouldNotFinish: "Couldn't finish",
     allowAlways: "Always allow",
+    allowPrefix: "Allow",
+    alwaysAllowEnabled: (label) => `Always allow enabled: ${label}`,
     approveLabel: "Approve",
     denyLabel: "Deny",
     fullDetailsAbove: "Full details in the message above.",

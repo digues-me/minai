@@ -193,13 +193,17 @@ export class AlwaysAllowStore {
   toBotConfigSettings(
     maxCount: number,
     formatLabel?: (entry: AlwaysAllowEntry) => string,
+    allowPrefix = "Allow",
   ): BotConfigSetting[] {
     if (maxCount <= 0) return [];
     return this.list()
       .slice(0, maxCount)
       .map((entry) => ({
         id: alwaysAllowSettingId(entry.key),
-        label: truncateCodePoints(`Allow: ${formatLabel ? formatLabel(entry) : entry.label}`, MAX_SETTING_LABEL_LEN),
+        label: truncateCodePoints(
+          `${allowPrefix}: ${formatLabel ? formatLabel(entry) : entry.label}`,
+          MAX_SETTING_LABEL_LEN,
+        ),
         kind: "toggle" as const,
         value: true,
       }));

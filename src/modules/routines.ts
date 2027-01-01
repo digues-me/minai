@@ -1494,10 +1494,10 @@ export function createRoutinesModule(
           isError: true,
         };
       }
-      commitWorkspaceChange(workspaceDir, `routine: delete ${id}`, ["routines"]);
       await mutateState((draft) => {
         delete draft.routines[id];
       });
+      commitWorkspaceChange(workspaceDir, `routine: delete ${id}`, ["routines"]);
       await runtimeRef?.cleanupRoutineConversation?.(id).catch(() => {});
       await runtimeRef?.refreshOpenConfigCards?.(`Deleted ${id}`).catch(() => {});
       safeArmTimer();

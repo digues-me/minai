@@ -595,7 +595,7 @@ class McpManager {
       client.onClose(() => {
         if (server.client === client) {
           server.client = undefined;
-          server.tools = [];
+          // Keep last known tools list so readOnlyHint stays honored during transient reconnects.
           if (server.status === "connected" || server.status === "connecting") {
             server.status = "disconnected";
           }
@@ -649,7 +649,6 @@ class McpManager {
         server.status = "error";
         server.error = err instanceof Error ? err.message : String(err);
         server.client = undefined;
-        server.tools = [];
       }
       throw err;
     } finally {
@@ -678,14 +677,16 @@ class McpManager {
     });
   }
 
-  async disconnectServer(name: string): Promise<void> {
+  async disconnectServer(name: string, opts?: { clearTools?: boolean }): Promise<void> {
     const server = this.#servers.get(name);
     if (!server) return;
     server.generation += 1;
     const client = server.client;
     server.client = undefined;
     server.connecting = undefined;
-    server.tools = [];
+    if (opts?.clearTools) {
+      server.tools = [];
+    }
     if (server.status === "connected" || server.status === "connecting") {
       server.status = server.enabled ? "disconnected" : "disabled";
     }
@@ -1411,13 +1412,17 @@ function stageMcpImageOutputs(
         risk: "confirm",
         allowAlways: false,
         approvalTitle: "Connect service",
-        formatApproval: (args) => {
+        formatApproval: (args, locale = "en") => {
           const name = String(args.name ?? "");
-          const prettyName = name ? humanizeIdentifier(name) : "service";
+          const prettyName = name ? humanizeIdentifier(name) : locale === "ca" ? "servei" : locale === "es" ? "servicio" : "service";
           const isUpdate = manager.getServer(name) !== undefined;
           const transport = String(args.transport ?? "");
           const detailsLines: string[] = [
-            `Action: ${isUpdate ? "Update existing connection" : "Add new connection"}`,
+            locale === "ca"
+              ? `Acció: ${isUpdate ? "Actualitzar connexió" : "Afegir connexió"}`
+              : locale === "es"
+                ? `Acción: ${isUpdate ? "Actualizar conexión" : "Añadir conexión"}`
+                : `Action: ${isUpdate ? "Update existing connection" : "Add new connection"}`,
           ];
           if (transport === "stdio") {
             detailsLines.push(`Command: ${String(args.command ?? "")}`);
@@ -1434,9 +1439,21 @@ function stageMcpImageOutputs(
           if (args.enabled === false) detailsLines.push("Status: paused");
           const defaultRisk = String(args.defaultRisk ?? "confirm");
           if (defaultRisk === "read") {
-            detailsLines.push("Permissions: Its actions will run without asking you");
+            detailsLines.push(
+              locale === "ca"
+                ? "Permisos: Les seves accions s'executaran sense preguntar"
+                : locale === "es"
+                  ? "Permisos: Sus acciones se ejecutarán sin preguntar"
+                  : "Permissions: Its actions will run without asking you",
+            );
           } else if (defaultRisk === "owner") {
-            detailsLines.push("Permissions: Its actions run automatically in direct chat");
+            detailsLines.push(
+              locale === "ca"
+                ? "Permisos: Les seves accions corren soles al xat directe"
+                : locale === "es"
+                  ? "Permisos: Sus acciones corren solas en el chat directo"
+                  : "Permissions: Its actions run automatically in direct chat",
+            );
           }
           if (args.trustReadOnlyHint === true) {
             detailsLines.push("Read-only actions: Will run without asking you");
@@ -1467,9 +1484,27 @@ function stageMcpImageOutputs(
             );
             detailsLines.push(`Headers: ${headerPairs.join(", ")}`);
           }
+          const title =
+            locale === "ca"
+              ? name
+                ? `${isUpdate ? "Actualitzar" : "Connectar"} ${prettyName}`
+                : "Connectar servei"
+              : locale === "es"
+                ? name
+                  ? `${isUpdate ? "Actualizar" : "Conectar"} ${prettyName}`
+                  : "Conectar servicio"
+                : name
+                  ? `${isUpdate ? "Update" : "Connect"} ${prettyName}`
+                  : "Connect service";
+          const prompt =
+            locale === "ca"
+              ? `${isUpdate ? "Actualitzar" : "Connectar"} "${prettyName}"?`
+              : locale === "es"
+                ? `¿${isUpdate ? "Actualizar" : "Conectar"} "${prettyName}"?`
+                : `${isUpdate ? "Update" : "Connect"} "${prettyName}"?`;
           return {
-            title: name ? `${isUpdate ? "Update" : "Connect"} ${prettyName}` : "Connect service",
-            prompt: `${isUpdate ? "Update" : "Connect"} "${prettyName}"?`,
+            title,
+            prompt,
             details: detailsLines.join("\n"),
           };
         },
@@ -1478,12 +1513,18 @@ function stageMcpImageOutputs(
         risk: "confirm",
         allowAlways: false,
         approvalTitle: "Remove service",
-        formatApproval: (args) => {
+        formatApproval: (args, locale = "en") => {
           const name = String(args.name ?? "");
-          const prettyName = name ? humanizeIdentifier(name) : "service";
+          const prettyName = name ? humanizeIdentifier(name) : locale === "ca" ? "servei" : locale === "es" ? "servicio" : "service";
           return {
-            prompt: `Remove connection "${prettyName}"?`,
-            details: `Service: ${prettyName}`,
+            title: locale === "ca" ? "Desconnectar servei" : locale === "es" ? "Desconectar servicio" : "Remove service",
+            prompt:
+              locale === "ca"
+                ? `Desconnectar "${prettyName}"?`
+                : locale === "es"
+                  ? `¿Desconectar "${prettyName}"?`
+                  : `Remove connection "${prettyName}"?`,
+            details: prettyName,
           };
         },
       },

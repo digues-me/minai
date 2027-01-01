@@ -1616,12 +1616,12 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
       "Crear esdeveniment al calendari · Google (personal)",
     );
     assert.equal(
-      formatPermissionLabel(
-        "mcp:gog-personal:78417d2e69df:calendar_create_event",
-        "gog-personal.calendar_create_event",
-        "en",
-      ),
-      "Create calendar event · Google (personal)",
+      formatPermissionLabel("http:api.example.com:POST", "POST api.example.com", "ca"),
+      "Enviar dades · api.example.com",
+    );
+    assert.equal(
+      formatPermissionLabel("http:api.example.com:PATCH", "PATCH api.example.com", "en"),
+      "Update data · api.example.com",
     );
 
     // Locale detection & Catalan/Spanish system messages

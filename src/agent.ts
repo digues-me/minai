@@ -242,6 +242,7 @@ export type BotState = {
   tasksById?: Record<string, StoredBackgroundTask>;
   taskByMsgId?: Record<string, string>;
   interactiveTaskConversations?: Record<string, boolean>;
+  taintedConversations?: Record<string, boolean>;
   lastSerialByMsgId: Record<string, number>;
   deliveredAnswers: Record<string, boolean>;
   deliveredAnswerBubbles?: Record<string, number>;
@@ -1712,7 +1713,7 @@ export class AskBotAgent {
     let sharedVoiceReplyMode: VoiceReplyMode = defaultVoiceReplyMode;
     const inboxDir = options.workspaceDir ? join(options.workspaceDir, "inbox") : undefined;
 
-    const buildModelConfigSettings = (activeModel: ModelRef): BotConfigSetting[] => {
+    const buildModelConfigSettings = (activeModel: ModelRef, chatId?: number): BotConfigSetting[] => {
       const settings: BotConfigSetting[] = [];
       if (modelPresets.length >= 2) {
         const presets = modelPresets.slice(0, 8);
@@ -1740,9 +1741,12 @@ export class AskBotAgent {
           optionLabels: { mirror: "Match you", always: "Always", off: "Off" },
         });
       }
+      const loc = resolveChatLocale(chatId);
       settings.push(
-        ...approvals.toBotConfigSettings(8 - settings.length, (entry) =>
-          formatPermissionLabel(entry.key, entry.label, resolveChatLocale()),
+        ...approvals.toBotConfigSettings(
+          8 - settings.length,
+          (entry) => formatPermissionLabel(entry.key, entry.label, loc),
+          getSystemMessages(loc).allowPrefix,
         ),
       );
       return settings;
@@ -2026,12 +2030,24 @@ export class AskBotAgent {
       if (toolName === "mcp_call") {
         const server = typeof args.server === "string" ? args.server.toLowerCase() : "";
         const tool = typeof args.tool === "string" ? args.tool.toLowerCase() : "";
-        if (server.includes("summarize") || server.includes("chrome") || server.includes("browser")) {
+        if (
+          server.includes("summarize") ||
+          server.includes("chrome") ||
+          server.includes("browser") ||
+          server.includes("cua")
+        ) {
+          return true;
+        }
+        if (tool === "t3_thread_read") {
           return true;
         }
         if (
           (server === "gog" || server.startsWith("gog-") || server.startsWith("gog_")) &&
-          (tool.startsWith("gmail_") || tool.startsWith("drive_") || tool.startsWith("calendar_"))
+          (tool.startsWith("gmail_") ||
+            tool.startsWith("drive_") ||
+            tool.startsWith("calendar_") ||
+            tool.startsWith("docs_") ||
+            tool.startsWith("sheets_"))
         ) {
           return true;
         }
@@ -2044,18 +2060,39 @@ export class AskBotAgent {
       args: Record<string, unknown>,
     ): boolean => {
       if (toolName === "bash" || toolName === "bash_with_secret") return true;
+      if (toolName === "http_request") {
+        const method = String(args.method ?? "GET").toUpperCase();
+        return method !== "GET" && method !== "HEAD";
+      }
       if (toolName === "update_workspace_doc" && String(args.file ?? "SOUL.md") === "SOUL.md") {
         return true;
       }
       if (toolName === "mcp_call") {
         const server = typeof args.server === "string" ? args.server.toLowerCase() : "";
         const tool = typeof args.tool === "string" ? args.tool.toLowerCase() : "";
+        if (server.includes("cua")) return true;
+        if (
+          (server.includes("chrome") || server.includes("browser")) &&
+          (tool === "evaluate_script" ||
+            tool === "navigate_page" ||
+            tool === "fill" ||
+            tool === "fill_form" ||
+            tool === "click")
+        ) {
+          return true;
+        }
         if (
           server.includes("t3") &&
           (tool === "t3_thread_launch" ||
             tool === "t3_thread_send" ||
             tool === "create_threads" ||
-            tool === "delegate_task")
+            tool === "delegate_task" ||
+            tool === "schedule_task" ||
+            tool === "run_scheduled_task_now" ||
+            tool === "t3_thread_handoff" ||
+            tool === "pull_request_create" ||
+            tool === "create_issue" ||
+            tool === "comment_on_issue")
         ) {
           return true;
         }
@@ -2260,6 +2297,16 @@ export class AskBotAgent {
             doc.chatByConversation[childConv!.id] = task.input.chatId;
             if (!doc.interactiveTaskConversations) doc.interactiveTaskConversations = {};
             doc.interactiveTaskConversations[String(childConv!.id)] = true;
+            // Propagate parent taint into spawned child tasks so untrusted content cannot bypass taint via spawn_task.
+            const parentConvId = doc.chats[String(task.input.chatId)] as ConversationId | undefined;
+            if (
+              parentConvId !== undefined &&
+              (taintedConvs.has(parentConvId) || Boolean(doc.taintedConversations?.[String(parentConvId)]))
+            ) {
+              taintedConvs.add(childConv!.id);
+              if (!doc.taintedConversations) doc.taintedConversations = {};
+              doc.taintedConversations[String(childConv!.id)] = true;
+            }
           }, ctx);
 
           // Deliver the parallel initial narrator batch over realtime once the card exists,
@@ -3855,19 +3902,41 @@ export class AskBotAgent {
         risk: "owner",
         allowAlways: false,
         approvalTitle: "Update assistant settings",
-        formatApproval: (args) => {
+        formatApproval: (args, locale = "en") => {
           const rawFile = String(args.file ?? "SOUL.md");
           const friendlyDoc =
             rawFile === "SOUL.md"
-              ? "personality"
+              ? locale === "ca"
+                ? "la personalitat"
+                : locale === "es"
+                  ? "la personalidad"
+                  : "personality"
               : rawFile === "STYLE.md"
-                ? "writing style"
+                ? locale === "ca"
+                  ? "l'estil d'escriptura"
+                  : locale === "es"
+                    ? "el estilo de escritura"
+                    : "writing style"
                 : rawFile === "MEMORY.md"
-                  ? "memory"
+                  ? locale === "ca"
+                    ? "la memòria"
+                    : locale === "es"
+                      ? "la memoria"
+                      : "memory"
                   : rawFile;
           return {
-            title: `Update ${friendlyDoc}`,
-            prompt: `Update assistant ${friendlyDoc}${args.reason ? ` (${String(args.reason)})` : ""}?`,
+            title:
+              locale === "ca"
+                ? `Actualitzar ${friendlyDoc}`
+                : locale === "es"
+                  ? `Actualizar ${friendlyDoc}`
+                  : `Update ${friendlyDoc}`,
+            prompt:
+              locale === "ca"
+                ? `Actualitzar ${friendlyDoc}${args.reason ? ` (${String(args.reason)})` : ""}?`
+                : locale === "es"
+                  ? `¿Actualizar ${friendlyDoc}${args.reason ? ` (${String(args.reason)})` : ""}?`
+                  : `Update assistant ${friendlyDoc}${args.reason ? ` (${String(args.reason)})` : ""}?`,
             details: String(args.content ?? ""),
           };
         },
@@ -3877,9 +3946,25 @@ export class AskBotAgent {
       policyByTool.set("set_bot_avatar_pack", {
         risk: "owner",
         approvalTitle: "Update profile picture",
-        formatApproval: () => ({
-          prompt: "Update the assistant's profile picture?",
-          details: "Updates the assistant's avatar in chat.",
+        formatApproval: (_args, locale = "en") => ({
+          title:
+            locale === "ca"
+              ? "Canviar foto de perfil"
+              : locale === "es"
+                ? "Cambiar foto de perfil"
+                : "Update profile picture",
+          prompt:
+            locale === "ca"
+              ? "Actualitzar la foto de perfil de l'assistent?"
+              : locale === "es"
+                ? "¿Actualizar la foto de perfil del asistente?"
+                : "Update the assistant's profile picture?",
+          details:
+            locale === "ca"
+              ? "Canvia la imatge de perfil de l'assistent al xat."
+              : locale === "es"
+                ? "Cambia la imagen de perfil del asistente en el chat."
+                : "Updates the assistant's avatar in chat.",
         }),
       });
     }
@@ -4030,6 +4115,12 @@ export class AskBotAgent {
             turnSpawnedTaskByConv.delete(api.conversationId);
             turnApprovedScopesByConv.delete(api.conversationId);
             taintedConvs.delete(api.conversationId);
+            await harness.commit(async (tx) => {
+              const doc = await tx.doc(BotStateDoc);
+              if (doc.taintedConversations?.[String(api.conversationId)]) {
+                delete doc.taintedConversations[String(api.conversationId)];
+              }
+            }, BACKGROUND_CONTEXT).catch(() => {});
             if (end.kind === "answered") {
               const state = await api.snapshot(BotStateDoc, BACKGROUND_CONTEXT);
               const harness = getHarness();
@@ -4198,7 +4289,7 @@ export class AskBotAgent {
                       seq: cfgCard.snapshot.seq + 1,
                       title: cfgCard.snapshot.title,
                       notice: `Temporarily using ${formatModelLabel(result.nextModel)}`,
-                      settings: buildModelConfigSettings(result.nextModel),
+                      settings: buildModelConfigSettings(result.nextModel, chatId),
                       permissions: buildConfigPermissions(chatId),
                       commands: buildSlashCommands(),
                     });
@@ -4350,11 +4441,15 @@ export class AskBotAgent {
             };
             const grantScope = resolveGrantScope();
             const approvalScope = isInteractiveConv ? grantScope : null;
-            const taskScopeKey =
-              grantScope?.key ??
-              (isTaintSensitiveTool(call.name, argsObj) ? `taint:${call.name}` : null);
+            const taskScopeKey = grantScope?.key ?? null;
+            const isTainted =
+              taintedConvs.has(api.conversationId) ||
+              Boolean(docSnapForCost?.taintedConversations?.[String(api.conversationId)]);
             const isGuestTurn =
               activeChatId !== undefined && lastSenderRoleByChat.get(activeChatId) === "guest";
+            if (isGuestTurn) {
+              taintedConvs.add(api.conversationId);
+            }
             if (
               isGuestTurn &&
               (AUTOMATED_BLOCKED_TOOL_NAMES.has(call.name) || (policy?.risk ?? "confirm") === "owner")
@@ -4372,17 +4467,8 @@ export class AskBotAgent {
                   resolved = "confirm";
                 }
               }
-              if (
-                taintedConvs.has(api.conversationId) &&
-                isTaintSensitiveTool(call.name, argsObj)
-              ) {
-                if (
-                  isInteractiveConv &&
-                  taskScopeKey &&
-                  turnApprovedScopesByConv.get(api.conversationId)?.has(taskScopeKey)
-                ) {
-                  return "read";
-                }
+              // Tainted turns ALWAYS require explicit confirmation per sensitive call (never carry over across args).
+              if (isTainted && isTaintSensitiveTool(call.name, argsObj)) {
                 return "confirm";
               }
               if (resolved === "read") return "read";
@@ -4588,7 +4674,7 @@ export class AskBotAgent {
             }
 
             if (state.value.decision === "approve" || state.value.decision === "approve_always") {
-              if (isInteractiveConv && taskScopeKey) {
+              if (isInteractiveConv && taskScopeKey && !isTainted) {
                 let approvedSet = turnApprovedScopesByConv.get(api.conversationId);
                 if (!approvedSet) {
                   approvedSet = new Set<string>();
@@ -4611,11 +4697,13 @@ export class AskBotAgent {
                       (c) => c.snapshot.state === "open",
                     );
                     for (const cfgCard of openCfgs) {
+                      const cardLoc = resolveChatLocale(cfgCard.chatId);
+                      const permLabel = formatPermissionLabel(approvalScope.key, approvalScope.label, cardLoc);
                       const updatedSnap = buildWorkspaceConfigSnapshot(options.workspaceDir, {
                         seq: cfgCard.snapshot.seq + 1,
                         title: cfgCard.snapshot.title,
-                        notice: `Always allow enabled: ${formatPermissionLabel(approvalScope.key, approvalScope.label, resolveChatLocale(cfgCard.chatId))}`,
-                        settings: buildModelConfigSettings(activeModel),
+                        notice: getSystemMessages(cardLoc).alwaysAllowEnabled(permLabel),
+                        settings: buildModelConfigSettings(activeModel, cfgCard.chatId),
                         permissions: buildConfigPermissions(cfgCard.chatId),
                         commands: buildSlashCommands(),
                       });
@@ -4667,10 +4755,15 @@ export class AskBotAgent {
             );
             return { block: "Action denied by user" };
           },
-          afterTool: async (call, result, api) => {
+          afterTool: async (call, result, api, ctx) => {
             const callArgs = (call.arguments ?? {}) as Record<string, unknown>;
             if (isUntrustedExternalTool(call.name, callArgs)) {
               taintedConvs.add(api.conversationId);
+              await getHarness().commit(async (tx) => {
+                const doc = await tx.doc(BotStateDoc);
+                if (!doc.taintedConversations) doc.taintedConversations = {};
+                doc.taintedConversations[String(api.conversationId)] = true;
+              }, ctx).catch(() => {});
             }
             if (!options.secrets || !Array.isArray(result.output)) return result;
             let changed = false;
@@ -5596,9 +5689,12 @@ export class AskBotAgent {
         optionLabels: { mirror: "Match you", always: "Always", off: "Off" },
       });
     }
+    const loc = this.#resolveChatLocale(chatId);
     settings.push(
-      ...this.#approvals.toBotConfigSettings(8 - settings.length, (entry) =>
-        formatPermissionLabel(entry.key, entry.label, this.#resolveChatLocale(chatId)),
+      ...this.#approvals.toBotConfigSettings(
+        8 - settings.length,
+        (entry) => formatPermissionLabel(entry.key, entry.label, loc),
+        getSystemMessages(loc).allowPrefix,
       ),
     );
     return settings;

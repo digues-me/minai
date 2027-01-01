@@ -790,7 +790,7 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
           { stopReason: "toolUse" },
         ),
         fauxAssistantMessage("Both sent."),
-        // Turn 2: untainted bash runs directly -> web_search taints turn -> next bash MUST ask!
+        // Turn 2: untainted bash runs directly -> web_search taints turn -> EVERY subsequent bash MUST ask (no taint carry-over)!
         fauxAssistantMessage(
           [fauxToolCall("bash", { command: "echo clean" })],
           { stopReason: "toolUse" },
@@ -800,7 +800,11 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
           { stopReason: "toolUse" },
         ),
         fauxAssistantMessage(
-          [fauxToolCall("bash", { command: "echo after-web" })],
+          [fauxToolCall("bash", { command: "echo first-after-web" })],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage(
+          [fauxToolCall("bash", { command: "echo second-after-web" })],
           { stopReason: "toolUse" },
         ),
         fauxAssistantMessage("Finished turn 2."),
@@ -831,19 +835,28 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
         assert.equal(messenger.cards.length, 1, "Second call in same turn should reuse turn approval");
         assert.deepEqual(executed, ["send_update:first", "send_update:second"]);
 
-        // Turn 2: bash before web_search runs with 0 cards; bash AFTER web_search escalates to confirm!
+        // Turn 2: bash before web_search runs with 0 cards; BOTH bash calls AFTER web_search require explicit approval!
         await agent.handleIncomingText(10, 2, "Check news then run command");
         await waitFor(() => messenger.cards.length === 2);
         assert.ok(executed.includes("bash:echo clean"));
         assert.ok(executed.includes("web_search"));
-        assert.equal(executed.includes("bash:echo after-web"), false);
+        assert.equal(executed.includes("bash:echo first-after-web"), false);
         await agent.handleWebxdcUpdate(10, messenger.cards[1]!.msgId, 1, {
+          v: 1,
+          action: "answer",
+          options: ["approve"],
+        });
+
+        await waitFor(() => messenger.cards.length === 3);
+        assert.ok(executed.includes("bash:echo first-after-web"));
+        assert.equal(executed.includes("bash:echo second-after-web"), false);
+        await agent.handleWebxdcUpdate(10, messenger.cards[2]!.msgId, 1, {
           v: 1,
           action: "answer",
           options: ["deny"],
         });
         await waitFor(() => messenger.texts.length === 2);
-        assert.equal(executed.includes("bash:echo after-web"), false);
+        assert.equal(executed.includes("bash:echo second-after-web"), false);
       } finally {
         await agent.close();
       }

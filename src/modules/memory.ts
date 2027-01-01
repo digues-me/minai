@@ -221,10 +221,16 @@ export function createMemoryModule(workspaceDir: string, opts?: { now?: () => nu
         risk: "owner",
         allowAlways: false,
         approvalTitle: "Remember this",
-        formatApproval: (args) => ({
-          prompt: "Save this to memory?",
+        formatApproval: (args, locale = "en") => ({
+          title: locale === "ca" ? "Recordar això" : locale === "es" ? "Recordar esto" : "Remember this",
+          prompt:
+            locale === "ca"
+              ? "Desar això a la memòria?"
+              : locale === "es"
+                ? "¿Guardar esto en la memoria?"
+                : "Save this to memory?",
           details: args.reason
-            ? `${String(args.bullet ?? "")}\n\nWhy: ${String(args.reason)}`
+            ? `${String(args.bullet ?? "")}\n\n${locale === "ca" ? "Motiu" : locale === "es" ? "Motivo" : "Why"}: ${String(args.reason)}`
             : String(args.bullet ?? ""),
         }),
       },
