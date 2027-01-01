@@ -101,6 +101,7 @@ import {
 import { normalizeChatTypography, stylePrefersNoTrailingPeriods } from "./typography.ts";
 import {
   detectLocaleFromText,
+  formatPermissionLabel,
   friendlyToolLabel,
   getSystemMessages,
   parseBotLocale,
@@ -226,7 +227,17 @@ export type BotState = {
       snapshot: AskSnapshot;
     }
   >;
-  secretCards?: Record<string, { cardId: string; chatId: number; msgId: number; snapshot: SecretSnapshot }>;
+  secretCards?: Record<
+    string,
+    {
+      cardId: string;
+      chatId: number;
+      msgId: number;
+      taskId?: string;
+      conversationId?: number;
+      snapshot: SecretSnapshot;
+    }
+  >;
   configCardsByMsgId: Record<string, StoredConfigCard>;
   tasksById?: Record<string, StoredBackgroundTask>;
   taskByMsgId?: Record<string, string>;
@@ -1648,9 +1659,29 @@ export class AskBotAgent {
     const rawTz = options.timeZone?.trim() || process.env.BOT_TZ?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
     const timeZone = isValidTimeZone(rawTz) ? rawTz : "UTC";
     const pinnedLocale = options.locale ?? parseBotLocale(process.env.BOT_LANG);
+    let workspaceDefaultLocale: BotLocale | undefined;
+    if (!pinnedLocale && options.workspaceDir) {
+      for (const file of ["STYLE.md", "SOUL.md", "MEMORY.md"]) {
+        const p = join(options.workspaceDir, file);
+        if (existsSync(p)) {
+          try {
+            const detected = detectLocaleFromText(readFileSync(p, "utf8"));
+            if (detected) {
+              workspaceDefaultLocale = detected;
+              break;
+            }
+          } catch {
+            // Ignore unreadable workspace file.
+          }
+        }
+      }
+    }
     const detectedLocaleByChat = new Map<number, BotLocale>();
     const resolveChatLocale = (chatId?: number): BotLocale =>
-      pinnedLocale ?? (chatId !== undefined ? detectedLocaleByChat.get(chatId) : undefined) ?? "en";
+      pinnedLocale ??
+      (chatId !== undefined ? detectedLocaleByChat.get(chatId) : undefined) ??
+      workspaceDefaultLocale ??
+      "en";
     const observeChatText = (chatId: number, text: string): void => {
       if (pinnedLocale) return;
       const detected = detectLocaleFromText(text);
@@ -1709,9 +1740,18 @@ export class AskBotAgent {
           optionLabels: { mirror: "Match you", always: "Always", off: "Off" },
         });
       }
-      settings.push(...approvals.toBotConfigSettings(8 - settings.length));
+      settings.push(
+        ...approvals.toBotConfigSettings(8 - settings.length, (entry) =>
+          formatPermissionLabel(entry.key, entry.label, resolveChatLocale()),
+        ),
+      );
       return settings;
     };
+
+    const buildConfigPermissions = (chatId?: number): BotConfigPermission[] =>
+      approvals.toBotConfigPermissions(20, (entry) =>
+        formatPermissionLabel(entry.key, entry.label, resolveChatLocale(chatId)),
+      );
 
     const buildSlashCommands = (): BotConfigCommand[] =>
       buildAgentSlashCommands(
@@ -3129,7 +3169,14 @@ export class AskBotAgent {
               await getHarness().commit(async (tx) => {
                 const doc = await tx.doc(BotStateDoc);
                 if (!doc.secretCards) doc.secretCards = {};
-                doc.secretCards[cardId] = { cardId, chatId, msgId, snapshot: created.snapshot };
+                doc.secretCards[cardId] = {
+                  cardId,
+                  chatId,
+                  msgId,
+                  taskId: String(api.taskId),
+                  conversationId: Number(api.conversationId),
+                  snapshot: created.snapshot,
+                };
               }, ctx);
               secretManager.registerPendingCard({
                 cardId,
@@ -3175,7 +3222,12 @@ export class AskBotAgent {
 
           if (signalState.value.outcome === "cancelled") {
             return {
-              output: [{ type: "text", text: "The user declined the secret request. Do not ask for it in chat; report what is blocked." }],
+              output: [
+                {
+                  type: "text",
+                  text: "The secret request was cancelled (user declined or typed a new message). Do not ask for it in plain chat; reply with exact NO_REPLY if a new message is queued.",
+                },
+              ],
             };
           }
 
@@ -4008,6 +4060,7 @@ export class AskBotAgent {
                       title: cfgCard.snapshot.title,
                       notice: `Temporarily using ${formatModelLabel(result.nextModel)}`,
                       settings: buildModelConfigSettings(result.nextModel),
+                      permissions: buildConfigPermissions(chatId),
                       commands: buildSlashCommands(),
                     });
                     try {
@@ -4382,8 +4435,9 @@ export class AskBotAgent {
                       const updatedSnap = buildWorkspaceConfigSnapshot(options.workspaceDir, {
                         seq: cfgCard.snapshot.seq + 1,
                         title: cfgCard.snapshot.title,
-                        notice: `Always allow enabled: ${approvalScope.label}`,
+                        notice: `Always allow enabled: ${formatPermissionLabel(approvalScope.key, approvalScope.label, resolveChatLocale(cfgCard.chatId))}`,
                         settings: buildModelConfigSettings(activeModel),
+                        permissions: buildConfigPermissions(cfgCard.chatId),
                         commands: buildSlashCommands(),
                       });
                       await options.messenger.sendBotConfigUpdate(cfgCard.chatId, cfgCard.msgId, updatedSnap);
@@ -4915,13 +4969,32 @@ export class AskBotAgent {
     const desiredTitle = `${this.#getBotName()} settings`;
 
     for (const cfgCard of openCfgs) {
+      const topic = this.#getTopicByChatId(cfgCard.chatId);
+      const chatTitle = topic ? `${topic.name} settings` : desiredTitle;
+      const chatModel = this.#resolvePreferredModelForChat(state, cfgCard.chatId);
+      const nextSettings = this.#buildConfigSettings(chatModel, cfgCard.chatId);
+      const nextPermissions = this.#buildConfigPermissions(cfgCard.chatId);
       const existingCommandsJson = JSON.stringify(cfgCard.snapshot.commands ?? []);
-      if (existingCommandsJson === desiredCommandsJson && cfgCard.snapshot.title === desiredTitle) continue;
+      const existingPermissionsJson = JSON.stringify(cfgCard.snapshot.permissions ?? []);
+      const desiredPermissionsJson = JSON.stringify(nextPermissions);
+      const existingSettingsJson = JSON.stringify(cfgCard.snapshot.settings ?? []);
+      const desiredSettingsJson = JSON.stringify(nextSettings);
+      if (
+        existingCommandsJson === desiredCommandsJson &&
+        existingPermissionsJson === desiredPermissionsJson &&
+        existingSettingsJson === desiredSettingsJson &&
+        cfgCard.snapshot.title === chatTitle
+      ) {
+        continue;
+      }
       const updatedSnap = buildWorkspaceConfigSnapshot(this.#workspaceDir, {
         seq: cfgCard.snapshot.seq + 1,
-        title: desiredTitle,
-        settings: this.#buildConfigSettings(activeModel),
+        title: chatTitle,
+        settings: nextSettings,
+        permissions: nextPermissions,
         commands,
+        topic,
+        isTopicChat: (id) => this.#isTopicChat(id),
       });
       try {
         await this.#messenger.sendBotConfigUpdate(cfgCard.chatId, cfgCard.msgId, updatedSnap);
@@ -5212,6 +5285,44 @@ export class AskBotAgent {
     return (finalState?.chats[key] ?? created.id) as ConversationId;
   }
 
+  async #cancelSleepingSignals(
+    query: { conversationId?: ConversationId },
+    mode: "cancelled" | "expired",
+    context: Context,
+  ): Promise<number> {
+    let signalled = 0;
+    await this.#harness.commit(async (tx) => {
+      let cursor: Readonly<Record<string, import("@earendil-works/chord/json").JsonValue>> | undefined;
+      for (let pageIdx = 0; pageIdx < 20; pageIdx += 1) {
+        const page = await tx.scanTasks({ ...query, status: "sleeping" }, 50, cursor);
+        for (const task of page.items) {
+          const stateObj = task.state as { signals?: ReadonlyArray<{ signal?: string; key?: string }> } | null;
+          const waits = stateObj?.signals;
+          if (!Array.isArray(waits) || waits.length === 0) continue;
+          for (const wait of waits) {
+            if (!wait.signal || !wait.key) continue;
+            if (wait.signal === SecretSignal.name) {
+              await tx.signal(task.id, SecretSignal, wait.key, { outcome: mode });
+              signalled += 1;
+            } else if (wait.signal === FormSignal.name) {
+              await tx.signal(task.id, FormSignal, wait.key, { outcome: mode });
+              signalled += 1;
+            } else if (mode === "cancelled" && wait.signal === QuestionSignal.name) {
+              await tx.signal(task.id, QuestionSignal, wait.key, { outcome: "cancelled" });
+              signalled += 1;
+            } else if (mode === "cancelled" && wait.signal === ApprovalSignal.name) {
+              await tx.signal(task.id, ApprovalSignal, wait.key, { decision: "cancelled" });
+              signalled += 1;
+            }
+          }
+        }
+        if (!page.next || page.items.length === 0) break;
+        cursor = page.next;
+      }
+    }, context);
+    return signalled;
+  }
+
   /**
    * Cancels open cards belonging to one specific conversation (never cancelling
    * unrelated routine conversations that share the same Delta Chat room).
@@ -5228,26 +5339,53 @@ export class AskBotAgent {
     );
     for (const card of openCards) {
       if (card.kind === "approval") {
-        await this.#harness.signal(
-          card.taskId as TaskId,
-          ApprovalSignal,
-          card.signalKey,
-          { decision: "cancelled" },
-          context,
-        );
+        await this.#harness
+          .signal(
+            card.taskId as TaskId,
+            ApprovalSignal,
+            card.signalKey,
+            { decision: "cancelled" },
+            context,
+          )
+          .catch(() => {});
       } else {
-        await this.#harness.signal(
-          card.taskId as TaskId,
-          QuestionSignal,
-          card.signalKey,
-          { outcome: "cancelled" },
-          context,
-        );
+        await this.#harness
+          .signal(
+            card.taskId as TaskId,
+            QuestionSignal,
+            card.signalKey,
+            { outcome: "cancelled" },
+            context,
+          )
+          .catch(() => {});
       }
     }
+
+    const openSecrets = Object.values(state.secretCards ?? {}).filter(
+      (s) => s.conversationId !== undefined && s.conversationId === Number(conversationId),
+    );
+    for (const secretCard of openSecrets) {
+      const closed = this.#secrets?.closePendingCard(secretCard.cardId, "cancelled");
+      await this.#harness.commit(async (tx) => {
+        const rawTaskId = secretCard.taskId ?? secretCard.cardId.replace(/^secret:/, "");
+        const numericTaskId = Number(rawTaskId);
+        if (Number.isFinite(numericTaskId) && numericTaskId > 0) {
+          await tx.signal(numericTaskId as TaskId, SecretSignal, secretCard.cardId, { outcome: "cancelled" });
+        }
+        const doc = await tx.doc(BotStateDoc);
+        if (doc.secretCards) delete doc.secretCards[secretCard.cardId];
+      }, context);
+      if (this.#messenger.sendSecretUpdate) {
+        const terminal = closed?.terminalSnapshot ?? buildTerminalSecretSnapshot(secretCard.snapshot, "cancelled");
+        await this.#messenger.sendSecretUpdate(secretCard.chatId, secretCard.msgId, terminal, false).catch(() => {});
+      }
+    }
+
+    // Also wake any sleeping durable signal (including forms or already-orphaned secrets) in this conversation.
+    await this.#cancelSleepingSignals({ conversationId }, "cancelled", context).catch(() => {});
   }
 
-  #buildConfigSettings(activeModel: ModelRef): BotConfigSetting[] {
+  #buildConfigSettings(activeModel: ModelRef, chatId?: number): BotConfigSetting[] {
     const settings: BotConfigSetting[] = [];
     if (this.#modelPresets.length >= 2) {
       const presets = this.#modelPresets.slice(0, 8);
@@ -5275,12 +5413,18 @@ export class AskBotAgent {
         optionLabels: { mirror: "Match you", always: "Always", off: "Off" },
       });
     }
-    settings.push(...this.#approvals.toBotConfigSettings(8 - settings.length));
+    settings.push(
+      ...this.#approvals.toBotConfigSettings(8 - settings.length, (entry) =>
+        formatPermissionLabel(entry.key, entry.label, this.#resolveChatLocale(chatId)),
+      ),
+    );
     return settings;
   }
 
-  #buildConfigPermissions(): BotConfigPermission[] {
-    return this.#approvals.toBotConfigPermissions(20);
+  #buildConfigPermissions(chatId?: number): BotConfigPermission[] {
+    return this.#approvals.toBotConfigPermissions(20, (entry) =>
+      formatPermissionLabel(entry.key, entry.label, this.#resolveChatLocale(chatId)),
+    );
   }
 
   async #getRoutineRuntimeStates(
@@ -5441,14 +5585,17 @@ export class AskBotAgent {
         await this.#messenger.sendBotConfigUpdate(chatId, old.msgId, closed).catch(() => {});
       }
     }
+    const topic = this.#getTopicByChatId(chatId);
     const routineStates = await this.#getRoutineRuntimeStates(context);
     const snap = buildWorkspaceConfigSnapshot(this.#workspaceDir, {
       seq: 1,
-      title: `${this.#getBotName()} settings`,
+      title: topic ? `${topic.name} settings` : `${this.#getBotName()} settings`,
       settings: this.#buildConfigSettings(activeModel),
       permissions: this.#buildConfigPermissions(),
       commands: this.#buildSlashCommands(),
       routineStates,
+      topic,
+      isTopicChat: (id) => this.#isTopicChat(id),
     });
     const cfgMsgId = await this.#messenger.sendBotConfigCard(chatId, snap);
     await this.#harness.commit(async (tx) => {
@@ -5715,14 +5862,17 @@ export class AskBotAgent {
         );
         if (!hasOpenConfig) {
           const activeModel = this.#resolvePreferredModelForChat(snapDoc, chatId);
+          const topic = this.#getTopicByChatId(chatId);
           const routineStates = await this.#getRoutineRuntimeStates(context);
           const cfgSnap = buildWorkspaceConfigSnapshot(this.#workspaceDir, {
             seq: 1,
-            title: `${this.#getBotName()} settings`,
+            title: topic ? `${topic.name} settings` : `${this.#getBotName()} settings`,
             settings: this.#buildConfigSettings(activeModel),
             permissions: this.#buildConfigPermissions(),
             commands: this.#buildSlashCommands(),
             routineStates,
+            topic,
+            isTopicChat: (id) => this.#isTopicChat(id),
           });
           const cfgMsgId = await this.#messenger.sendBotConfigCard(chatId, cfgSnap);
           await this.#harness.commit(async (tx) => {
@@ -6198,27 +6348,39 @@ export class AskBotAgent {
     await this.#submitUserInput(chatId, msgId, text, context);
   }
 
-  /** Expires any persisted open secret cards whose in-memory handoff key was lost across a restart. */
+  /**
+   * Expires any persisted open secret cards whose in-memory handoff key was lost across a restart,
+   * and wakes any sleeping durable secret/form tasks (even if their bookkeeping entry was already gone).
+   */
   async expireOrphanedSecretCards(context: Context = BACKGROUND_CONTEXT): Promise<number> {
-    if (!this.#secrets || !this.#messenger.sendSecretUpdate) return 0;
-    const state = await this.#harness.snapshot(BotStateDoc, context);
-    const entries = Object.values(state?.secretCards ?? {});
     let expiredCount = 0;
-    for (const entry of entries) {
-      if (this.#secrets.getPendingByCardId(entry.cardId)) continue;
-      const terminal = buildTerminalSecretSnapshot(entry.snapshot, "expired");
-      try {
-        await this.#messenger.sendSecretUpdate(entry.chatId, entry.msgId, terminal, false);
-      } catch {
-        // Best-effort echo on restart.
+    if (this.#secrets && this.#messenger.sendSecretUpdate) {
+      const state = await this.#harness.snapshot(BotStateDoc, context);
+      const entries = Object.values(state?.secretCards ?? {});
+      for (const entry of entries) {
+        if (this.#secrets.getPendingByCardId(entry.cardId)) continue;
+        const terminal = buildTerminalSecretSnapshot(entry.snapshot, "expired");
+        await this.#harness.commit(async (tx) => {
+          const rawTaskId = entry.taskId ?? entry.cardId.replace(/^secret:/, "");
+          const numericTaskId = Number(rawTaskId);
+          if (Number.isFinite(numericTaskId) && numericTaskId > 0) {
+            await tx.signal(numericTaskId as TaskId, SecretSignal, entry.cardId, { outcome: "expired" });
+          }
+          const doc = await tx.doc(BotStateDoc);
+          if (doc.secretCards) delete doc.secretCards[entry.cardId];
+        }, context);
+        try {
+          await this.#messenger.sendSecretUpdate(entry.chatId, entry.msgId, terminal, false);
+        } catch {
+          // Best-effort echo on restart.
+        }
+        expiredCount += 1;
       }
-      await this.#harness.commit(async (tx) => {
-        const doc = await tx.doc(BotStateDoc);
-        if (doc.secretCards) delete doc.secretCards[entry.cardId];
-      }, context);
-      expiredCount += 1;
     }
-    return expiredCount;
+    // Scan durable sleeping tasks directly so any orphaned SecretSignal or FormSignal
+    // (including already-wedged conversations from prior restarts) always wakes up cleanly.
+    const woken = await this.#cancelSleepingSignals({}, "expired", context).catch(() => 0);
+    return expiredCount + woken;
   }
 
   async handleWebxdcUpdate(
@@ -6294,31 +6456,30 @@ export class AskBotAgent {
           }
           return "delivered";
         }
+        const taskId = pendingSecret.taskId;
         await this.#harness.commit(async (tx) => {
+          if (taskId) {
+            await tx.signal(
+              Number(taskId) as TaskId,
+              SecretSignal,
+              res.cardId,
+              res.status === "received"
+                ? {
+                    outcome: "received",
+                    ref: res.ref,
+                    fieldIds: res.fieldIds,
+                    allowedHosts: res.allowedHosts,
+                    expiresAt: res.expiresAt,
+                    ...(res.vaultName ? { vaultName: res.vaultName } : {}),
+                  }
+                : { outcome: res.status },
+            );
+          }
           const doc = await tx.doc(BotStateDoc);
           if (doc.secretCards) delete doc.secretCards[res.cardId];
         }, context);
         if (this.#messenger.sendSecretUpdate) {
-          await this.#messenger.sendSecretUpdate(chatId, msgId, res.terminalSnapshot, false);
-        }
-        const taskId = pendingSecret.taskId;
-        if (taskId) {
-          await this.#harness.signal(
-            Number(taskId) as TaskId,
-            SecretSignal,
-            res.cardId,
-            res.status === "received"
-              ? {
-                  outcome: "received",
-                  ref: res.ref,
-                  fieldIds: res.fieldIds,
-                  allowedHosts: res.allowedHosts,
-                  expiresAt: res.expiresAt,
-                  ...(res.vaultName ? { vaultName: res.vaultName } : {}),
-                }
-              : { outcome: res.status },
-            context,
-          );
+          await this.#messenger.sendSecretUpdate(chatId, msgId, res.terminalSnapshot, false).catch(() => {});
         }
         return "delivered";
       }

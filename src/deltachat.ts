@@ -1250,7 +1250,8 @@ export class DeltaChatTransport implements BotMessenger {
       await this.#enqueueForChat(chatId, async () => {
         try {
           const auth = await this.#authorizeChat(chatId);
-          if (!this.#supportsNativeBotUi(auth)) return;
+          // Only publish the bot's animated avatar pack in 1:1 DMs so topic groups keep their own custom group photo.
+          if (!auth || auth.kind !== "single") return;
           const sentRev = this.#avatarRevByChat.get(chatId) ?? 0;
           if (pack.rev <= sentRev) return;
           const msgId = await this.sendBotAvatarPack(chatId, pack.path);
@@ -1892,7 +1893,8 @@ export class DeltaChatTransport implements BotMessenger {
     this.#latestUserMsgIdByChat.set(msg.chatId, msg.id);
 
     const avatarPackPath = this.#resolveAvatarPackPath();
-    if (this.#supportsNativeBotUi(auth) && avatarPackPath && !this.#avatarSentChats.has(msg.chatId)) {
+    // Only auto-publish `.avatar.xdc` in 1:1 DMs so topic groups display their own group profile photo in the header.
+    if (auth.kind === "single" && avatarPackPath && !this.#avatarSentChats.has(msg.chatId)) {
       void this.sendBotAvatarPack(msg.chatId, avatarPackPath).catch(() => {});
     }
 

@@ -169,6 +169,8 @@ export function buildWorkspaceConfigSnapshot(
     routineStates?: Readonly<Record<string, RoutineRuntimeState>>;
     routineDetailId?: string;
     defaultTz?: string;
+    topic?: { readonly slug: string; readonly name: string; readonly chatId: number; readonly dir: string };
+    isTopicChat?: (chatId: number) => boolean;
   },
 ): BotConfigSnapshot {
   const title = sanitizeText(opts.title ?? "Bot settings", { min: 1, max: 80 }) ?? "Bot settings";
@@ -250,6 +252,14 @@ export function buildWorkspaceConfigSnapshot(
 
   const loadedRoutines = loadRoutines(join(workspaceDir, "routines"), {
     defaultTz: opts.defaultTz ?? getSystemDefaultTimeZone(),
+  }).filter((r) => {
+    if (opts.topic) {
+      return r.ownerChatId === opts.topic.chatId;
+    }
+    if (opts.isTopicChat && r.ownerChatId !== undefined) {
+      return !opts.isTopicChat(r.ownerChatId);
+    }
+    return true;
   });
   const seenRoutineIds = new Set<string>();
   const routines: BotConfigRoutine[] = loadedRoutines
@@ -305,9 +315,30 @@ export function buildWorkspaceConfigSnapshot(
   const commands = sanitizeBotConfigCommands(opts.commands);
 
   // Load allowlisted docs and fit within the 8,192 UTF-8 byte update limit.
+  const docSpecs: ReadonlyArray<{
+    readonly id: string;
+    readonly name: string;
+    readonly filePath: string;
+    readonly editable: boolean;
+    readonly maxChars?: number;
+    readonly maxBytes?: number;
+  }> = opts.topic
+    ? [
+        { id: "topic", name: "TOPIC.md", filePath: join(opts.topic.dir, "TOPIC.md"), editable: false },
+        { id: "memory", name: "MEMORY.md", filePath: join(opts.topic.dir, "MEMORY.md"), editable: false },
+      ]
+    : ALLOWED_DOCS.map((spec) => ({
+        id: spec.id,
+        name: spec.name,
+        filePath: join(workspaceDir, spec.file),
+        editable: spec.editable,
+        maxChars: spec.maxChars,
+        maxBytes: spec.maxBytes,
+      }));
+
   const rawDocs: BotConfigDocument[] = [];
-  for (const spec of ALLOWED_DOCS) {
-    const filePath = join(workspaceDir, spec.file);
+  for (const spec of docSpecs) {
+    const filePath = spec.filePath;
     const symlink = isSymlinkPath(filePath);
     const raw = !symlink && existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
     const normalized = raw.replace(/\r\n?/g, "\n").replace(CTRL_MULTI_RE, "").replace(BIDI_RE, "");
