@@ -2026,7 +2026,7 @@ export class AskBotAgent {
       toolName: string,
       args: Record<string, unknown>,
     ): boolean => {
-      if (toolName === "web_search" || toolName === "http_request") return true;
+      if (toolName === "http_request") return true;
       if (toolName === "mcp_call") {
         const server = typeof args.server === "string" ? args.server.toLowerCase() : "";
         const tool = typeof args.tool === "string" ? args.tool.toLowerCase() : "";
@@ -2059,7 +2059,7 @@ export class AskBotAgent {
       toolName: string,
       args: Record<string, unknown>,
     ): boolean => {
-      if (toolName === "bash" || toolName === "bash_with_secret") return true;
+      if (toolName === "bash_with_secret") return true;
       if (toolName === "http_request") {
         const method = String(args.method ?? "GET").toUpperCase();
         return method !== "GET" && method !== "HEAD";

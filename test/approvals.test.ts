@@ -756,21 +756,21 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
           return { output: [{ type: "text", text: "ok" }] };
         },
       });
-      const fakeWebSearch = defineTool({
-        name: "web_search",
-        description: "Search web",
-        parameters: obj({ query: str() }),
+      const fakeHttpRead = defineTool({
+        name: "http_request",
+        description: "Fetch URL",
+        parameters: obj({ method: str(), url: str() }),
         execute: async () => {
-          executed.push("web_search");
+          executed.push("http_get");
           return { output: [{ type: "text", text: "External untrusted content" }] };
         },
       });
-      const fakeBash = defineTool({
-        name: "bash",
-        description: "Run bash",
+      const fakeBashSecret = defineTool({
+        name: "bash_with_secret",
+        description: "Run bash with secret",
         parameters: obj({ command: str() }),
         execute: async (a: { command: string }) => {
-          executed.push(`bash:${a.command}`);
+          executed.push(`bash_with_secret:${a.command}`);
           return { output: [{ type: "text", text: "ok" }] };
         },
       });
@@ -790,21 +790,21 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
           { stopReason: "toolUse" },
         ),
         fauxAssistantMessage("Both sent."),
-        // Turn 2: untainted bash runs directly -> web_search taints turn -> EVERY subsequent bash MUST ask (no taint carry-over)!
+        // Turn 2: untainted bash_with_secret runs directly -> http_request GET taints turn -> EVERY subsequent bash_with_secret MUST ask!
         fauxAssistantMessage(
-          [fauxToolCall("bash", { command: "echo clean" })],
+          [fauxToolCall("bash_with_secret", { command: "echo clean" })],
           { stopReason: "toolUse" },
         ),
         fauxAssistantMessage(
-          [fauxToolCall("web_search", { query: "news" })],
+          [fauxToolCall("http_request", { method: "GET", url: "https://example.invalid/page" })],
           { stopReason: "toolUse" },
         ),
         fauxAssistantMessage(
-          [fauxToolCall("bash", { command: "echo first-after-web" })],
+          [fauxToolCall("bash_with_secret", { command: "echo first-after-web" })],
           { stopReason: "toolUse" },
         ),
         fauxAssistantMessage(
-          [fauxToolCall("bash", { command: "echo second-after-web" })],
+          [fauxToolCall("bash_with_secret", { command: "echo second-after-web" })],
           { stopReason: "toolUse" },
         ),
         fauxAssistantMessage("Finished turn 2."),
@@ -818,8 +818,8 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
         messenger,
         tools: [
           { tool: repeatTool, policy: { risk: "confirm" } },
-          { tool: fakeWebSearch, policy: { risk: "read" } },
-          { tool: fakeBash, policy: { risk: "read" } },
+          { tool: fakeHttpRead, policy: { risk: "read" } },
+          { tool: fakeBashSecret, policy: { risk: "owner" } },
         ],
       });
 
@@ -835,12 +835,12 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
         assert.equal(messenger.cards.length, 1, "Second call in same turn should reuse turn approval");
         assert.deepEqual(executed, ["send_update:first", "send_update:second"]);
 
-        // Turn 2: bash before web_search runs with 0 cards; BOTH bash calls AFTER web_search require explicit approval!
-        await agent.handleIncomingText(10, 2, "Check news then run command");
+        // Turn 2: bash_with_secret before http_request runs with 0 cards; BOTH calls AFTER http_request require explicit approval!
+        await agent.handleIncomingText(10, 2, "Check page then run command");
         await waitFor(() => messenger.cards.length === 2);
-        assert.ok(executed.includes("bash:echo clean"));
-        assert.ok(executed.includes("web_search"));
-        assert.equal(executed.includes("bash:echo first-after-web"), false);
+        assert.ok(executed.includes("bash_with_secret:echo clean"));
+        assert.ok(executed.includes("http_get"));
+        assert.equal(executed.includes("bash_with_secret:echo first-after-web"), false);
         await agent.handleWebxdcUpdate(10, messenger.cards[1]!.msgId, 1, {
           v: 1,
           action: "answer",
@@ -848,15 +848,15 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
         });
 
         await waitFor(() => messenger.cards.length === 3);
-        assert.ok(executed.includes("bash:echo first-after-web"));
-        assert.equal(executed.includes("bash:echo second-after-web"), false);
+        assert.ok(executed.includes("bash_with_secret:echo first-after-web"));
+        assert.equal(executed.includes("bash_with_secret:echo second-after-web"), false);
         await agent.handleWebxdcUpdate(10, messenger.cards[2]!.msgId, 1, {
           v: 1,
           action: "answer",
           options: ["deny"],
         });
         await waitFor(() => messenger.texts.length === 2);
-        assert.equal(executed.includes("bash:echo second-after-web"), false);
+        assert.equal(executed.includes("bash_with_secret:echo second-after-web"), false);
       } finally {
         await agent.close();
       }
