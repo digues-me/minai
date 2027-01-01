@@ -57,6 +57,17 @@ describe("anchor recovery (republishAnchors + /sync /start)", () => {
 
       const fakeDc = {
         rpc: {
+          getFullChatById: async () => ({
+            chatType: "Single",
+            selfInGroup: false,
+            contactIds: [10],
+            pastContactIds: [],
+            isContactRequest: false,
+            isDeviceChat: false,
+            isSelfTalk: false,
+            name: "Marc",
+          }),
+          getContact: async () => ({ address: "marc@example.com" }),
           sendMsg: async (_acc: number, chatId: number, data: { filename: string | null }) => {
             const msgId = nextMsgId++;
             sentMsgs.push({ chatId, filename: data.filename, msgId });

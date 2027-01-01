@@ -67,6 +67,8 @@ export interface IncomingMessage {
   readonly senderAddr: string;
   readonly text: string;
   readonly viewType: T.Viewtype;
+  readonly chatKind?: "single" | "topic";
+  readonly chatName?: string;
   readonly media?: IncomingMedia;
   readonly quoteText?: string;
   readonly location?: { readonly latitude: number; readonly longitude: number };
@@ -127,6 +129,11 @@ export interface BotMessenger {
   republishAnchors?(chatId: number): Promise<{ presenceMsgId: number; avatarMsgId: number | null }>;
   getDisplayName?(): Promise<string | null>;
   setDisplayName?(name: string): Promise<void>;
+  createTopicChat?(name: string, ownerAddr: string, imagePath?: string): Promise<number>;
+  renameChat?(chatId: number, name: string): Promise<void>;
+  archiveChat?(chatId: number, archived: boolean): Promise<void>;
+  getChatOwnerAddr?(chatId: number): Promise<string | null>;
+  getChatName?(chatId: number): Promise<string | null>;
 }
 
 export interface DeltaChatConfig {
@@ -144,6 +151,94 @@ export interface DeltaChatHandlers {
   onMessage?(msg: IncomingMessage): Promise<void>;
   onWebxdcUpdate(update: IncomingWebxdcUpdate): Promise<void>;
   onWebxdcRealtimeData?(msgId: number, data: Uint8Array): Promise<void>;
+  onChatRevoked?(chatId: number, chatName?: string): Promise<void>;
+}
+
+export class UnauthorizedChatError extends Error {
+  readonly chatId: number;
+  constructor(chatId: number, reason = "Chat is not authorized") {
+    super(`${reason} (chatId=${chatId})`);
+    this.name = "UnauthorizedChatError";
+    this.chatId = chatId;
+  }
+}
+
+export interface AuthorizedChatInfo {
+  readonly kind: "single" | "topic";
+  readonly contactId: number;
+  readonly addr: string;
+  readonly chatName: string;
+}
+
+export type ChatMembershipSnapshot = Pick<
+  T.FullChat,
+  "chatType" | "selfInGroup" | "contactIds" | "pastContactIds" | "isContactRequest" | "isDeviceChat" | "isSelfTalk"
+> & {
+  readonly name?: string;
+};
+
+/**
+ * Pure authorization evaluator for Delta Chat rooms.
+ * Accepts either:
+ * - A 1:1 `Single` chat with one allowlisted peer, or
+ * - A private 2-member `Group` containing strictly `SELF` + one allowlisted peer,
+ *   where no outsider has ever been a member (`pastContactIds` all allowlisted).
+ */
+export function evaluateChatMembership(
+  chat: ChatMembershipSnapshot,
+  addrOf: (contactId: number) => string | undefined,
+  allowedContacts: ReadonlySet<string>,
+): AuthorizedChatInfo | null {
+  if (chat.isContactRequest || chat.isDeviceChat || chat.isSelfTalk) {
+    return null;
+  }
+
+  const normalizedAllowed = (id: number): string | null => {
+    const raw = addrOf(id);
+    if (!raw) return null;
+    const norm = raw.trim().toLowerCase();
+    return allowedContacts.has(norm) ? norm : null;
+  };
+
+  if (chat.chatType === "Single") {
+    const peers = Array.from(new Set(chat.contactIds)).filter((id) => id !== C.DC_CONTACT_ID_SELF);
+    if (peers.length !== 1) return null;
+    const peerId = peers[0]!;
+    const addr = normalizedAllowed(peerId);
+    if (!addr) return null;
+    return {
+      kind: "single",
+      contactId: peerId,
+      addr,
+      chatName: (chat.name ?? "").trim(),
+    };
+  }
+
+  if (chat.chatType === "Group") {
+    if (!chat.selfInGroup) return null;
+    const distinctIds = Array.from(new Set(chat.contactIds));
+    if (!distinctIds.includes(C.DC_CONTACT_ID_SELF)) return null;
+    const peers = distinctIds.filter((id) => id !== C.DC_CONTACT_ID_SELF);
+    if (peers.length !== 1) return null;
+    const peerId = peers[0]!;
+    const addr = normalizedAllowed(peerId);
+    if (!addr) return null;
+
+    // Permanent quarantine if any non-allowlisted outsider was ever in this group.
+    for (const pastId of chat.pastContactIds ?? []) {
+      if (pastId === C.DC_CONTACT_ID_SELF) continue;
+      if (!normalizedAllowed(pastId)) return null;
+    }
+
+    return {
+      kind: "topic",
+      contactId: peerId,
+      addr,
+      chatName: (chat.name ?? "").trim(),
+    };
+  }
+
+  return null;
 }
 
 export interface EnsureAccountRpc {
@@ -383,6 +478,8 @@ export class DeltaChatTransport implements BotMessenger {
   readonly #pendingDownloadMsgs = new Map<number, number>();
   readonly #processedMsgIds = new Set<number>();
   readonly #chatQueue = new Map<number, Promise<void>>();
+  readonly #knownAuthorizedChats = new Map<number, AuthorizedChatInfo>();
+  readonly #revokedChats = new Set<number>();
   readonly #anchorStatePath: string;
   readonly #cachedAvatarPackPath: string;
   readonly #draftSendQueues = new Map<number, Promise<void>>();
@@ -526,6 +623,9 @@ export class DeltaChatTransport implements BotMessenger {
     events.on("MsgsChanged", (ev) => {
       void this.#handleMsgsChanged(ev.chatId, ev.msgId, handlers);
     });
+    events.on("ChatModified", (ev) => {
+      void this.#recheckChatMembership(ev.chatId, handlers);
+    });
     events.on("WebxdcStatusUpdate", (ev) => {
       this.#enqueueWebxdcEvent(ev.msgId, ev.statusUpdateSerial, handlers);
     });
@@ -564,7 +664,7 @@ export class DeltaChatTransport implements BotMessenger {
     // Re-read status updates for all open cards BEFORE processing fresh text messages
     // and before resuming pi-durable, so offline answers are not cancelled by later texts.
     for (const card of openCards) {
-      if (!(await this.#isAuthorizedSingleChat(card.chatId))) continue;
+      if (!(await this.#authorizeChat(card.chatId))) continue;
       const updates = await this.fetchWebxdcUpdates(card.msgId, card.lastSerial);
       for (const update of updates) {
         await handlers.onWebxdcUpdate({
@@ -625,6 +725,7 @@ export class DeltaChatTransport implements BotMessenger {
   }
 
   async sendGif(chatId: number, filePath: string, caption?: string): Promise<number> {
+    await this.#assertSendable(chatId);
     if (!existsSync(filePath)) throw new Error(`GIF file not found: ${filePath}`);
     return this.#dc.rpc.sendMsg(this.#accountId, chatId, {
       ...this.#emptyMessageData(),
@@ -635,6 +736,7 @@ export class DeltaChatTransport implements BotMessenger {
   }
 
   async sendVoice(chatId: number, filePath: string, caption?: string): Promise<number> {
+    await this.#assertSendable(chatId);
     if (!existsSync(filePath)) throw new Error(`Voice file not found: ${filePath}`);
     return this.#dc.rpc.sendMsg(this.#accountId, chatId, {
       ...this.#emptyMessageData(),
@@ -645,6 +747,7 @@ export class DeltaChatTransport implements BotMessenger {
   }
 
   async sendFile(chatId: number, filePath: string, opts?: SendFileOptions): Promise<number> {
+    await this.#assertSendable(chatId);
     if (!existsSync(filePath)) throw new Error(`File not found: ${filePath}`);
     const st = statSync(filePath);
     if (!st.isFile()) throw new Error(`Path is not a regular file: ${filePath}`);
@@ -659,15 +762,65 @@ export class DeltaChatTransport implements BotMessenger {
   }
 
   async sendReaction(msgId: number, emoji: string): Promise<number> {
+    const msg = await this.#dc.rpc.getMessage(this.#accountId, msgId);
+    await this.#assertSendable(msg.chatId);
     const clean = emoji.trim();
     return this.#dc.rpc.sendReaction(this.#accountId, msgId, clean ? [clean] : []);
   }
 
   async sendText(chatId: number, text: string): Promise<number> {
+    await this.#assertSendable(chatId);
     return this.#dc.rpc.sendMsg(this.#accountId, chatId, {
       ...this.#emptyMessageData(),
       text,
     });
+  }
+
+  async createTopicChat(name: string, ownerAddr: string, imagePath?: string): Promise<number> {
+    const normalized = ownerAddr.trim().toLowerCase();
+    if (!this.#config.allowedContacts.has(normalized)) {
+      throw new Error(`Owner address "${ownerAddr}" is not in ALLOWED_CONTACTS`);
+    }
+    const cleanName = name.trim();
+    if (!cleanName) {
+      throw new Error("Topic chat name cannot be empty");
+    }
+    const contactId = await this.#dc.rpc.lookupContactIdByAddr(this.#accountId, normalized);
+    if (contactId === null || contactId === undefined) {
+      throw new Error(`Owner contact "${normalized}" is not known yet`);
+    }
+    // `protect` is deprecated in chatmail/core; pass false.
+    const chatId = await this.#dc.rpc.createGroupChat(this.#accountId, cleanName, false);
+    await this.#dc.rpc.addContactToChat(this.#accountId, chatId, contactId);
+    if (imagePath && existsSync(imagePath)) {
+      await this.#dc.rpc.setChatProfileImage(this.#accountId, chatId, imagePath);
+    }
+    return chatId;
+  }
+
+  async renameChat(chatId: number, name: string): Promise<void> {
+    await this.#assertSendable(chatId);
+    const cleanName = name.trim();
+    if (!cleanName) throw new Error("Chat name cannot be empty");
+    await this.#dc.rpc.setChatName(this.#accountId, chatId, cleanName);
+  }
+
+  async archiveChat(chatId: number, archived: boolean): Promise<void> {
+    await this.#dc.rpc.setChatVisibility(this.#accountId, chatId, archived ? "Archived" : "Normal");
+  }
+
+  async getChatOwnerAddr(chatId: number): Promise<string | null> {
+    const auth = await this.#authorizeChat(chatId);
+    return auth?.addr ?? null;
+  }
+
+  async getChatName(chatId: number): Promise<string | null> {
+    try {
+      const chat = await this.#dc.rpc.getBasicChatInfo(this.#accountId, chatId);
+      return chat.name?.trim() || null;
+    } catch {
+      return null;
+    }
   }
 
   async #sendBundledCard(
@@ -676,6 +829,7 @@ export class DeltaChatTransport implements BotMessenger {
     filename: string,
     envelope: { payload: unknown; summary: string },
   ): Promise<number> {
+    await this.#assertSendable(chatId);
     const serializedUpdate = JSON.stringify(envelope);
     const payloadJson = JSON.stringify(envelope.payload);
     return sendBundledWebxdcCard(this.#dc.rpc, {
@@ -717,11 +871,12 @@ export class DeltaChatTransport implements BotMessenger {
   }
 
   async sendAskUpdate(
-    _chatId: number,
+    chatId: number,
     msgId: number,
     snapshot: AskSnapshot,
     isOpening: boolean,
   ): Promise<void> {
+    await this.#assertSendable(chatId);
     const envelope = buildStatusUpdateEnvelope(snapshot, { isOpening });
     const serialized = JSON.stringify(envelope);
     const key = `${msgId}:${JSON.stringify(envelope.payload)}`;
@@ -749,11 +904,12 @@ export class DeltaChatTransport implements BotMessenger {
   }
 
   async sendSecretUpdate(
-    _chatId: number,
+    chatId: number,
     msgId: number,
     snapshot: SecretSnapshot,
     isOpening: boolean,
   ): Promise<void> {
+    await this.#assertSendable(chatId);
     const envelope = buildSecretEnvelope(snapshot, { isOpening });
     const serialized = JSON.stringify(envelope);
     const key = `${msgId}:${JSON.stringify(envelope.payload)}`;
@@ -781,11 +937,12 @@ export class DeltaChatTransport implements BotMessenger {
   }
 
   async sendFormUpdate(
-    _chatId: number,
+    chatId: number,
     msgId: number,
     snapshot: FormSnapshot,
     isOpening: boolean,
   ): Promise<void> {
+    await this.#assertSendable(chatId);
     const envelope = buildFormEnvelope(snapshot, { isOpening });
     const serialized = JSON.stringify(envelope);
     const key = `${msgId}:${JSON.stringify(envelope.payload)}`;
@@ -808,11 +965,12 @@ export class DeltaChatTransport implements BotMessenger {
   }
 
   async sendBotConfigUpdate(
-    _chatId: number,
+    chatId: number,
     msgId: number,
     snapshot: BotConfigSnapshot,
     isOpening = false,
   ): Promise<void> {
+    await this.#assertSendable(chatId);
     const envelope = buildBotConfigEnvelope(snapshot, { isOpening, silent: true });
     const serialized = JSON.stringify(envelope);
     const key = `${msgId}:${JSON.stringify(envelope.payload)}`;
@@ -840,11 +998,12 @@ export class DeltaChatTransport implements BotMessenger {
   }
 
   async sendAssistantTaskUpdate(
-    _chatId: number,
+    chatId: number,
     msgId: number,
     snapshot: AssistantTaskSnapshot,
     isOpening = false,
   ): Promise<void> {
+    await this.#assertSendable(chatId);
     if (snapshot.state === "done" || snapshot.state === "stopped" || snapshot.state === "failed") {
       this.#lastTaskTickFrameByMsgId.delete(msgId);
       this.#advertisedTaskMsgIds.delete(msgId);
@@ -909,7 +1068,7 @@ export class DeltaChatTransport implements BotMessenger {
     for (const chatId of chatIds) {
       await this.#enqueueForChat(chatId, async () => {
         try {
-          if (!(await this.#isAuthorizedSingleChat(chatId))) return;
+          if (!(await this.#authorizeChat(chatId))) return;
           const sentRev = this.#avatarRevByChat.get(chatId) ?? 0;
           if (pack.rev <= sentRev) return;
           const msgId = await this.sendBotAvatarPack(chatId, pack.path);
@@ -924,6 +1083,7 @@ export class DeltaChatTransport implements BotMessenger {
   }
 
   async sendBotAvatarPack(chatId: number, filePath: string): Promise<number | null> {
+    await this.#assertSendable(chatId);
     const validated = validateBotAvatarXdcFile(filePath);
     if (!validated.ok) return null;
     const msgId = await this.#dc.rpc.sendMsg(this.#accountId, chatId, {
@@ -965,6 +1125,7 @@ export class DeltaChatTransport implements BotMessenger {
    * Iroh realtime channel to it) and re-publishes `.avatar.xdc` when a pack is available.
    */
   async republishAnchors(chatId: number): Promise<{ presenceMsgId: number; avatarMsgId: number | null }> {
+    await this.#assertSendable(chatId);
     const inFlight = this.#anchorPromises.get(chatId);
     if (inFlight) {
       await inFlight.catch(() => {});
@@ -1014,6 +1175,7 @@ export class DeltaChatTransport implements BotMessenger {
   async #ensureRealtimeAnchor(chatId: number): Promise<number> {
     const existing = this.#realtimeAnchorByChat.get(chatId);
     if (existing !== undefined) return existing;
+    await this.#assertSendable(chatId);
     const inFlight = this.#anchorPromises.get(chatId);
     if (inFlight) return inFlight;
 
@@ -1044,8 +1206,7 @@ export class DeltaChatTransport implements BotMessenger {
       try {
         const msg = await this.#dc.rpc.getMessage(this.#accountId, msgId);
         if (msg.chatId !== chatId) continue;
-        const chat = await this.#dc.rpc.getBasicChatInfo(this.#accountId, chatId);
-        if (chat.chatType !== "Single") continue;
+        if (!(await this.#authorizeChat(chatId))) continue;
         validAnchors.push([chatId, msgId]);
       } catch {
         this.#realtimeAnchorByChat.delete(chatId);
@@ -1219,14 +1380,78 @@ export class DeltaChatTransport implements BotMessenger {
     return Array.isArray(parsed) ? parsed : [];
   }
 
-  async #isAuthorized1to1Chat(chatId: number, fromId: number): Promise<string | null> {
-    if (fromId === C.DC_CONTACT_ID_SELF) return null;
-    const chat = await this.#dc.rpc.getBasicChatInfo(this.#accountId, chatId);
-    if (chat.chatType !== "Single") return null;
-    const contact = await this.#dc.rpc.getContact(this.#accountId, fromId);
-    const addr = contact.address.trim().toLowerCase();
-    if (!this.#config.allowedContacts.has(addr)) return null;
-    return addr;
+  async #authorizeChat(
+    chatId: number,
+    senderContactId?: number,
+  ): Promise<AuthorizedChatInfo | null> {
+    if (senderContactId === C.DC_CONTACT_ID_SELF) return null;
+    if (this.#revokedChats.has(chatId)) return null;
+    let chat: T.FullChat;
+    try {
+      chat = await this.#dc.rpc.getFullChatById(this.#accountId, chatId);
+    } catch {
+      return null;
+    }
+
+    const idsToResolve = new Set<number>();
+    for (const id of chat.contactIds) {
+      if (id !== C.DC_CONTACT_ID_SELF) idsToResolve.add(id);
+    }
+    for (const id of chat.pastContactIds ?? []) {
+      if (id !== C.DC_CONTACT_ID_SELF) idsToResolve.add(id);
+    }
+
+    const addrMap = new Map<number, string>();
+    for (const id of idsToResolve) {
+      try {
+        const contact = await this.#dc.rpc.getContact(this.#accountId, id);
+        addrMap.set(id, contact.address);
+      } catch {
+        // Leave unresolved; evaluateChatMembership treats missing addresses as unauthorized.
+      }
+    }
+
+    const result = evaluateChatMembership(
+      chat,
+      (id) => addrMap.get(id),
+      this.#config.allowedContacts,
+    );
+    if (!result) return null;
+    if (senderContactId !== undefined && senderContactId !== result.contactId) {
+      return null;
+    }
+    this.#knownAuthorizedChats.set(chatId, result);
+    return result;
+  }
+
+  async #assertSendable(chatId: number): Promise<AuthorizedChatInfo> {
+    const auth = await this.#authorizeChat(chatId);
+    if (!auth) {
+      throw new UnauthorizedChatError(chatId);
+    }
+    return auth;
+  }
+
+  async #recheckChatMembership(chatId: number, handlers: DeltaChatHandlers): Promise<void> {
+    if (chatId <= 0) return;
+    const prev = this.#knownAuthorizedChats.get(chatId);
+    if (!prev || this.#revokedChats.has(chatId)) return;
+    const current = await this.#authorizeChat(chatId);
+    if (current) return;
+
+    this.#revokedChats.add(chatId);
+    this.#knownAuthorizedChats.delete(chatId);
+    this.#stopPresenceTimers(chatId);
+    this.#activePresenceByChat.delete(chatId);
+    const oldAnchor = this.#realtimeAnchorByChat.get(chatId);
+    if (oldAnchor !== undefined) {
+      this.#lastAdvertisedAtByMsgId.delete(oldAnchor);
+      this.#realtimeAnchorByChat.delete(chatId);
+      this.#persistAnchors();
+    }
+    if (handlers.onChatRevoked) {
+      await handlers.onChatRevoked(chatId, prev.chatName || undefined).catch(() => {});
+    }
   }
 
   #enqueueForChat(chatId: number, work: () => Promise<void>): Promise<void> {
@@ -1333,8 +1558,9 @@ export class DeltaChatTransport implements BotMessenger {
     handlers: DeltaChatHandlers,
   ): Promise<void> {
     if (msg.isInfo || msg.fromId === C.DC_CONTACT_ID_SELF) return;
-    const senderAddr = await this.#isAuthorized1to1Chat(msg.chatId, msg.fromId);
-    if (!senderAddr) return;
+    const auth = await this.#authorizeChat(msg.chatId, msg.fromId);
+    if (!auth) return;
+    const senderAddr = auth.addr;
 
     // Webxdc apps (ask cards, presence, config) have their own status-update protocol.
     if (msg.viewType === "Webxdc") return;
@@ -1428,6 +1654,8 @@ export class DeltaChatTransport implements BotMessenger {
         senderAddr,
         text,
         viewType: msg.viewType,
+        chatKind: auth.kind,
+        ...(auth.chatName ? { chatName: auth.chatName } : {}),
         ...(media ? { media } : {}),
         ...(quoteText ? { quoteText } : {}),
         ...(location ? { location } : {}),
@@ -1447,19 +1675,6 @@ export class DeltaChatTransport implements BotMessenger {
       });
       await this.#dc.rpc.markseenMsgs(this.#accountId, [msg.id]);
     }
-  }
-
-  async #isAuthorizedSingleChat(chatId: number): Promise<boolean> {
-    const chat = await this.#dc.rpc.getBasicChatInfo(this.#accountId, chatId);
-    if (chat.chatType !== "Single") return false;
-    const contactIds = await this.#dc.rpc.getChatContacts(this.#accountId, chatId);
-    for (const contactId of contactIds) {
-      if (contactId === C.DC_CONTACT_ID_SELF) continue;
-      const contact = await this.#dc.rpc.getContact(this.#accountId, contactId);
-      const addr = contact.address.trim().toLowerCase();
-      if (this.#config.allowedContacts.has(addr)) return true;
-    }
-    return false;
   }
 
   #enqueueWebxdcEvent(
@@ -1486,7 +1701,7 @@ export class DeltaChatTransport implements BotMessenger {
   ): Promise<void> {
     try {
       const msg = await this.#dc.rpc.getMessage(this.#accountId, msgId);
-      if (!(await this.#isAuthorizedSingleChat(msg.chatId))) return;
+      if (!(await this.#authorizeChat(msg.chatId))) return;
 
       const updates = await this.fetchWebxdcUpdates(msgId, Math.max(0, serial - 1));
       for (const update of updates) {

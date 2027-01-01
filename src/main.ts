@@ -17,6 +17,7 @@ import { createMcpModule } from "./modules/mcp.ts";
 import { createMemoryModule } from "./modules/memory.ts";
 import { createRoutinesModule } from "./modules/routines.ts";
 import { createSkillsModule } from "./modules/skills.ts";
+import { createTopicsModule } from "./modules/topics.ts";
 import { ensureWorkspaceSeeded, type BotModule } from "./modules/types.ts";
 import { createVoiceModule } from "./modules/voice.ts";
 import { createSpeechClientFromEnv, parseVoiceReplyMode } from "./speech.ts";
@@ -221,6 +222,9 @@ async function main(): Promise<void> {
       createIdentityModule(workspaceDir),
       createMemoryModule(workspaceDir),
       createSkillsModule([join(workspaceDir, "skills")]),
+      createTopicsModule(workspaceDir, dc, {
+        defaultOwnerAddr: allowedContacts.values().next().value,
+      }),
       createChatMediaModule(dc, { workspaceDir }),
       createRoutinesModule(workspaceDir, { timeZone }),
       createMcpModule(workspaceDir, {
@@ -289,6 +293,7 @@ async function main(): Promise<void> {
       onWebxdcUpdate: async (u) => {
         await agent.handleWebxdcUpdate(u.chatId, u.msgId, u.serial, u.payload);
       },
+      onChatRevoked: (chatId, chatName) => agent.handleChatRevoked(chatId, chatName),
     },
     openCards,
   );

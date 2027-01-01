@@ -205,6 +205,7 @@ export type ModelCooldown = {
 };
 
 export type BotState = {
+  primaryChatId?: number;
   chats: Record<string, number>;
   chatByConversation: Record<string, number>;
   cards: Record<string, StoredCard>;
@@ -286,6 +287,9 @@ const AUTOMATED_BLOCKED_TOOL_NAMES = new Set([
   "update_style",
   "set_model",
   "set_bot_name",
+  "topic_create",
+  "topic_update",
+  "topic_archive",
   "spawn_task",
   "task_status",
   "task_steer",
@@ -4689,21 +4693,83 @@ export class AskBotAgent {
     return { allowed: true };
   }
 
+  #isTopicChat(chatId: number): boolean {
+    return this.#modules.some((m) => m.isTopicChat?.(chatId) === true);
+  }
+
+  #getTopicByChatId(chatId: number) {
+    for (const mod of this.#modules) {
+      const found = mod.getTopicByChatId?.(chatId);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  #resolveTopicChatId(ref: string): number | undefined {
+    for (const mod of this.#modules) {
+      const found = mod.resolveTopicChatId?.(ref);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+
+  #resolvePreferredModelForChat(state: BotState | undefined, chatId: number): ModelRef {
+    for (const mod of this.#modules) {
+      const override = mod.modelForChat?.(chatId);
+      if (override) {
+        const resolved = this.#resolveModelSelection(override);
+        if (resolved) return resolved.ref;
+      }
+    }
+    return state?.activeModel ?? this.#model;
+  }
+
+  async #resolveDefaultChatId(context: Context = BACKGROUND_CONTEXT): Promise<number | undefined> {
+    if (this.#primaryChatId !== undefined) return this.#primaryChatId;
+    const state = await this.#harness.snapshot(BotStateDoc, context);
+    if (state?.primaryChatId !== undefined && !this.#isTopicChat(state.primaryChatId)) {
+      return state.primaryChatId;
+    }
+    if (state) {
+      for (const rawId of Object.keys(state.chats)) {
+        const id = Number(rawId);
+        if (Number.isFinite(id) && !this.#isTopicChat(id)) {
+          return id;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  async handleChatRevoked(
+    chatId: number,
+    chatName?: string,
+    context: Context = BACKGROUND_CONTEXT,
+  ): Promise<void> {
+    const primaryId = await this.#resolveDefaultChatId(context);
+    if (primaryId === undefined || primaryId === chatId) return;
+    const label = chatName?.trim() || this.#getTopicByChatId(chatId)?.name || `el canal #${chatId}`;
+    await this.#messenger
+      .sendText(primaryId, `Algú extern ha entrat a "${label}". He deixat de respondre i d'enviar missatges allà per seguretat.`)
+      .catch(() => {});
+  }
+
   async startModules(): Promise<void> {
     const runtime: BotModuleRuntime = {
       runRoutine: (params) => this.runRoutine(params),
       cleanupRoutineConversation: (routineId) => this.#cleanupRoutineConversation(routineId, BACKGROUND_CONTEXT),
       refreshOpenConfigCards: (notice) => this.#refreshAllOpenConfigCards(BACKGROUND_CONTEXT, { notice }),
       sendDirectMessage: (chatId, text, source) => this.#sendDirectMessage(chatId, text, source),
-      getDefaultChatId: async () => {
-        if (this.#primaryChatId !== undefined) return this.#primaryChatId;
-        const state = await this.#harness.snapshot(BotStateDoc, BACKGROUND_CONTEXT);
-        const first = state ? Number(Object.keys(state.chats)[0] ?? NaN) : NaN;
-        return Number.isFinite(first) ? first : undefined;
-      },
+      getDefaultChatId: () => this.#resolveDefaultChatId(BACKGROUND_CONTEXT),
       resolveChatIdForConversation: async (conversationId) => {
         const state = await this.#harness.snapshot(BotStateDoc, BACKGROUND_CONTEXT);
         return state?.chatByConversation[conversationId];
+      },
+      resolveTopicChatId: (ref) => this.#resolveTopicChatId(ref),
+      getTopicByChatId: (chatId) => this.#getTopicByChatId(chatId),
+      getRecentNotifications: async (chatId) => {
+        const state = await this.#harness.snapshot(BotStateDoc, BACKGROUND_CONTEXT);
+        return state?.recentNotificationsByChat?.[String(chatId)] ?? [];
       },
       resolveToolRisk: (toolName, args) => this.#resolveToolRisk(toolName, args),
       invokeReadTool: (toolName, args, timeoutMs) => this.#invokeReadTool(toolName, args, timeoutMs),
@@ -4836,11 +4902,8 @@ export class AskBotAgent {
     context: Context = BACKGROUND_CONTEXT,
   ): Promise<{ delivered: boolean; text: string; skippedReason?: string; failed?: boolean; error?: string }> {
     const state = await this.#harness.snapshot(BotStateDoc, context);
-    const chatId =
-      params.chatId ??
-      this.#primaryChatId ??
-      (state ? Number(Object.keys(state.chats)[0] ?? NaN) : NaN);
-    if (!Number.isFinite(chatId)) {
+    const chatId = params.chatId ?? (await this.#resolveDefaultChatId(context));
+    if (chatId === undefined || !Number.isFinite(chatId)) {
       return { delivered: false, text: "", skippedReason: "no_chat" };
     }
 
@@ -4870,8 +4933,13 @@ export class AskBotAgent {
       const effectiveMaxTurns = Math.max(1, Math.min(params.maxTurns, this.#maxTurns));
 
       // Reuse a single persistent conversation per routineId to prevent SQLite leaks
-      // and give routines continuity across runs. Strip schedule-mutating tools to prevent recursion.
+      // and give routines continuity across runs. If the target chatId changed (e.g. retargeted
+      // to another topic), create a fresh conversation so history never bleeds across topics.
       let convId = state?.routineConversations?.[params.routineId] as ConversationId | undefined;
+      if (convId !== undefined && state?.chatByConversation[convId] !== undefined && state.chatByConversation[convId] !== chatId) {
+        await this.#cleanupRoutineConversation(params.routineId, context);
+        convId = undefined;
+      }
       let conv = convId !== undefined ? await this.#harness.conversation(convId, context) : undefined;
       if (!conv) {
         conv = await this.#harness.createConversation(
@@ -5021,7 +5089,7 @@ export class AskBotAgent {
       return existing.chats[key] as ConversationId;
     }
 
-    const activeModel = existing?.activeModel ?? this.#model;
+    const activeModel = this.#resolvePreferredModelForChat(existing, chatId);
     const created = await this.#harness.createConversation(
       {
         ownership: { kind: "ownerless" },
@@ -5197,11 +5265,23 @@ export class AskBotAgent {
     context: Context,
     opts?: { refreshConfigCards?: boolean; notice?: string },
   ): Promise<void> {
-    await this.#harness.commit(async (tx) => {
-      const doc = await tx.doc(BotStateDoc);
-      doc.activeModel = nextModel;
-      clearCooldownsForModel(doc.modelCooldowns, nextModel);
-    }, context);
+    const isTopic = this.#isTopicChat(chatId);
+    if (isTopic) {
+      const spec = `${nextModel.provider}/${nextModel.modelId}`;
+      for (const mod of this.#modules) {
+        if (mod.setTopicModel?.(chatId, spec)) break;
+      }
+      await this.#harness.commit(async (tx) => {
+        const doc = await tx.doc(BotStateDoc);
+        clearCooldownsForModel(doc.modelCooldowns, nextModel);
+      }, context);
+    } else {
+      await this.#harness.commit(async (tx) => {
+        const doc = await tx.doc(BotStateDoc);
+        doc.activeModel = nextModel;
+        clearCooldownsForModel(doc.modelCooldowns, nextModel);
+      }, context);
+    }
 
     const state = await this.#harness.snapshot(BotStateDoc, context);
     const convId = state?.chats[String(chatId)] as ConversationId | undefined;
@@ -5296,6 +5376,28 @@ export class AskBotAgent {
     msg: IncomingMessage,
     context: Context = BACKGROUND_CONTEXT,
   ): Promise<void> {
+    const chatKind = msg.chatKind ?? (this.#isTopicChat(msg.chatId) ? "topic" : "single");
+    if (chatKind === "single") {
+      const snap = await this.#harness.snapshot(BotStateDoc, context);
+      if (snap?.primaryChatId === undefined) {
+        await this.#harness.commit(async (tx) => {
+          const doc = await tx.doc(BotStateDoc);
+          if (doc.primaryChatId === undefined) {
+            doc.primaryChatId = msg.chatId;
+          }
+        }, context);
+      }
+    }
+    for (const mod of this.#modules) {
+      if (mod.onIncomingChat) {
+        await mod.onIncomingChat({
+          chatId: msg.chatId,
+          chatKind,
+          ...(msg.chatName ? { chatName: msg.chatName } : {}),
+        });
+      }
+    }
+
     const isSlashCommand = !msg.media && msg.text.trim().startsWith("/");
     const isPlainText =
       isSlashCommand ||
@@ -5535,7 +5637,7 @@ export class AskBotAgent {
 
     // Sync preferred/effective model onto existing conversations (covers restarts, env/default changes, and cooldown recovery).
     const latestState = await this.#harness.snapshot(BotStateDoc, context);
-    const preferredModel = latestState?.activeModel ?? this.#model;
+    const preferredModel = this.#resolvePreferredModelForChat(latestState, chatId);
     const picked = selectEffectiveModel({
       preferred: preferredModel,
       fallbackModels: this.#fallbackModels,
@@ -5584,11 +5686,13 @@ export class AskBotAgent {
       const activeTasksCount = Object.values(state?.tasksById ?? {}).filter(
         (t) => t.chatId === chatId && !TERMINAL_TASK_STATES.has(t.state),
       ).length;
+      const topic = this.#getTopicByChatId(chatId);
       const summary = formatBotDiagnostics({
         workspaceDir: this.#workspaceDir,
-        activeModel: state?.activeModel ?? this.#model,
+        activeModel: this.#resolvePreferredModelForChat(state, chatId),
         activeTasksCount,
         hasIdentityModule: this.#modules.some((m) => m.name === "identity"),
+        ...(topic ? { topicName: topic.name, topicSlug: topic.slug } : {}),
       });
       await this.#messenger.sendText(chatId, summary);
       return;
@@ -5650,7 +5754,7 @@ export class AskBotAgent {
       const arg = trimmedRaw.slice("/model".length).trim();
       const state = await this.#harness.snapshot(BotStateDoc, context);
       const nowMs = this.#now();
-      const preferredModel = state?.activeModel ?? this.#model;
+      const preferredModel = this.#resolvePreferredModelForChat(state, chatId);
       const picked = selectEffectiveModel({
         preferred: preferredModel,
         fallbackModels: this.#fallbackModels,

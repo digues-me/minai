@@ -477,6 +477,9 @@ const PROBE_BLOCKED_TOOLS = new Set([
   "set_model",
   "set_bot_avatar_pack",
   "set_bot_name",
+  "topic_create",
+  "topic_update",
+  "topic_archive",
 ]);
 
 function assertSingleLine(field: string, value: string): string {
@@ -741,6 +744,7 @@ const UpsertRoutineParams = obj({
   maxRuns: opt(num({ description: "Optional maximum number of runs before auto-disabling" })),
   expiresAt: opt(str({ description: "Optional ISO 8601 expiry timestamp" })),
   enabled: opt(bool({ description: "Whether the routine is active (default true for new, preserved on update)" })),
+  topic: opt(str({ description: "Optional topic channel slug or name to deliver this routine to (defaults to current chat)" })),
 });
 
 const ToggleRoutineParams = obj({
@@ -761,6 +765,7 @@ const RemindParams = obj({
   inSeconds: opt(num({ description: "Delay in seconds (15 to 2592000)" })),
   inMinutes: opt(num({ description: "Delay in minutes (0.25 to 43200)" })),
   at: opt(str({ description: "ISO 8601 timestamp when the reminder should fire" })),
+  topic: opt(str({ description: "Optional topic channel slug or name to deliver this reminder to (defaults to current chat)" })),
 });
 
 const WatchCreateParams = obj({
@@ -781,6 +786,7 @@ const WatchCreateParams = obj({
         "Optional one-shot LLM prompt to run after match (opens an approval card at creation)",
     }),
   ),
+  topic: opt(str({ description: "Optional topic channel slug or name to deliver this watch notification to (defaults to current chat)" })),
 });
 
 const CancelScheduleParams = obj({
@@ -1353,9 +1359,20 @@ export function createRoutinesModule(
         maxTurnsCap,
         Math.max(1, Math.floor(args.maxTurns ?? existing?.maxTurns ?? 12)),
       );
+      let explicitTopicChatId: number | undefined;
+      if (args.topic?.trim()) {
+        explicitTopicChatId = runtimeRef?.resolveTopicChatId?.(args.topic.trim());
+        if (explicitTopicChatId === undefined) {
+          return {
+            output: [{ type: "text", text: `Unknown topic channel "${args.topic}".` }],
+            isError: true,
+          };
+        }
+      }
       const ownerChatId =
-        (await runtimeRef?.resolveChatIdForConversation?.(api.conversationId)) ??
+        explicitTopicChatId ??
         existing?.ownerChatId ??
+        (await runtimeRef?.resolveChatIdForConversation?.(api.conversationId)) ??
         (await runtimeRef?.getDefaultChatId?.());
 
       let normalizedExpiresAt: string | undefined = existing?.expiresAt;
@@ -1583,7 +1600,18 @@ export function createRoutinesModule(
         };
       }
 
+      let explicitTopicChatId: number | undefined;
+      if (args.topic?.trim()) {
+        explicitTopicChatId = runtimeRef?.resolveTopicChatId?.(args.topic.trim());
+        if (explicitTopicChatId === undefined) {
+          return {
+            output: [{ type: "text", text: `Unknown topic channel "${args.topic}".` }],
+            isError: true,
+          };
+        }
+      }
       const ownerChatId =
+        explicitTopicChatId ??
         (await runtimeRef?.resolveChatIdForConversation?.(api.conversationId)) ??
         (await runtimeRef?.getDefaultChatId?.());
       if (ownerChatId === undefined) {
@@ -1670,7 +1698,18 @@ export function createRoutinesModule(
         };
       }
 
+      let explicitTopicChatId: number | undefined;
+      if (args.topic?.trim()) {
+        explicitTopicChatId = runtimeRef?.resolveTopicChatId?.(args.topic.trim());
+        if (explicitTopicChatId === undefined) {
+          return {
+            output: [{ type: "text", text: `Unknown topic channel "${args.topic}".` }],
+            isError: true,
+          };
+        }
+      }
       const ownerChatId =
+        explicitTopicChatId ??
         (await runtimeRef?.resolveChatIdForConversation?.(api.conversationId)) ??
         (await runtimeRef?.getDefaultChatId?.());
       if (ownerChatId === undefined) {

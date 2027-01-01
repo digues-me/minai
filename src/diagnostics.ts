@@ -16,6 +16,8 @@ export interface BotDiagnosticsInput {
   readonly activeModel: { readonly provider: string; readonly modelId: string };
   readonly activeTasksCount: number;
   readonly hasIdentityModule: boolean;
+  readonly topicName?: string;
+  readonly topicSlug?: string;
 }
 
 const DEFAULT_APP_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -83,6 +85,7 @@ export function formatBotDiagnostics(input: BotDiagnosticsInput): string {
 
   const lines = [
     `commit: ${commitLine}`,
+    ...(input.topicName ? [`topic: ${input.topicName}${input.topicSlug ? ` (${input.topicSlug})` : ""}`] : []),
     `model: ${input.activeModel.provider}/${input.activeModel.modelId}`,
     `rules: ${rulesParts.join(" + ")}`,
     `style: ${styleBytes !== null ? `STYLE.md (${styleBytes} B, no-trailing-period: ${noTrailingPeriod ? "on" : "off"})` : "not set"}`,

@@ -64,6 +64,18 @@ export function createMemoryModule(workspaceDir: string, opts?: { now?: () => nu
       const hits: string[] = [];
       const files: Array<{ label: string; path: string }> = [];
       if (existsSync(memoryFile)) files.push({ label: "MEMORY.md", path: memoryFile });
+      const topicsDir = join(workspaceDir, "topics");
+      if (existsSync(topicsDir)) {
+        const topicEntries = readdirSync(topicsDir, { withFileTypes: true })
+          .filter((d) => d.isDirectory())
+          .sort((a, b) => a.name.localeCompare(b.name));
+        for (const entry of topicEntries) {
+          const topicMem = join(topicsDir, entry.name, "MEMORY.md");
+          if (existsSync(topicMem)) {
+            files.push({ label: `topics/${entry.name}/MEMORY.md`, path: topicMem });
+          }
+        }
+      }
       if (existsSync(dailyDir)) {
         const dailyFiles = readdirSync(dailyDir)
           .filter((f) => f.endsWith(".md"))

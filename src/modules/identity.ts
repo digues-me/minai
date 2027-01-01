@@ -68,7 +68,7 @@ export function isSymlinkPath(filePath: string): boolean {
   }
 }
 
-function readCappedFile(path: string, fallback: string, maxBytes = MAX_SECTION_BYTES): string {
+export function readCappedFile(path: string, fallback: string, maxBytes = MAX_SECTION_BYTES): string {
   if (!existsSync(path) || isSymlinkPath(path)) return fallback;
   const raw = readFileSync(path, "utf8").trim();
   if (!raw) return fallback;

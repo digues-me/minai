@@ -3,6 +3,15 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync
 import { join } from "node:path";
 import type { ToolPolicyMeta, ToolRisk } from "../tools.ts";
 
+export interface TopicSummary {
+  readonly slug: string;
+  readonly name: string;
+  readonly chatId: number;
+  readonly dir: string;
+  readonly model?: string;
+  readonly archived?: boolean;
+}
+
 export interface BotModuleRuntime {
   runRoutine(params: {
     routineId: string;
@@ -17,6 +26,9 @@ export interface BotModuleRuntime {
   sendDirectMessage?(chatId: number, text: string, source: string): Promise<boolean>;
   getDefaultChatId?(): Promise<number | undefined>;
   resolveChatIdForConversation?(conversationId: number): Promise<number | undefined>;
+  resolveTopicChatId?(ref: string): number | undefined;
+  getTopicByChatId?(chatId: number): TopicSummary | undefined;
+  getRecentNotifications?(chatId: number): Promise<ReadonlyArray<{ at: number; source: string; text: string }>>;
   resolveToolRisk?(toolName: string, args: Record<string, unknown>): ToolRisk;
   invokeReadTool?(
     toolName: string,
@@ -36,6 +48,16 @@ export interface BotModule {
   readonly policies: Readonly<Record<string, ToolPolicyMeta>>;
   start?(runtime: BotModuleRuntime): Promise<() => Promise<void>>;
   hasPendingT3Launch?(conversationId: number): boolean;
+  onIncomingChat?(info: {
+    readonly chatId: number;
+    readonly chatKind: "single" | "topic";
+    readonly chatName?: string;
+  }): Promise<void>;
+  isTopicChat?(chatId: number): boolean;
+  resolveTopicChatId?(ref: string): number | undefined;
+  getTopicByChatId?(chatId: number): TopicSummary | undefined;
+  modelForChat?(chatId: number): string | undefined;
+  setTopicModel?(chatId: number, modelSpec: string | undefined): boolean;
 }
 
 /**
@@ -48,6 +70,7 @@ export function ensureWorkspaceSeeded(templatesDir: string, workspaceDir: string
   mkdirSync(join(workspaceDir, "memory"), { recursive: true });
   mkdirSync(join(workspaceDir, "routines"), { recursive: true });
   mkdirSync(join(workspaceDir, "skills"), { recursive: true });
+  mkdirSync(join(workspaceDir, "topics"), { recursive: true });
 
   const seedFiles = ["SOUL.md", "STYLE.md", "MEMORY.md"] as const;
   for (const file of seedFiles) {
