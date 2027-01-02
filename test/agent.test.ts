@@ -1854,4 +1854,89 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
       env.cleanup();
     }
   });
+
+  it("nudges structured replies ending in an action question to open ask_user and delivers the pre-nudge summary above the card (and supports KEEP)", async () => {
+    const env = makeTempEnv();
+    try {
+      const faux = fauxProvider();
+      const model = faux.getModel();
+      const models = createModels();
+      models.setProvider(faux.provider);
+
+      faux.setResponses([
+        // Turn 1: model writes structured summary ending in a question WITHOUT calling ask_user -> onYield nudges -> model calls ask_user with no prose
+        fauxAssistantMessage(
+          "**💰 Liquiditat**\n- CaixaBank: 3.719,09 €\n\n**✅ Pendents**\n- Bon Preu: -35,97 €\n\nVols que aprovi aquest moviment?",
+        ),
+        fauxAssistantMessage(
+          [
+            fauxToolCall("ask_user", {
+              title: "Aprovar moviment",
+              prompt: "Vols aprovar Bon Preu (-35,97 €)?",
+              options: [
+                { id: "yes", label: "Sí, aprova-ho" },
+                { id: "no", label: "Ara no" },
+              ],
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("Fet"),
+        // Turn 2: model writes structured summary ending in a question -> onYield nudges -> model replies KEEP -> original summary delivered with 0 cards
+        fauxAssistantMessage(
+          "**📅 Agenda**\n- Reunió 10:00\n\n**📝 Notes**\n- Trucar al gestor\n\nEt quadra aquest horari?",
+        ),
+        fauxAssistantMessage("KEEP"),
+      ]);
+
+      const order: string[] = [];
+      const messenger = new FakeMessenger();
+      const origSendText = messenger.sendText.bind(messenger);
+      const origSendAskCard = messenger.sendAskCard.bind(messenger);
+      messenger.sendText = async (chatId, text) => {
+        order.push(`text:${text}`);
+        return origSendText(chatId, text);
+      };
+      messenger.sendAskCard = async (chatId, cardId, snapshot) => {
+        order.push(`card:${snapshot.prompt}`);
+        return origSendAskCard(chatId, cardId, snapshot);
+      };
+
+      const agent = await AskBotAgent.open({
+        sqlitePath: env.sqlitePath,
+        models,
+        model: { provider: model.provider, modelId: model.id },
+        messenger,
+        tools: [],
+        replyBubbleDelayMs: 0,
+      });
+
+      try {
+        // Turn 1: pre-nudge summary must be delivered before the card!
+        await agent.handleIncomingText(55, 1, "Revisa moviments");
+        await waitFor(() => messenger.cards.length === 1);
+        assert.equal(order[0], "text:**💰 Liquiditat**\n- CaixaBank: 3.719,09 €");
+        assert.equal(order[1], "text:**✅ Pendents**\n- Bon Preu: -35,97 €");
+        assert.equal(order[order.length - 1], "card:Vols aprovar Bon Preu (-35,97 €)?");
+
+        await agent.handleWebxdcUpdate(55, messenger.cards[0]!.msgId, 1, {
+          v: 1,
+          action: "answer",
+          options: ["yes"],
+        });
+        await waitFor(() => messenger.texts.some((t) => t.text === "Fet"));
+
+        // Turn 2: KEEP delivers original pre-nudge summary with 0 new cards!
+        const cardsBefore = messenger.cards.length;
+        await agent.handleIncomingText(55, 2, "Com tinc l'agenda?");
+        await waitFor(() => messenger.texts.some((t) => t.text.includes("Reunió 10:00")));
+        assert.equal(messenger.cards.length, cardsBefore);
+        assert.equal(messenger.texts.some((t) => t.text === "KEEP"), false);
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
 });

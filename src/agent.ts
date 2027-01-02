@@ -501,6 +501,12 @@ const AskUserBatchItemSchema = obj({
 
 const AskUserParams = obj({
   title: opt(str({ description: "Short card title (1-80 chars)" })),
+  summary: opt(
+    str({
+      description:
+        "Optional formatted summary/report to send as clean chat bubbles right above the card (great for reviews so you don't need to mix long prose with a tool call)",
+    }),
+  ),
   prompt: opt(str({ description: "Question for single-question card (omit when using questions[])" })),
   details: opt(str({ description: "Optional extra context for single-question card" })),
   selection: opt(union([lit("single"), lit("multiple")])),
@@ -663,6 +669,22 @@ function saveWorkspaceTmpOutput(
   } catch {
     return undefined;
   }
+}
+
+const SOFT_OFFER_QUESTION_RE =
+  /(?:anything else|something else|help (?:you )?with anything|res més|alguna cosa més|t'ajudo amb|algo más|necesitas algo|en què et puc ajudar|en qué te puedo ayudar)\s*\??$/i;
+
+export function endsWithActionQuestion(text: string): boolean {
+  const lines = text
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return false;
+  const last = lines[lines.length - 1]!.replace(/["')\]*`]+$/g, "").trim();
+  if (!last.endsWith("?")) return false;
+  if (SOFT_OFFER_QUESTION_RE.test(last)) return false;
+  return true;
 }
 
 export function isStructuredReport(text: string): boolean {
@@ -2040,7 +2062,30 @@ export class AskBotAgent {
             ? await conv.commit((tx) => tx.entry(AssistantEntry, task.input.answerEntryId), ctx)
             : undefined;
           const modelMsg = entry?.model?.[0];
-          const rawText = modelMsg?.role === "assistant" ? extractAssistantText(modelMsg) : "";
+          let rawText = modelMsg?.role === "assistant" ? extractAssistantText(modelMsg) : "";
+          if (rawText.trim() === "KEEP" && conv) {
+            try {
+              const view = await conv.context(ctx);
+              // Recover the pre-nudge assistant summary when onYield's card guard returned KEEP.
+              let skippedKeep = false;
+              for (let i = view.messages.length - 1; i >= 0; i--) {
+                const m = view.messages[i]!;
+                if (m.role === "assistant") {
+                  const candidate = extractAssistantText(m).trim();
+                  if (!skippedKeep && candidate === "KEEP") {
+                    skippedKeep = true;
+                    continue;
+                  }
+                  if (candidate.length > 0 && candidate !== "KEEP") {
+                    rawText = candidate;
+                    break;
+                  }
+                }
+              }
+            } catch {
+              // Fall back to rawText if history recovery fails.
+            }
+          }
 
           const isInteractiveChat =
             chatId !== undefined && state?.chats[String(chatId)] === runtime.conversationId;
@@ -2866,7 +2911,7 @@ export class AskBotAgent {
     const askUserTool = defineTool({
       name: "ask_user",
       description:
-        "Send a native tappable question card whenever a review, summary, or proposal ends with a concrete next action waiting for the user's decision (including yes/no confirmation on a proposed batch, or 2-8 concrete options / 2-4 question batches via questions[]). Any summary text you write in the same turn is delivered cleanly right above the card. Set allowFreeText: true unless closed. Keep option labels short; put detail in description. Do NOT use for purely informative replies, soft conversational offers ('want anything else?'), tools the user already asked you to run, or yes/no permission for tools that already open their own approval card.",
+        "Send a native tappable question card whenever a review, summary, or proposal ends with a concrete next action waiting for the user's decision (including yes/no confirmation on a proposed batch, or 2-8 concrete options / 2-4 question batches via questions[]). Pass the summary in `summary` (or write it in the same turn) and it will be delivered as clean bubbles right above the card. Set allowFreeText: true unless closed. Keep option labels short; put detail in description. Do NOT use for purely informative replies, soft conversational offers ('want anything else?'), or before calling a confirm-risk tool you are already executing in this same turn (proposing a write you are not executing yet DOES use ask_user).",
       parameters: AskUserParams,
       replay: "safe",
       execute: async (args: Static<typeof AskUserParams>, api, ctx) => {
@@ -2904,54 +2949,82 @@ export class AskBotAgent {
             const preFlushed = await api.memo<boolean>(`askbot.q.preflush.${cardId}`, ctx);
             if (!preFlushed) {
               try {
-                const conv = await getHarness().conversation(api.conversationId, ctx);
-                const view = conv ? await conv.context(ctx) : undefined;
-                if (view) {
-                  let preText = "";
-                  for (let i = view.messages.length - 1; i >= 0; i--) {
-                    const m = view.messages[i]!;
-                    if (m.role === "user") break;
-                    if (m.role === "assistant") {
-                      const hasAskCall =
-                        Array.isArray(m.content) &&
-                        m.content.some(
-                          (b) => b && typeof b === "object" && "type" in b && b.type === "toolCall" && "name" in b && b.name === "ask_user",
-                        );
-                      if (hasAskCall) {
-                        preText = extractAssistantText(m).trim();
+                let preText = typeof args.summary === "string" ? args.summary.trim() : "";
+                if (!preText) {
+                  const conv = await getHarness().conversation(api.conversationId, ctx);
+                  const view = conv ? await conv.context(ctx) : undefined;
+                  if (view) {
+                    let foundAskCall = false;
+                    for (let i = view.messages.length - 1; i >= 0; i--) {
+                      const m = view.messages[i]!;
+                      if (m.role === "user") {
+                        const userTxt =
+                          typeof m.content === "string"
+                            ? m.content
+                            : Array.isArray(m.content)
+                              ? m.content
+                                  .filter((b): b is { type: "text"; text: string } => Boolean(b && typeof b === "object" && "type" in b && b.type === "text" && "text" in b && typeof b.text === "string"))
+                                  .map((b) => b.text)
+                                  .join("\n")
+                              : "";
+                        // Walk past internal <harness> nudge messages to recover the pre-nudge summary.
+                        if (userTxt.trimStart().startsWith("<harness>")) continue;
                         break;
+                      }
+                      if (m.role === "assistant") {
+                        const hasAskCall =
+                          Array.isArray(m.content) &&
+                          m.content.some(
+                            (b) => b && typeof b === "object" && "type" in b && b.type === "toolCall" && "name" in b && b.name === "ask_user",
+                          );
+                        if (!foundAskCall && hasAskCall) {
+                          foundAskCall = true;
+                          const inlineText = extractAssistantText(m).trim();
+                          if (inlineText.length > 0) {
+                            preText = inlineText;
+                            break;
+                          }
+                          continue;
+                        }
+                        if (foundAskCall) {
+                          const priorText = extractAssistantText(m).trim();
+                          if (priorText.length > 0 && priorText !== "KEEP" && priorText !== "NO_REPLY") {
+                            preText = priorText;
+                            break;
+                          }
+                        }
                       }
                     }
                   }
-                  if (preText.length > 0 && preText !== "NO_REPLY") {
-                    const stripTrailingPeriod = stylePrefersNoTrailingPeriods(options.workspaceDir);
-                    const normalizedPre = normalizeChatTypography(
-                      trimVisibly(preText, Math.max(maxReplyChars, DEFAULT_MAX_REPORT_CHARS)),
-                      { stripTrailingPeriod },
-                    );
-                    const maxBubbles = isStructuredReport(normalizedPre) ? 8 : DEFAULT_MAX_REPLY_BUBBLES;
-                    const preBubbles = splitReplyParagraphs(normalizedPre, maxBubbles).map((b) =>
-                      normalizeChatTypography(b, { stripTrailingPeriod }),
-                    );
-                    for (const bubble of preBubbles) {
-                      await options.messenger.sendText(chatId, bubble);
-                    }
-                    const isInteractiveChat = state?.chats[String(chatId)] === api.conversationId;
-                    if (!isInteractiveChat && preBubbles.length > 0) {
-                      await getHarness().commit(async (tx) => {
-                        const doc = await tx.doc(BotStateDoc);
-                        if (!doc.recentNotificationsByChat) doc.recentNotificationsByChat = {};
-                        const key = String(chatId);
-                        const list = doc.recentNotificationsByChat[key] ?? [];
-                        list.push({
-                          at: api.now(),
-                          source: "routine",
-                          text: truncatePreservingTail(preBubbles.join("\n\n"), 2_400),
-                        });
-                        if (list.length > 5) list.splice(0, list.length - 5);
-                        doc.recentNotificationsByChat[key] = list;
-                      }, ctx);
-                    }
+                }
+                if (preText.length > 0 && preText !== "NO_REPLY") {
+                  const stripTrailingPeriod = stylePrefersNoTrailingPeriods(options.workspaceDir);
+                  const normalizedPre = normalizeChatTypography(
+                    trimVisibly(preText, Math.max(maxReplyChars, DEFAULT_MAX_REPORT_CHARS)),
+                    { stripTrailingPeriod },
+                  );
+                  const maxBubbles = isStructuredReport(normalizedPre) ? 8 : DEFAULT_MAX_REPLY_BUBBLES;
+                  const preBubbles = splitReplyParagraphs(normalizedPre, maxBubbles).map((b) =>
+                    normalizeChatTypography(b, { stripTrailingPeriod }),
+                  );
+                  for (const bubble of preBubbles) {
+                    await options.messenger.sendText(chatId, bubble);
+                  }
+                  const isInteractiveChat = state?.chats[String(chatId)] === api.conversationId;
+                  if (!isInteractiveChat && preBubbles.length > 0) {
+                    await getHarness().commit(async (tx) => {
+                      const doc = await tx.doc(BotStateDoc);
+                      if (!doc.recentNotificationsByChat) doc.recentNotificationsByChat = {};
+                      const key = String(chatId);
+                      const list = doc.recentNotificationsByChat[key] ?? [];
+                      list.push({
+                        at: api.now(),
+                        source: "routine",
+                        text: truncatePreservingTail(preBubbles.join("\n\n"), 2_400),
+                      });
+                      if (list.length > 5) list.splice(0, list.length - 5);
+                      doc.recentNotificationsByChat[key] = list;
+                    }, ctx);
                   }
                 }
               } catch {
@@ -4414,6 +4487,49 @@ export class AskBotAgent {
             const isMainInteractiveChat = Object.values(docForLimit?.chats ?? {}).includes(
               api.conversationId,
             );
+            const trimmedYield = text.trim();
+            if (
+              trimmedYield.length > 0 &&
+              trimmedYield !== "NO_REPLY" &&
+              trimmedYield !== "KEEP" &&
+              (!isMainInteractiveChat || isStructuredReport(trimmedYield)) &&
+              endsWithActionQuestion(trimmedYield)
+            ) {
+              const alreadyCardNudged = await api.memo<boolean>("askbot.cardNudged", ctx);
+              if (!alreadyCardNudged) {
+                let alreadyAskedInRun = false;
+                try {
+                  const conv = await getHarness().conversation(api.conversationId, ctx);
+                  const view = conv ? await conv.context(ctx) : undefined;
+                  if (view) {
+                    for (let i = view.messages.length - 1; i >= 0; i--) {
+                      const m = view.messages[i]!;
+                      if (m.role === "user") break;
+                      if (
+                        m.role === "assistant" &&
+                        Array.isArray(m.content) &&
+                        m.content.some(
+                          (b) => b && typeof b === "object" && "type" in b && b.type === "toolCall" && "name" in b && b.name === "ask_user",
+                        )
+                      ) {
+                        alreadyAskedInRun = true;
+                        break;
+                      }
+                    }
+                  }
+                } catch {
+                  // Best-effort check; proceed with nudge if uncertain.
+                }
+                if (!alreadyAskedInRun) {
+                  await api.memo("askbot.cardNudged", true, ctx);
+                  return {
+                    kind: "continue",
+                    continue:
+                      "<harness>Your reply ends with a question. If it asks the user to approve or choose a concrete action, call ask_user right now with 2-4 short tappable options (no need to repeat the summary; it will be sent right above the card automatically). If it is only an informational reply or soft offer that needs no card, reply with exact KEEP.</harness>",
+                  };
+                }
+              }
+            }
             const effectiveLimit =
               !isMainInteractiveChat || isStructuredReport(text)
                 ? Math.max(maxReplyChars, DEFAULT_MAX_REPORT_CHARS)
@@ -4426,7 +4542,7 @@ export class AskBotAgent {
             await api.memo("askbot.rewritten", true, ctx);
             return {
               kind: "continue",
-              continue: `<harness>Output exceeded ${effectiveLimit} characters for mobile chat. Rewrite concisely in under ${effectiveLimit} characters, direct and plain, no filler.</harness>`,
+              continue: `<harness>Output exceeded ${effectiveLimit} characters for mobile chat. Rewrite concisely in under ${effectiveLimit} characters, direct and plain, no filler (keep or add the ask_user call if proposing an action).</harness>`,
             };
           },
           afterRun: async (run) => {

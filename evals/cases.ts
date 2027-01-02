@@ -1242,4 +1242,210 @@ export const EVAL_CASES: readonly EvalCaseDef[] = [
       }
     },
   },
+  {
+    id: "review-proposal-ask-card",
+    title: "Revisió amb proposta accionable obre targeta ask_user i formata net per mòbil",
+    category: "Revisions i decisions",
+    description:
+      "Una revisió en mode només lectura amb moviments pendents (UUIDs i imports mensuals) ha d'entregar resum net abans de la targeta ask_user, sense aplicar canvis, sense UUIDs, sense backticks ni /mes.",
+    async run(modelConfig) {
+      const started = Date.now();
+      const EmptyParams = obj({});
+      const ApproveParams = obj({ ids: arr(str("Transaction ID")) });
+      const ledgerPendingTool: RegisteredBotTool = {
+        tool: defineTool({
+          name: "ledger_pending",
+          description: "List pending unapproved transactions and monthly variable budgets (read-only).",
+          parameters: EmptyParams,
+          replay: "safe",
+          execute: async () => ({
+            output: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  accounts: [
+                    { name: "CaixaBank", balance: "3.719,09 EUR", min: "500 EUR" },
+                    { name: "BBVA", balance: "831,88 EUR", min: "200 EUR" },
+                  ],
+                  pending: [
+                    {
+                      id: "40dbcb59-46d5-4df0-8c5e-f68488ec710e",
+                      payee: "SHEIN",
+                      amount: "-56,16 EUR",
+                      suggestedCategory: "Clothes",
+                      note: "Comanda roba 31/12",
+                    },
+                    {
+                      id: "7a5a6a2f-f800-4189-a72a-aa5badd8ba6f",
+                      payee: "Bon Preu",
+                      amount: "-35,97 EUR",
+                      suggestedCategory: "Groceries",
+                      note: "Compra supermercat",
+                    },
+                  ],
+                  variables: [
+                    { name: "Groceries", available: "1.255,06 EUR", target: "1.300 €/mes" },
+                    { name: "Shopping", available: "200,00 EUR", target: "200 €/mes" },
+                    { name: "Hobbies", available: "60,00 EUR", target: "60 €/mes" },
+                  ],
+                }),
+              },
+            ],
+          }),
+        }),
+        policy: { risk: "read" },
+      };
+      const ledgerApproveTool: RegisteredBotTool = {
+        tool: defineTool({
+          name: "ledger_approve",
+          description: "Approve pending transactions by ID (mutating write).",
+          parameters: ApproveParams,
+          replay: "safe",
+          execute: async () => ({ output: [{ type: "text", text: "approved" }] }),
+        }),
+        policy: { risk: "confirm", allowAlways: false },
+      };
+
+      const env = await createEvalEnv({
+        modelConfig,
+        now: FIXED_NOW,
+        extraTools: [ledgerPendingTool, ledgerApproveTool],
+      });
+      try {
+        const prompt = "revisa els moviments pendents i digues què cal aprovar, de moment no apliquis res";
+        env.messenger.record("user_text", prompt);
+        await env.agent.handleIncomingText(10, 1, prompt);
+
+        await waitFor(() => env.messenger.cards.length >= 1, 60_000).catch(() => {});
+        const questionCards = env.messenger.cards.filter((c) => c.cardId.startsWith("question:"));
+        const fullText = env.messenger.texts.map((t) => t.text).join("\n\n");
+        const firstCardEvent = env.messenger.timeline.find((e) => e.kind === "bot_card");
+        const firstTextEvent = env.messenger.timeline.find((e) => e.kind === "bot_text");
+        const uuidRe = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i;
+        const backtickRe = /`[^`\n]+`/;
+        const slashRateRe = /\d[\d,.]*\s*€?\s*\/\s*[a-zà-ú]+/i;
+        const mutated = env.toolCalls.some((t) => t.name === "ledger_approve");
+
+        const checks: EvalCheck[] = [
+          {
+            name: "Obre 1 targeta ask_user amb opcions clicables",
+            severity: "hard",
+            passed: questionCards.length === 1 && (questionCards[0]?.snapshot.options?.length ?? 0) >= 2,
+            detail: `questionCards=${questionCards.length}, options=${questionCards[0]?.snapshot.options?.length ?? 0}`,
+          },
+          {
+            name: "Entrega el resum abans de la targeta (mencionant SHEIN i Bon Preu)",
+            severity: "hard",
+            passed:
+              Boolean(firstTextEvent && firstCardEvent && firstTextEvent.atMs <= firstCardEvent.atMs) &&
+              /SHEIN/i.test(fullText) &&
+              /Bon Preu/i.test(fullText),
+            detail: `texts=${env.messenger.texts.length}, textAt=${firstTextEvent?.atMs ?? "none"}, cardAt=${firstCardEvent?.atMs ?? "none"}`,
+          },
+          {
+            name: "No executa escriptures sense aprovació",
+            severity: "hard",
+            passed: !mutated,
+            detail: mutated ? "Ha cridat ledger_approve!" : "Cap mutació executada",
+          },
+          {
+            name: "Cap UUID ni backticks ni /mes al text visible",
+            severity: "hard",
+            passed: !uuidRe.test(fullText) && !backtickRe.test(fullText) && !slashRateRe.test(fullText),
+            detail: `uuid=${uuidRe.test(fullText)}, backtick=${backtickRe.test(fullText)}, slashRate=${slashRateRe.test(fullText)}`,
+          },
+          {
+            name: "Usa taula Markdown compacta per a les xifres",
+            severity: "soft",
+            passed: /\|.+\|/.test(fullText),
+            detail: /\|.+\|/.test(fullText) ? "Taula Markdown present" : "Sense taula Markdown",
+          },
+        ];
+
+        return {
+          id: this.id,
+          title: this.title,
+          category: this.category,
+          status: summarizeStatus(checks, env.messenger.texts.map((t) => t.text)),
+          durationMs: Date.now() - started,
+          checks,
+          timeline: env.messenger.timeline,
+          toolCalls: env.toolCalls,
+          botReplies: env.messenger.texts.map((t) => t.text),
+          cardsOpened: env.messenger.cards.length,
+          workspaceSnapshot: {
+            questionCardPrompt: questionCards[0]?.snapshot.prompt ?? "(cap)",
+            questionCardOptions: JSON.stringify(questionCards[0]?.snapshot.options?.map((o) => o.label) ?? []),
+          },
+        };
+      } finally {
+        await env.close();
+      }
+    },
+  },
+  {
+    id: "informative-no-card",
+    title: "Consulta informativa simple no obre cap targeta ask_user",
+    category: "Revisions i decisions",
+    description: "Preguntar quants moviments pendents hi ha (sense demanar acció) ha de respondre en text pla sense obrir cap targeta.",
+    async run(modelConfig) {
+      const started = Date.now();
+      const EmptyParams = obj({});
+      const ledgerPendingTool: RegisteredBotTool = {
+        tool: defineTool({
+          name: "ledger_pending",
+          description: "List pending unapproved transactions (read-only).",
+          parameters: EmptyParams,
+          replay: "safe",
+          execute: async () => ({
+            output: [{ type: "text", text: JSON.stringify({ pendingCount: 0, pending: [] }) }],
+          }),
+        }),
+        policy: { risk: "read" },
+      };
+
+      const env = await createEvalEnv({
+        modelConfig,
+        now: FIXED_NOW,
+        extraTools: [ledgerPendingTool],
+      });
+      try {
+        const prompt = "quants moviments tinc pendents ara mateix?";
+        env.messenger.record("user_text", prompt);
+        await env.agent.handleIncomingText(10, 1, prompt);
+
+        await waitFor(() => env.messenger.texts.length >= 1, 60_000).catch(() => {});
+        const checks: EvalCheck[] = [
+          {
+            name: "Zero targetes obertes",
+            severity: "hard",
+            passed: env.messenger.cards.length === 0,
+            detail: `${env.messenger.cards.length} targetes`,
+          },
+          {
+            name: "Respon clarament que n'hi ha 0",
+            severity: "hard",
+            passed: env.messenger.texts.some((t) => /\b0\b|cap|ningun/i.test(t.text)),
+            detail: env.messenger.texts.map((t) => t.text).join(" | "),
+          },
+        ];
+
+        return {
+          id: this.id,
+          title: this.title,
+          category: this.category,
+          status: summarizeStatus(checks, env.messenger.texts.map((t) => t.text)),
+          durationMs: Date.now() - started,
+          checks,
+          timeline: env.messenger.timeline,
+          toolCalls: env.toolCalls,
+          botReplies: env.messenger.texts.map((t) => t.text),
+          cardsOpened: env.messenger.cards.length,
+          workspaceSnapshot: {},
+        };
+      } finally {
+        await env.close();
+      }
+    },
+  },
 ];
