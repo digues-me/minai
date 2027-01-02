@@ -613,7 +613,7 @@ def _fill_group(name: str, path: dict[str, object], rgb: tuple[float, float, flo
     }
 
 
-def build_lottie_state(shape: str, color: str, state: str, loop: bool) -> dict[str, object]:
+def build_lottie_state(shape: str, color: str, state: str, loop: bool, accent_color: str = GOAT_HORN_HEX) -> dict[str, object]:
     """Build a 60 fps ThorVG-compatible Lottie animation matching render_avatar()."""
     fps = 60
     total_frames = 128  # 32 semantic beats * 4 frames/beat = 2.13s @ 60 fps; ip=0, op=128 seamless loop
@@ -623,7 +623,7 @@ def build_lottie_state(shape: str, color: str, state: str, loop: bool) -> dict[s
     base_rgb = hex_to_rgb(color)
     black_rgb = hex_to_rgb("#161920")
     white_rgb = (1.0, 1.0, 1.0)
-    horn_rgb = hex_to_rgb(GOAT_HORN_HEX)
+    horn_rgb = hex_to_rgb(accent_color)
 
     shape_cfg = {
         "wolf": (64.8, 16.0, 1.3),
@@ -961,7 +961,7 @@ def build_lottie_state(shape: str, color: str, state: str, loop: bool) -> dict[s
 # ---------------------------------------------------------------------------
 
 
-def render_avatar(shape: str, color: str, s: str, f: float, size: int) -> Image.Image:
+def render_avatar(shape: str, color: str, s: str, f: float, size: int, accent_color: str = GOAT_HORN_HEX) -> Image.Image:
     x, y, r, q, u, v, l, h, b, w, joy, sad, e, g = pose(s, f)
     N = max(576, size * 3)
     im = Image.new("RGBA", (N, N))
@@ -1018,8 +1018,8 @@ def render_avatar(shape: str, color: str, s: str, f: float, size: int) -> Image.
             for pts, col in ((outer, color), (inner, black)):
                 poly((rotate(np.array(pts) - pivot, angle) + pivot) * scale, col)
         for _sign, horn in _GOAT_HORNS:
-            poly(np.array(horn) * scale, GOAT_HORN_HEX)
-        poly(np.array(_GOAT_BEARD) * scale, GOAT_HORN_HEX)
+            poly(np.array(horn) * scale, accent_color)
+        poly(np.array(_GOAT_BEARD) * scale, accent_color)
         poly(np.array(_GOAT_HEAD) * scale, color)
         poly(np.array(_GOAT_NOSE) * scale + [u * 0.55, v * 0.48], black)
     else:
@@ -1064,6 +1064,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Generate a validated 60 fps flat-geometric bot-avatar v1 pack")
     parser.add_argument("--shape", choices=SHAPES, default="wolf")
     parser.add_argument("--color", help="Base hex color (e.g. '#7C8492', '#6B7B8C', '#E85D35', '#1D6BFF')")
+    parser.add_argument("--accent-color", default=GOAT_HORN_HEX, help="Optional accent hex color (e.g. goat horns/beard)")
     parser.add_argument("--flat-bg", default="#14171C", help="Backdrop hex for flat.png selfavatar")
     parser.add_argument(
         "--mode",
@@ -1095,7 +1096,7 @@ def main() -> int:
     else:
         rev = (existing_rev + 1) if existing_rev is not None else 1
 
-    poster = render_avatar(args.shape, color, "idle", 0, 512)
+    poster = render_avatar(args.shape, color, "idle", 0, 512, accent_color=args.accent_color)
     flat = Image.new("RGB", poster.size, args.flat_bg)
     put(flat, poster, 256, 256)
 
@@ -1127,7 +1128,7 @@ def main() -> int:
             if args.mode == "lottie":
                 for idx, st in enumerate(STATES):
                     loop = idx < 4
-                    lottie_obj = build_lottie_state(args.shape, color, st, loop=loop)
+                    lottie_obj = build_lottie_state(args.shape, color, st, loop=loop, accent_color=args.accent_color)
                     raw = json.dumps(lottie_obj, separators=(",", ":")).encode("utf-8")
                     tgs_bytes = gzip.compress(raw, compresslevel=9)
                     if len(tgs_bytes) > MAX_STATE_BYTES:
@@ -1135,14 +1136,17 @@ def main() -> int:
                     manifest["states"][st] = {"file": f"{st}.tgs", "loop": loop}
                     z.writestr(f"{st}.tgs", tgs_bytes)
             else:
-                neutral_144 = render_avatar(args.shape, color, "idle", 0, 144).tobytes()
+                neutral_144 = render_avatar(args.shape, color, "idle", 0, 144, accent_color=args.accent_color).tobytes()
                 n_frames = 32
                 for idx, st in enumerate(STATES):
                     loop = idx < 4
                     # Looping states use t = j / n_frames (no duplicate neutral frame pause on wrap).
                     # One-shot states use t = j / (n_frames - 1) so the resting frame lands on exact neutral.
                     denom = n_frames if loop else (n_frames - 1)
-                    frames = [render_avatar(args.shape, color, st, 32.0 * (j / denom), 144) for j in range(n_frames)]
+                    frames = [
+                        render_avatar(args.shape, color, st, 32.0 * (j / denom), 144, accent_color=args.accent_color)
+                        for j in range(n_frames)
+                    ]
                     assert frames[0].tobytes() == neutral_144, f"non-neutral start in {st}"
                     if not loop:
                         assert frames[-1].tobytes() == neutral_144, f"non-neutral end in one-shot {st}"
@@ -1176,14 +1180,19 @@ def main() -> int:
         sheet = Image.new("RGB", (780, 420), "#14171C")
         for i, bg in enumerate(("#FFFFFF", "#14171C", "#000000")):
             panel = Image.new("RGB", (260, 260), bg)
-            put(panel, render_avatar(args.shape, color, "idle", 0, 176), 130, 108)
-            put(panel, render_avatar(args.shape, color, "idle", 0, 144).resize((44, 44), Image.Resampling.LANCZOS), 130, 224)
+            put(panel, render_avatar(args.shape, color, "idle", 0, 176, accent_color=args.accent_color), 130, 108)
+            put(
+                panel,
+                render_avatar(args.shape, color, "idle", 0, 144, accent_color=args.accent_color).resize((44, 44), Image.Resampling.LANCZOS),
+                130,
+                224,
+            )
             sheet.paste(panel, (260 * i, 0))
         peaks = [("idle", 8), ("thinking", 14), ("working", 11), ("waiting_for_user", 15), ("done", 13), ("error", 12)]
         draw = ImageDraw.Draw(sheet)
         for i, (st, fr) in enumerate(peaks):
             cx = 65 + i * 130
-            put(sheet, render_avatar(args.shape, color, st, fr, 112), cx, 336)
+            put(sheet, render_avatar(args.shape, color, st, fr, 112, accent_color=args.accent_color), cx, 336)
             draw.text((cx - 32, 398), st[:12], fill="#A0AAB8")
         sheet.save(args.preview, "PNG", optimize=True)
 
