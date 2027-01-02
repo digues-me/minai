@@ -2752,6 +2752,14 @@ export class AskBotAgent {
 
           const state = await getHarness().snapshot(BotStateDoc, ctx);
           if (!state?.cards[cardId]) {
+            const owningBgTaskForAsk = Object.values(state?.tasksById ?? {}).find(
+              (t) => t.childConversationId === api.conversationId && !TERMINAL_TASK_STATES.has(t.state),
+            );
+            if (owningBgTaskForAsk) {
+              // Mark the background task done as soon as its result/decision card lands so the user never sees
+              // a stale "1 task running" indicator or has to stop it manually while reading or dismissing the card.
+              await finalizeTaskCard(owningBgTaskForAsk.taskId, "done", "Fet", ctx);
+            }
             const preFlushed = await api.memo<boolean>(`askbot.q.preflush.${cardId}`, ctx);
             if (!preFlushed) {
               try {
