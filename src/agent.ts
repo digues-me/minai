@@ -3091,7 +3091,17 @@ export class AskBotAgent {
             cardId,
             { state: "answered", answers: normalizedAnswers },
             ctx,
+            { clearPresence: false },
           );
+          const resumeChatId = await resolveChatIdForConversation(api.conversationId, ctx);
+          if (resumeChatId !== undefined) {
+            void options.messenger.sendPresence?.(
+              resumeChatId,
+              "working",
+              getSystemMessages(resolveChatLocale(resumeChatId)).presenceWorking,
+              15_000,
+            );
+          }
           return {
             output: [{ type: "text", text: JSON.stringify({ answers: normalizedAnswers }) }],
           };
@@ -3105,7 +3115,17 @@ export class AskBotAgent {
             text: signalState.value.text,
           },
           ctx,
+          { clearPresence: false },
         );
+        const resumeChatId = await resolveChatIdForConversation(api.conversationId, ctx);
+        if (resumeChatId !== undefined) {
+          void options.messenger.sendPresence?.(
+            resumeChatId,
+            "working",
+            getSystemMessages(resolveChatLocale(resumeChatId)).presenceWorking,
+            15_000,
+          );
+        }
 
         return {
           output: [
@@ -4992,6 +5012,12 @@ export class AskBotAgent {
                             msgIdForTick,
                             tick,
                           );
+                          void options.messenger.sendPresence?.(
+                            activeChatId,
+                            "working",
+                            phrases[0],
+                            15_000,
+                          );
                           narratorLastTickSentAtByTask.set(bgTask.taskId, nowFn());
                         }
                       })
@@ -5000,6 +5026,14 @@ export class AskBotAgent {
                         narratorInFlight.delete(bgTask.taskId);
                       });
                   }
+                  const kind = call.name.includes("search") ? "searching" : "working";
+                  const pMsgs = getSystemMessages(resolveChatLocale(activeChatId));
+                  void options.messenger.sendPresence?.(
+                    activeChatId,
+                    kind,
+                    kind === "searching" ? pMsgs.presenceSearching : pMsgs.presenceWorking,
+                    12_000,
+                  );
                 } else if (isMainInteractiveChat) {
                   const kind = call.name.includes("search") ? "searching" : "working";
                   const pMsgs = getSystemMessages(resolveChatLocale(activeChatId));
