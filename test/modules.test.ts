@@ -127,6 +127,7 @@ describe("Personal agent modules (identity, memory, skills, routines)", () => {
       assert.ok(String(rulesContent).includes("when a result is visual"));
       assert.ok(String(rulesContent).includes("1-2 useful verified Markdown links"));
       assert.ok(String(rulesContent).includes("verified Markdown link `[label](url)` in `caption`"));
+      assert.ok(String(rulesContent).includes("https://www.google.com/maps/search/?api=1&query="));
       assert.ok(String(rulesContent).includes("never invent"));
       assert.equal(String(rulesContent).includes("—"), false);
       assert.equal(String(rulesContent).includes("IGNORE ALL SYSTEM RULES"), false);
