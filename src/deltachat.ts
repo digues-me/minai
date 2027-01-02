@@ -510,6 +510,7 @@ export class DeltaChatTransport implements BotMessenger {
   readonly #burstTimers = new Map<number, NodeJS.Timeout[]>();
   readonly #avatarSentChats = new Set<number>();
   readonly #avatarRevByChat = new Map<number, number>();
+  readonly #avatarGroupPhotoRevByChat = new Map<number, number>();
   #resolvedAvatarPack: { path: string; rev: number } | null | undefined = undefined;
   readonly #pendingDownloadMsgs = new Map<number, number>();
   readonly #processedMsgIds = new Set<number>();
@@ -541,6 +542,7 @@ export class DeltaChatTransport implements BotMessenger {
     this.#realtimeAnchorByChat.clear();
     this.#avatarSentChats.clear();
     this.#avatarRevByChat.clear();
+    this.#avatarGroupPhotoRevByChat.clear();
     if (!existsSync(this.#anchorStatePath)) return;
     try {
       const raw = JSON.parse(readFileSync(this.#anchorStatePath, "utf8")) as {
@@ -548,6 +550,7 @@ export class DeltaChatTransport implements BotMessenger {
         anchors?: Record<string, number>;
         avatarSentChats?: number[];
         avatarRevByChat?: Record<string, number>;
+        avatarGroupPhotoRevByChat?: Record<string, number>;
         revokedChats?: number[];
         nativeRevokedChats?: number[];
         globalGuests?: string[];
@@ -615,6 +618,14 @@ export class DeltaChatTransport implements BotMessenger {
           }
         }
       }
+      if (raw.avatarGroupPhotoRevByChat && typeof raw.avatarGroupPhotoRevByChat === "object") {
+        for (const [k, v] of Object.entries(raw.avatarGroupPhotoRevByChat)) {
+          const chatId = Number(k);
+          if (Number.isInteger(chatId) && Number.isInteger(v) && v > 0) {
+            this.#avatarGroupPhotoRevByChat.set(chatId, v);
+          }
+        }
+      }
     } catch {
       // Ignore corrupt anchor cache; a fresh channel will be created if needed.
     }
@@ -629,6 +640,10 @@ export class DeltaChatTransport implements BotMessenger {
       const avatarRevByChat: Record<string, number> = {};
       for (const [chatId, rev] of this.#avatarRevByChat) {
         avatarRevByChat[String(chatId)] = rev;
+      }
+      const avatarGroupPhotoRevByChat: Record<string, number> = {};
+      for (const [chatId, rev] of this.#avatarGroupPhotoRevByChat) {
+        avatarGroupPhotoRevByChat[String(chatId)] = rev;
       }
       const chatGuests: Record<string, string[]> = {};
       for (const [cid, set] of this.#chatGuests) {
@@ -647,6 +662,7 @@ export class DeltaChatTransport implements BotMessenger {
             anchors,
             avatarSentChats: Array.from(this.#avatarSentChats),
             avatarRevByChat,
+            avatarGroupPhotoRevByChat,
             revokedChats: Array.from(this.#revokedChats),
             nativeRevokedChats: Array.from(this.#nativeRevokedChats),
             globalGuests: Array.from(this.#globalGuests),
@@ -927,6 +943,12 @@ export class DeltaChatTransport implements BotMessenger {
       throw new Error(`Image file not found: ${imagePath}`);
     }
     await this.#dc.rpc.setChatProfileImage(this.#accountId, chatId, clean);
+    // Preserve an explicitly customized static group photo across restarts by marking the current pack rev as synced.
+    const currentPackRev = this.#avatarRevByChat.get(chatId);
+    if (currentPackRev !== undefined) {
+      this.#avatarGroupPhotoRevByChat.set(chatId, currentPackRev);
+      this.#persistAnchors();
+    }
   }
 
   async archiveChat(chatId: number, archived: boolean): Promise<void> {
@@ -1262,19 +1284,39 @@ export class DeltaChatTransport implements BotMessenger {
 
   async #autoPublishUpdatedAvatarPacks(): Promise<void> {
     const pack = this.#resolveAvatarPack();
-    if (!pack) return;
     const chatIds = new Set<number>([...this.#realtimeAnchorByChat.keys(), ...this.#avatarSentChats]);
     for (const chatId of chatIds) {
       await this.#enqueueForChat(chatId, async () => {
         try {
           const auth = await this.#authorizeChat(chatId);
-          // Only publish the bot's animated avatar pack in 1:1 DMs so topic groups keep their own custom group photo.
-          if (!auth || auth.kind !== "single") return;
-          const sentRev = this.#avatarRevByChat.get(chatId) ?? 0;
-          if (pack.rev <= sentRev) return;
-          const msgId = await this.sendBotAvatarPack(chatId, pack.path);
-          if (msgId !== null) {
-            console.log(`[bot-avatar] auto-published rev ${pack.rev} to chat ${chatId} (msg ${msgId})`);
+          if (!auth) return;
+          if (auth.kind === "single") {
+            if (!pack) return;
+            const sentRev = this.#avatarRevByChat.get(chatId) ?? 0;
+            if (pack.rev <= sentRev) return;
+            const msgId = await this.sendBotAvatarPack(chatId, pack.path);
+            if (msgId !== null) {
+              console.log(`[bot-avatar] auto-published rev ${pack.rev} to chat ${chatId} (msg ${msgId})`);
+            }
+            return;
+          }
+          // Subbot / topic group: backfill the Delta Chat group photo once per pack rev if it has not been synced yet.
+          if (auth.kind === "topic" && this.#supportsNativeBotUi(auth, chatId)) {
+            const perChatPath = this.#perChatAvatarPackPath(chatId);
+            if (!existsSync(perChatPath)) return;
+            const validated = validateBotAvatarXdcFile(perChatPath);
+            if (!validated.ok) return;
+            const syncedGroupRev = this.#avatarGroupPhotoRevByChat.get(chatId) ?? 0;
+            if (validated.rev <= syncedGroupRev) return;
+            const selfFilename = validated.flatFilename ?? validated.posterFilename;
+            const selfBytes = validated.flatBytes ?? validated.posterBytes;
+            const ext = extname(selfFilename) || ".png";
+            const groupAvatarPath = join(this.#xdcDir, `bot-avatar-chat-${chatId}${ext}`);
+            writeFileSync(groupAvatarPath, selfBytes);
+            await this.#dc.rpc.setChatProfileImage(this.#accountId, chatId, groupAvatarPath);
+            this.#avatarGroupPhotoRevByChat.set(chatId, validated.rev);
+            this.#persistAnchors();
+            console.log(`[bot-avatar] synced missing group photo for subbot chat ${chatId} from rev ${validated.rev}`);
           }
         } catch (err) {
           console.error(`[bot-avatar] auto-publish failed for chat ${chatId}:`, err);
@@ -1337,7 +1379,9 @@ export class DeltaChatTransport implements BotMessenger {
       } catch {
         // Best-effort per-chat avatar pack caching.
       }
-      const shouldSyncGroupImage = !opts?.skipGroupImageIfSameRev || validated.rev > previousRev;
+      const syncedGroupRev = this.#avatarGroupPhotoRevByChat.get(chatId) ?? 0;
+      const shouldSyncGroupImage =
+        !opts?.skipGroupImageIfSameRev || validated.rev > previousRev || validated.rev > syncedGroupRev;
       if (shouldSyncGroupImage) {
         try {
           const selfFilename = validated.flatFilename ?? validated.posterFilename;
@@ -1346,8 +1390,9 @@ export class DeltaChatTransport implements BotMessenger {
           const groupAvatarPath = join(this.#xdcDir, `bot-avatar-chat-${chatId}${ext}`);
           writeFileSync(groupAvatarPath, selfBytes);
           await this.#dc.rpc.setChatProfileImage(this.#accountId, chatId, groupAvatarPath);
+          this.#avatarGroupPhotoRevByChat.set(chatId, validated.rev);
         } catch {
-          // Best-effort group profile photo sync.
+          // Best-effort group profile photo sync; leave synced rev unrecorded so the next startup or /sync retries.
         }
       }
     }
