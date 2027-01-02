@@ -126,6 +126,7 @@ import {
   expandImagesInMessages,
   formatBytes,
   formatDurationMs,
+  pruneInboxDir,
   stageIncomingFile,
 } from "./media.ts";
 import { parseVoiceReplyMode, type SpeechClient, type VoiceReplyMode } from "./speech.ts";
@@ -625,11 +626,44 @@ export function sleepWithContext(ms: number, ctx: Context): Promise<void> {
 
 const LIST_ITEM_RE = /^[ \t]*(?:[-*+•]|\d+[.)])[ \t]+/;
 const HEADING_LINE_RE = /^[ \t]{0,3}#{1,6}[ \t]+\S/;
-const BOLD_SECTION_RE = /^[ \t]*\*\*[^*\n]{1,80}\*\*:?[ \t]*$/;
+const BOLD_SECTION_RE = /^[ \t]*(?:\d+[.)][ \t]+)?\*\*[^*\n]{1,80}\*\*:?[ \t]*$/;
 const LABEL_HEADER_RE = /^[ \t]*[^:\n]{2,48}:[ \t]*$/;
 const INDENTED_CODE_RE = /^(?: {4}|\t)/;
 const DEFAULT_MAX_REPORT_CHARS = 4_000;
 const MAX_HTTP_INLINE_CHARS = 48_000;
+const MAX_BASH_SECRET_INLINE_CHARS = 32_000;
+
+function formatTextForPagedFile(text: string): string {
+  const trimmed = text.trimStart();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      return JSON.stringify(JSON.parse(text), null, 2);
+    } catch {
+      // Not valid JSON; keep raw text as-is.
+    }
+  }
+  return text;
+}
+
+function saveWorkspaceTmpOutput(
+  workspaceDir: string | undefined,
+  prefix: string,
+  text: string,
+): string | undefined {
+  if (!workspaceDir) return undefined;
+  try {
+    const tmpDir = resolve(workspaceDir, ".tmp");
+    mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
+    pruneInboxDir(tmpDir);
+    const formatted = formatTextForPagedFile(text);
+    const digest = createHash("sha256").update(formatted).digest("hex").slice(0, 10);
+    const absPath = join(tmpDir, `${prefix}-${Date.now()}-${digest}.txt`);
+    writeFileSync(absPath, formatted, { encoding: "utf8", mode: 0o600 });
+    return absPath;
+  } catch {
+    return undefined;
+  }
+}
 
 export function isStructuredReport(text: string): boolean {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
@@ -637,12 +671,12 @@ export function isStructuredReport(text: string): boolean {
   let listItems = 0;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    if (LIST_ITEM_RE.test(line)) {
-      listItems += 1;
-      continue;
-    }
     if (HEADING_LINE_RE.test(line) || BOLD_SECTION_RE.test(line)) {
       sectionHeaders += 1;
+      continue;
+    }
+    if (LIST_ITEM_RE.test(line)) {
+      listItems += 1;
       continue;
     }
     if (LABEL_HEADER_RE.test(line)) {
@@ -1977,7 +2011,11 @@ export class AskBotAgent {
                       doc.tasksById![bgTaskForConv.taskId] = { ...rec, resultSummary: summary };
                     }
                   } else {
-                    list.push({ at: nowFn(), source: "routine", text: finalText.slice(0, 600) });
+                    list.push({
+                      at: nowFn(),
+                      source: "routine",
+                      text: truncatePreservingTail(finalText, 2_400),
+                    });
                   }
                   if (list.length > 5) list.splice(0, list.length - 5);
                   doc.recentNotificationsByChat[key] = list;
@@ -3415,18 +3453,9 @@ export class AskBotAgent {
             const scrubbed = secretManager.scrubText(rawText);
             const truncated = scrubbed.length > MAX_HTTP_INLINE_CHARS;
             const safeBody = truncated ? scrubbed.slice(0, MAX_HTTP_INLINE_CHARS) : scrubbed;
-            let savedPath: string | undefined;
-            if (truncated && options.workspaceDir) {
-              try {
-                const tmpDir = join(options.workspaceDir, ".tmp");
-                mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
-                const digest = createHash("sha256").update(scrubbed).digest("hex").slice(0, 10);
-                savedPath = join(tmpDir, `http-${Date.now()}-${digest}.txt`);
-                writeFileSync(savedPath, scrubbed, { encoding: "utf8", mode: 0o600 });
-              } catch {
-                savedPath = undefined;
-              }
-            }
+            const savedPath = truncated
+              ? saveWorkspaceTmpOutput(options.workspaceDir, "http", scrubbed)
+              : undefined;
             return {
               output: [
                 {
@@ -3582,10 +3611,21 @@ export class AskBotAgent {
             }
           });
 
-          const scrubbedOut = secretManager.scrubText(result.stdout.slice(0, 16_000));
-          const scrubbedErr = secretManager.scrubText(result.stderr.slice(0, 8_000));
+          const fullScrubbedOut = secretManager.scrubText(result.stdout);
+          const fullScrubbedErr = secretManager.scrubText(result.stderr);
+          const outTruncated = fullScrubbedOut.length > MAX_BASH_SECRET_INLINE_CHARS;
+          const scrubbedOut = outTruncated
+            ? fullScrubbedOut.slice(0, MAX_BASH_SECRET_INLINE_CHARS)
+            : fullScrubbedOut;
+          const scrubbedErr = fullScrubbedErr.slice(0, 8_000);
+          const savedOutPath = outTruncated
+            ? saveWorkspaceTmpOutput(options.workspaceDir, "bash", fullScrubbedOut)
+            : undefined;
           const combined = [
             `exit=${result.code ?? -1}`,
+            outTruncated
+              ? `[stdout truncated: showing ${scrubbedOut.length} of ${fullScrubbedOut.length} chars${savedOutPath ? `; full output saved to ${savedOutPath}` : ""}]`
+              : "",
             scrubbedOut ? `stdout:\n${scrubbedOut}` : "",
             scrubbedErr ? `stderr:\n${scrubbedErr}` : "",
           ]
@@ -5083,9 +5123,7 @@ export class AskBotAgent {
     source: string,
     context: Context = BACKGROUND_CONTEXT,
   ): Promise<boolean> {
-    const effectiveLimit = isStructuredReport(text)
-      ? Math.max(this.#maxReplyChars, DEFAULT_MAX_REPORT_CHARS)
-      : this.#maxReplyChars;
+    const effectiveLimit = Math.max(this.#maxReplyChars, DEFAULT_MAX_REPORT_CHARS);
     const finalText = trimVisibly(text, effectiveLimit);
     const bubbles = splitReplyParagraphs(finalText);
     for (let i = 0; i < bubbles.length; i++) {
@@ -5099,7 +5137,7 @@ export class AskBotAgent {
       if (!doc.recentNotificationsByChat) doc.recentNotificationsByChat = {};
       const key = String(chatId);
       const list = doc.recentNotificationsByChat[key] ?? [];
-      list.push({ at: this.#now(), source, text: finalText.slice(0, 300) });
+      list.push({ at: this.#now(), source, text: truncatePreservingTail(finalText, 1_400) });
       if (list.length > 5) list.splice(0, list.length - 5);
       doc.recentNotificationsByChat[key] = list;
     }, context);

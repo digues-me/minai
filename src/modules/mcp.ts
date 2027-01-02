@@ -17,7 +17,7 @@ import {
 import { arr, bool, lit, map, num, obj, opt, str, union, unknown, type Static } from "@earendil-works/pi-schema";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { SecretManager } from "../secrets.ts";
 import { MAX_APPROVAL_KEY_LEN } from "../approvals.ts";
 import { formatApprovalArgs } from "../ask.ts";
@@ -1223,12 +1223,28 @@ function stageMcpImageOutputs(
         );
         const saveOversizedOutput = workspaceDir
           ? async (data: string | Uint8Array, extension: string): Promise<string> => {
-              const tmpDir = join(workspaceDir, ".tmp");
+              const tmpDir = resolve(workspaceDir, ".tmp");
               mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
+              pruneInboxDir(tmpDir);
               const safeTool = args.tool.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40) || "tool";
               const safeExt = extension.startsWith(".") ? extension.slice(0, 12) : `.${extension.slice(0, 12)}`;
-              const filePath = join(tmpDir, `mcp-${safeTool}-${Date.now()}${safeExt}`);
-              writeFileSync(filePath, data, { mode: 0o600 });
+              const suffix = randomBytes(4).toString("hex");
+              const filePath = join(tmpDir, `mcp-${safeTool}-${Date.now()}-${suffix}${safeExt}`);
+              let payload: string | Uint8Array = data;
+              if (typeof data === "string") {
+                const scrubbed = opts.secrets ? opts.secrets.scrubText(data) : data;
+                const trimmed = scrubbed.trimStart();
+                if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+                  try {
+                    payload = JSON.stringify(JSON.parse(scrubbed), null, 2);
+                  } catch {
+                    payload = scrubbed;
+                  }
+                } else {
+                  payload = scrubbed;
+                }
+              }
+              writeFileSync(filePath, payload, { mode: 0o600 });
               return filePath;
             }
           : undefined;
