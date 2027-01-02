@@ -694,10 +694,6 @@ export function splitReplyParagraphs(
   maxBubbles = DEFAULT_MAX_REPLY_BUBBLES,
 ): string[] {
   const normalized = text.replace(/\r\n?/g, "\n");
-  if (isStructuredReport(normalized)) {
-    const trimmed = normalized.trim();
-    return trimmed.length > 0 ? [trimmed] : [];
-  }
   const lines = normalized.split("\n");
   const rawBlocks: string[] = [];
   let current: string[] = [];
@@ -745,9 +741,12 @@ export function splitReplyParagraphs(
   for (const block of rawBlocks) {
     if (merged.length > 0) {
       const prev = merged[merged.length - 1]!;
-      const prevIsHeadingOnly = !prev.includes("\n") && HEADING_LINE_RE.test(prev);
+      const prevIsHeadingOnly =
+        !prev.includes("\n") && (HEADING_LINE_RE.test(prev) || BOLD_SECTION_RE.test(prev));
       const prevLastLine = prev.slice(prev.lastIndexOf("\n") + 1);
+      const blockFirstLine = block.slice(0, block.indexOf("\n") === -1 ? block.length : block.indexOf("\n"));
       const isLooseListContinuation =
+        !BOLD_SECTION_RE.test(blockFirstLine) &&
         LIST_ITEM_RE.test(block) &&
         (LIST_ITEM_RE.test(prevLastLine) || LIST_ITEM_RE.test(prev));
       const isIndentedCodeContinuation =
@@ -2713,7 +2712,7 @@ export class AskBotAgent {
     const askUserTool = defineTool({
       name: "ask_user",
       description:
-        "Send a native tappable question card to resolve a real choice between alternatives blocking progress: either 1 question (prompt + 2-8 short options) or a 2-4 question batch via questions[]. Use instead of ending a turn waiting for a reply in chat. Set allowFreeText: true unless closed. Keep option labels short; put detail in description. Do NOT use for ideas, suggestions, or informative lists where no action depends on a tap; reply in plain text instead. Never use for yes/no tool permission: call the tool directly and its approval card asks.",
+        "Send a native tappable question card whenever there is a real user decision or proposed action waiting for the user's choice (including yes/no confirmations on a review or proposed batch, or 2-8 concrete options / 2-4 question batches via questions[]). Always prefer this card over ending a turn with a plain-text question when an action depends on the user's answer. Set allowFreeText: true unless closed. Keep option labels short; put detail in description. Do NOT use for purely informative replies where no action depends on a tap, and do NOT use before calling a tool the user already asked you to run.",
       parameters: AskUserParams,
       replay: "safe",
       execute: async (args: Static<typeof AskUserParams>, api, ctx) => {

@@ -1349,7 +1349,11 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
     ].join("\n");
     assert.equal(isStructuredReport(structuredReport), true);
     assert.equal(isStructuredReport("Hola, que tal?\n\nTot be per aqui."), false);
-    assert.deepEqual(splitReplyParagraphs(structuredReport), [structuredReport]);
+    assert.deepEqual(splitReplyParagraphs(structuredReport), [
+      "**1. Liquiditat**\n• CaixaBank: 3.719,09 EUR\n• BBVA: 831,88 EUR",
+      "**2. Moviments pendents**\n• Bon Preu: -35,97 EUR\n• SHEIN: -56,16 EUR",
+      "Vols que aprovi aquesta tanda?",
+    ]);
     const numberedBoldReport = [
       "1. **Comptes**",
       "- CaixaBank: 3.719,09 EUR",
@@ -1361,7 +1365,11 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
       "Vols que aprovi aquesta tanda?",
     ].join("\n");
     assert.equal(isStructuredReport(numberedBoldReport), true);
-    assert.deepEqual(splitReplyParagraphs(numberedBoldReport), [numberedBoldReport]);
+    assert.deepEqual(splitReplyParagraphs(numberedBoldReport), [
+      "1. **Comptes**\n- CaixaBank: 3.719,09 EUR\n- BBVA: 831,88 EUR",
+      "2. **Pendents**\n- Bon Preu: -35,97 EUR",
+      "Vols que aprovi aquesta tanda?",
+    ]);
 
     const env = makeTempEnv();
     try {
