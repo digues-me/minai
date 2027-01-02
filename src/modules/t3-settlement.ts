@@ -47,21 +47,39 @@ function key(server: string, target: Target) {
   return JSON.stringify([server, target.environmentId ?? null, target.threadId]);
 }
 
-// Only launch receipts survive a restart. A review is valid for one observed revision.
+export const MAX_OWNED_THREADS = 200;
+
+// Launch receipts survive restarts (bounded LRU) so follow-up sends on owned threads can still settle.
+// A review is valid for one observed revision.
 export class T3Settlement {
   readonly #path: string;
+  readonly #maxOwned: number;
   readonly #owned = new Set<string>();
   readonly #ownedConversation = new Map<string, number>();
   readonly #readOnce = new Set<string>();
   readonly #reviews = new Map<string, { runId: string; updatedAt: string; conversationId: number; checking?: boolean }>();
 
-  constructor(path: string) {
+  constructor(path: string, maxOwned = MAX_OWNED_THREADS) {
     this.#path = path;
+    this.#maxOwned = Number.isFinite(maxOwned) ? Math.max(1, Math.floor(maxOwned)) : MAX_OWNED_THREADS;
     if (!existsSync(path)) return;
     try {
       const keys: unknown = JSON.parse(readFileSync(path, "utf8"));
-      if (Array.isArray(keys)) for (const k of keys) if (typeof k === "string") this.#owned.add(k);
+      if (Array.isArray(keys)) for (const k of keys) if (typeof k === "string") this.#touchOwned(k);
     } catch { console.warn("Could not load T3 launch receipts. Ignoring prior launches."); }
+  }
+
+  #touchOwned(id: string) {
+    this.#owned.delete(id);
+    this.#owned.add(id);
+    while (this.#owned.size > this.#maxOwned) {
+      const oldest = this.#owned.values().next().value;
+      if (oldest === undefined) break;
+      this.#owned.delete(oldest);
+      this.#ownedConversation.delete(oldest);
+      this.#readOnce.delete(oldest);
+      this.#reviews.delete(oldest);
+    }
   }
 
   #save() {
@@ -82,8 +100,10 @@ export class T3Settlement {
         if (environmentId != null && typeof environmentId !== "string") continue;
         if (typeof entry.threadId === "string" && entry.threadId.trim() && "runId" in entry) {
           const k = key(server, { threadId: entry.threadId, environmentId: environmentId ?? undefined });
-          this.#owned.add(k);
+          this.#touchOwned(k);
           this.#ownedConversation.set(k, conversationId);
+          this.#readOnce.delete(k);
+          this.#reviews.delete(k);
         }
       }
       this.#save();
@@ -95,12 +115,24 @@ export class T3Settlement {
     const id = key(server, target);
     if (tool === "t3_thread_launch") {
       if (typeof data.projectId !== "string" || !data.projectId || !("runId" in data)) return;
-      this.#owned.add(id);
+      this.#touchOwned(id);
       this.#ownedConversation.set(id, conversationId);
+      this.#readOnce.delete(id);
+      this.#reviews.delete(id);
       this.#save();
       return "Follow this launch through completion. Wait for it with t3_wait_run, read its final answer in one call with t3_thread_read passing maxCharsPerItem: 15000 (without itemId) before reporting success, and call verify_t3_completion when verified.";
     }
     if (!this.#owned.has(id)) return;
+    if (tool === "t3_thread_send") {
+      const hasSendReceipt = "runId" in data || "taskId" in data || data.queued === true || data.steered === true;
+      if (result.isError || !hasSendReceipt || (data.threadId != null && data.threadId !== threadId)) return;
+      this.#reviews.delete(id);
+      this.#readOnce.delete(id);
+      this.#ownedConversation.set(id, conversationId);
+      this.#touchOwned(id);
+      this.#save();
+      return "Follow this follow-up run through completion. Wait for it with t3_wait_run, read its final answer in one call with t3_thread_read passing maxCharsPerItem: 15000 (without itemId) before reporting success, and call verify_t3_completion when verified.";
+    }
     this.#reviews.delete(id);
     if (tool === "t3_thread_wait" && data.status === "completed" && data.timedOut === false && !data.next) {
       return "Read the full final answer with t3_thread_read passing maxCharsPerItem: 15000 (without itemId) and verify the whole assignment. A finished run alone is insufficient.";
@@ -169,10 +201,8 @@ export class T3Settlement {
     if (after.threadId !== target.threadId || after.latestRunId !== runId ||
         after.settled !== true || after.archived !== false || after.activeRunId !== null || after.status !== "completed") throw Error("T3 settle could not be verified.");
     this.#reviews.delete(id);
-    this.#owned.delete(id);
     this.#ownedConversation.delete(id);
     this.#readOnce.delete(id);
-    this.#save();
   }
 
   hasPendingLaunchForConversation(conversationId: number): boolean {

@@ -19,6 +19,7 @@ import { AskBotAgent } from "../src/agent.ts";
 import type { AskSnapshot } from "../src/ask.ts";
 import type { BotMessenger } from "../src/deltachat.ts";
 import { createMcpModule, type ResolvedMcpServerConfig } from "../src/modules/mcp.ts";
+import { T3Settlement } from "../src/modules/t3-settlement.ts";
 import { createExampleTools } from "../src/tools.ts";
 
 class FakeMessenger implements BotMessenger {
@@ -589,7 +590,7 @@ describe("T3 completion through the MCP module", () => {
           case "t3_thread_launch": return JSON.stringify({ threadId: "owned", runId: "r", projectId: "p" });
           case "t3_thread_wait": return JSON.stringify(wait);
           case "t3_thread_read": return JSON.stringify({ thread, items: [answer], hasMore: false });
-          case "t3_thread_send": return JSON.stringify({ threadId: "owned", runId: "r" });
+          case "t3_thread_send": return JSON.stringify({ threadId: args.threadId ?? "owned", runId: thread.latestRunId });
           case "t3_thread_organize":
           case "t3_thread_update":
             if (state.apply) thread.settled = true;
@@ -802,5 +803,150 @@ describe("T3 completion through the MCP module", () => {
     f.answer.textTruncated = false;
     await f.read();
     assert.equal(f.hasPendingT3Launch(1), false);
+  });
+
+  it("tracks and settles follow-up t3_thread_send runs in a new conversation", async t => {
+    const f = fixture(t);
+    await f.launch();
+    await f.read();
+    assert.ok(!(await f.verify()).isError);
+    assert.equal(f.writes().length, 1);
+    assert.equal(f.hasPendingT3Launch(1), false);
+
+    // Prepare run 2 on the same owned thread.
+    f.thread.settled = false;
+    f.thread.latestRunId = "r2";
+    f.thread.updatedAt = "rev2";
+    f.answer.runId = "r2";
+    f.wait.runId = "r2";
+    f.wait.resultRun = { runId: "r2", status: "completed" };
+
+    const sendRes = await f.execute("mcp_call", { tool: "t3_thread_send", arguments: f.target }, 2);
+    assert.match(sendRes.output.at(-1)!.text, /verify_t3_completion/);
+    assert.equal(f.hasPendingT3Launch(2), true);
+    assert.equal(f.hasPendingT3Launch(1), false);
+
+    // Stale verify before reading run 2 must fail.
+    assert.equal((await f.execute("verify_t3_completion", {
+      ...f.target, runId: "r2", evidence: "Stale check", allWorkVerified: true,
+    }, 2)).isError, true);
+    assert.equal(f.writes().length, 1);
+
+    // Reading run 2 clears pending status and allows settling run 2 in conv 2.
+    const readRes = await f.execute("mcp_call", { tool: "t3_thread_read", arguments: f.target }, 2);
+    assert.match(readRes.output.at(-1)!.text, /verify_t3_completion/);
+    assert.equal(f.hasPendingT3Launch(2), false);
+
+    // Wrong conversation cannot settle run 2.
+    assert.equal((await f.execute("verify_t3_completion", {
+      ...f.target, runId: "r2", evidence: "Wrong conv", allWorkVerified: true,
+    }, 1)).isError, true);
+
+    // Matching conversation settles run 2 cleanly.
+    assert.ok(!(await f.execute("verify_t3_completion", {
+      ...f.target, runId: "r2", evidence: "Checked run 2 output", allWorkVerified: true,
+    }, 2)).isError);
+    assert.equal(f.writes().length, 2);
+
+    // Duplicate verify after run 2 settled still fails.
+    assert.equal((await f.execute("verify_t3_completion", {
+      ...f.target, runId: "r2", evidence: "Duplicate", allWorkVerified: true,
+    }, 2)).isError, true);
+  });
+
+  it("persists ownership across restart between settled run 1 and follow-up run 2", async t => {
+    const f = fixture(t);
+    await f.launch();
+    await f.read();
+    assert.ok(!(await f.verify()).isError);
+    assert.equal(f.writes().length, 1);
+
+    // Fresh T3Settlement reloaded from .t3-launches.json after restart.
+    f.restart();
+
+    f.thread.settled = false;
+    f.thread.latestRunId = "r2";
+    f.thread.updatedAt = "rev2";
+    f.answer.runId = "r2";
+    f.wait.runId = "r2";
+    f.wait.resultRun = { runId: "r2", status: "completed" };
+
+    const sendRes = await f.execute("mcp_call", { tool: "t3_thread_send", arguments: f.target }, 2);
+    assert.match(sendRes.output.at(-1)!.text, /verify_t3_completion/);
+    assert.equal(f.hasPendingT3Launch(2), true);
+
+    await f.execute("mcp_call", { tool: "t3_thread_read", arguments: f.target }, 2);
+    assert.equal(f.hasPendingT3Launch(2), false);
+
+    assert.ok(!(await f.execute("verify_t3_completion", {
+      ...f.target, runId: "r2", evidence: "Verified after restart", allWorkVerified: true,
+    }, 2)).isError);
+    assert.equal(f.writes().length, 2);
+  });
+
+  it("does not track or settle t3_thread_send on an unowned user-created thread", async t => {
+    const f = fixture(t);
+    const unowned = { threadId: "user-created", environmentId: f.target.environmentId };
+    const sendRes = await f.execute("mcp_call", { tool: "t3_thread_send", arguments: unowned }, 1);
+    assert.doesNotMatch(sendRes.output.at(-1)!.text, /verify_t3_completion/);
+    assert.equal(f.hasPendingT3Launch(1), false);
+
+    f.thread.threadId = unowned.threadId;
+    f.answer.sourceThreadId = unowned.threadId;
+    f.wait.threadId = unowned.threadId;
+    await f.execute("mcp_call", { tool: "t3_thread_read", arguments: unowned }, 1);
+    assert.equal((await f.execute("verify_t3_completion", {
+      ...unowned, runId: "r", evidence: "Unowned", allWorkVerified: true,
+    }, 1)).isError, true);
+    assert.deepEqual(f.writes(), []);
+  });
+
+  it("evicts oldest owned threads past bounded cap in LRU order and persists the cap", t => {
+    const dir = mkdtempSync(join(tmpdir(), "minai-t3-cap-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const path = join(dir, ".t3-launches.json");
+    const ok = (body: Record<string, unknown>) => ({
+      content: [{ type: "text" as const, text: JSON.stringify(body) }],
+      isError: false,
+    });
+
+    const s1 = new T3Settlement(path, 3);
+    for (const threadId of ["t1", "t2", "t3"]) {
+      s1.observe("t3", "t3_thread_launch", { message: "go" }, ok({ threadId, runId: "r1", projectId: "p" }), 1, 64);
+    }
+    assert.equal(JSON.parse(readFileSync(path, "utf8")).length, 3);
+
+    // Follow-up send on t1 refreshes its LRU recency so t2 becomes oldest.
+    const note = s1.observe("t3", "t3_thread_send", { threadId: "t1" }, ok({ threadId: "t1", runId: "r2" }), 2, 64);
+    assert.match(note ?? "", /verify_t3_completion/);
+
+    // Launching t4 evicts t2 (oldest) while keeping t3, t1, t4.
+    s1.observe("t3", "t3_thread_launch", { message: "go" }, ok({ threadId: "t4", runId: "r1", projectId: "p" }), 1, 64);
+    const saved = JSON.parse(readFileSync(path, "utf8")) as string[];
+    assert.deepEqual(saved, [
+      JSON.stringify(["t3", null, "t3"]),
+      JSON.stringify(["t3", null, "t1"]),
+      JSON.stringify(["t3", null, "t4"]),
+    ]);
+
+    // Reloading preserves the exact bounded set.
+    const s2 = new T3Settlement(path, 3);
+    assert.equal(s2.observe("t3", "t3_thread_send", { threadId: "t2" }, ok({ threadId: "t2", runId: "r2" }), 3, 64), undefined);
+    assert.match(s2.observe("t3", "t3_thread_send", { threadId: "t1" }, ok({ threadId: "t1", runId: "r3" }), 3, 64) ?? "", /verify_t3_completion/);
+    assert.match(s2.observe("t3", "t3_thread_send", { threadId: "t3" }, ok({ threadId: "t3", runId: "r2" }), 3, 64) ?? "", /verify_t3_completion/);
+    assert.match(s2.observe("t3", "t3_thread_send", { threadId: "t4" }, ok({ threadId: "t4", runId: "r2" }), 3, 64) ?? "", /verify_t3_completion/);
+
+    // Loading a legacy file larger than maxOwned keeps only the newest entries.
+    writeFileSync(path, JSON.stringify([
+      JSON.stringify(["t3", null, "old1"]),
+      JSON.stringify(["t3", null, "old2"]),
+      JSON.stringify(["t3", null, "keep1"]),
+      JSON.stringify(["t3", null, "keep2"]),
+      JSON.stringify(["t3", null, "keep3"]),
+    ]));
+    const s3 = new T3Settlement(path, 3);
+    assert.equal(s3.observe("t3", "t3_thread_send", { threadId: "old1" }, ok({ threadId: "old1", runId: "r2" }), 4, 64), undefined);
+    assert.equal(s3.observe("t3", "t3_thread_send", { threadId: "old2" }, ok({ threadId: "old2", runId: "r2" }), 4, 64), undefined);
+    assert.match(s3.observe("t3", "t3_thread_send", { threadId: "keep1" }, ok({ threadId: "keep1", runId: "r2" }), 4, 64) ?? "", /verify_t3_completion/);
   });
 });
