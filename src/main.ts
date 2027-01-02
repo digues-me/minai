@@ -25,6 +25,7 @@ import { SecretManager, type SecretsVaultBackend } from "./secrets.ts";
 import { FormManager } from "./form.ts";
 import { createExampleTools, type RegisteredBotTool } from "./tools.ts";
 import { parseBotLocale } from "./i18n.ts";
+import { createPlacesSearchTool } from "./places.ts";
 import { createWebSearchTool } from "./web-search.ts";
 
 function requireEnv(name: string): string {
@@ -157,6 +158,14 @@ async function main(): Promise<void> {
         apiKey: webSearchApiKey,
         model: process.env.WEB_SEARCH_MODEL?.trim() || undefined,
         timeZone,
+      }),
+    );
+  }
+  const googlePlacesApiKey = process.env.GOOGLE_PLACES_API_KEY?.trim();
+  if (googlePlacesApiKey) {
+    tools.push(
+      createPlacesSearchTool({
+        apiKey: googlePlacesApiKey,
       }),
     );
   }
