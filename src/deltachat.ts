@@ -496,6 +496,7 @@ export class DeltaChatTransport implements BotMessenger {
   readonly #lastPresenceByChat = new Map<number, number>();
   readonly #lastPresenceKeyByChat = new Map<number, string>();
   readonly #presenceGenByChat = new Map<number, number>();
+  #closed = false;
   readonly #lastTaskTickFrameByMsgId = new Map<number, Uint8Array>();
   readonly #webxdcQueueByMsg = new Map<number, Promise<void>>();
   readonly #activePresenceByChat = new Map<
@@ -810,6 +811,11 @@ export class DeltaChatTransport implements BotMessenger {
   }
 
   async close(): Promise<void> {
+    this.#closed = true;
+    for (const [chatId, gen] of this.#presenceGenByChat.entries()) {
+      this.#presenceGenByChat.set(chatId, gen + 1);
+    }
+    this.#activePresenceByChat.clear();
     for (const timer of this.#refreshTimers.values()) {
       clearInterval(timer);
     }
@@ -1607,9 +1613,10 @@ export class DeltaChatTransport implements BotMessenger {
     const built = buildPresenceEvent({ kind, label, ttlMs });
     if (!built.ok) return;
 
+    if (this.#closed) return;
     // Publish presence in 1:1 DMs and strictly 2-member bot topic groups (matching Digues).
     const known = this.#knownAuthorizedChats.get(chatId) ?? (await this.#authorizeChat(chatId));
-    if (!this.#supportsNativeBotUi(known)) return;
+    if (this.#closed || !this.#supportsNativeBotUi(known)) return;
 
     const isTerminal =
       built.event.kind === "idle" ||
@@ -1632,12 +1639,27 @@ export class DeltaChatTransport implements BotMessenger {
     if (isTerminal) {
       this.#activePresenceByChat.delete(chatId);
       await this.#sendRawFrame(chatId, frame, gen, false);
+      if (
+        !this.#closed &&
+        built.event.kind === "idle" &&
+        this.#presenceGenByChat.get(chatId) === gen
+      ) {
+        const timer = setTimeout(() => {
+          if (this.#burstTimers.get(chatId)?.[0] === timer) {
+            this.#burstTimers.delete(chatId);
+          }
+          if (this.#closed || this.#presenceGenByChat.get(chatId) !== gen) return;
+          void this.#sendRawFrame(chatId, frame, gen, false);
+        }, 500);
+        timer.unref();
+        this.#burstTimers.set(chatId, [timer]);
+      }
       return;
     }
 
     this.#activePresenceByChat.set(chatId, { gen, frame, event: built.event });
     await this.#sendRawFrame(chatId, frame, gen, wasIdle);
-    if (this.#presenceGenByChat.get(chatId) !== gen) return;
+    if (this.#closed || this.#presenceGenByChat.get(chatId) !== gen) return;
     this.#scheduleRetransmitBurst(chatId, frame, gen, false);
 
     const intervalMs = Math.max(3_000, Math.floor(built.event.ttlMs * 0.5));

@@ -1584,6 +1584,93 @@ export interface AskBotOptions {
   readonly forms?: FormManager;
 }
 
+async function hasOpenCardsForChat(
+  harness: Harness,
+  chatId: number,
+  secrets: SecretManager | undefined,
+  forms: FormManager | undefined,
+  ctx: Context,
+): Promise<boolean> {
+  if (secrets?.hasPendingForChat(chatId)) return true;
+  if (forms?.hasPendingForChat(chatId)) return true;
+  const state = await harness.snapshot(BotStateDoc, ctx);
+  if (Object.values(state?.cards ?? {}).some((c) => c.chatId === chatId && !c.closed)) {
+    return true;
+  }
+  if (Object.values(state?.secretCards ?? {}).some((s) => s.chatId === chatId)) {
+    return true;
+  }
+  return false;
+}
+
+async function cancelOpenCardsForConversationAndEcho(
+  deps: {
+    harness: Harness;
+    messenger: BotMessenger;
+    secrets?: SecretManager;
+    forms?: FormManager;
+  },
+  conversationId: ConversationId,
+  ctx: Context,
+): Promise<number[]> {
+  const affectedChats = new Set<number>();
+  const state = await deps.harness.snapshot(BotStateDoc, ctx);
+
+  const openCards = Object.values(state?.cards ?? {}).filter(
+    (c) => c.conversationId === conversationId && !c.closed,
+  );
+  for (const card of openCards) {
+    affectedChats.add(card.chatId);
+    const terminal = buildTerminalSnapshot(card.snapshot, { state: "cancelled" });
+    await deps.messenger.sendAskUpdate(card.chatId, card.msgId, terminal, false).catch(() => {});
+    await deps.harness
+      .commit(async (tx) => {
+        const doc = await tx.doc(BotStateDoc);
+        const current = doc.cards[card.cardId];
+        if (current && !current.closed) {
+          const cloned = JSON.parse(JSON.stringify(current)) as StoredCard;
+          doc.cards[card.cardId] = { ...cloned, closed: true };
+        }
+        if (card.kind === "approval") {
+          await tx.signal(card.taskId as TaskId, ApprovalSignal, card.signalKey, { decision: "cancelled" });
+        } else {
+          await tx.signal(card.taskId as TaskId, QuestionSignal, card.signalKey, { outcome: "cancelled" });
+        }
+      }, ctx)
+      .catch(() => {});
+  }
+
+  const openSecrets = Object.values(state?.secretCards ?? {}).filter(
+    (s) => s.conversationId !== undefined && s.conversationId === Number(conversationId),
+  );
+  for (const secretCard of openSecrets) {
+    affectedChats.add(secretCard.chatId);
+    const closed = deps.secrets?.closePendingCard(secretCard.cardId, "cancelled");
+    await deps.harness
+      .commit(async (tx) => {
+        const rawTaskId = secretCard.taskId ?? secretCard.cardId.replace(/^secret:/, "");
+        const numericTaskId = Number(rawTaskId);
+        if (Number.isFinite(numericTaskId) && numericTaskId > 0) {
+          await tx.signal(numericTaskId as TaskId, SecretSignal, secretCard.cardId, { outcome: "cancelled" });
+        }
+        const doc = await tx.doc(BotStateDoc);
+        if (doc.secretCards) delete doc.secretCards[secretCard.cardId];
+      }, ctx)
+      .catch(() => {});
+    if (deps.messenger.sendSecretUpdate) {
+      const terminal = closed?.terminalSnapshot ?? buildTerminalSecretSnapshot(secretCard.snapshot, "cancelled");
+      await deps.messenger.sendSecretUpdate(secretCard.chatId, secretCard.msgId, terminal, false).catch(() => {});
+    }
+  }
+
+  if (deps.forms) {
+    const formChats = await deps.forms.cancelPendingForConversation(Number(conversationId)).catch(() => []);
+    for (const cid of formChats) affectedChats.add(cid);
+  }
+
+  return [...affectedChats];
+}
+
 export class AskBotAgent {
   readonly #harness: Harness;
   readonly #models: Models;
@@ -1876,10 +1963,25 @@ export class AskBotAgent {
       return harnessRef;
     };
 
+    const clearWaitingPresenceIfNoOpenCards = async (
+      chatId: number,
+      ctx: Context,
+    ): Promise<void> => {
+      if (await hasOpenCardsForChat(getHarness(), chatId, options.secrets, options.forms, ctx)) {
+        return;
+      }
+      try {
+        await options.messenger.sendPresence?.(chatId, "idle");
+      } catch {
+        // Best-effort presence clear; never block card close or task completion.
+      }
+    };
+
     const closeCardAndEcho = async (
       cardId: string,
       outcome: TerminalOutcome,
       ctx: Context,
+      opts?: { clearPresence?: boolean },
     ): Promise<void> => {
       const harness = getHarness();
       const state = await harness.snapshot(BotStateDoc, ctx);
@@ -1897,6 +1999,10 @@ export class AskBotAgent {
         const cloned = JSON.parse(JSON.stringify(current)) as StoredCard;
         doc.cards[cardId] = { ...cloned, closed: true };
       }, ctx);
+
+      if (opts?.clearPresence !== false) {
+        await clearWaitingPresenceIfNoOpenCards(card.chatId, ctx);
+      }
     };
 
     const resolveChatIdForConversation = async (
@@ -2064,7 +2170,11 @@ export class AskBotAgent {
               }
             }
             if (isInteractiveChat || !isNoReply) {
-              await options.messenger.sendPresence?.(chatId, "done", undefined, 4000);
+              if (!(await hasOpenCardsForChat(harness, chatId, options.secrets, options.forms, ctx))) {
+                await options.messenger.sendPresence?.(chatId, "done", undefined, 4000);
+              }
+            } else if (!isInteractiveChat && isNoReply) {
+              await clearWaitingPresenceIfNoOpenCards(chatId, ctx);
             }
           }
 
@@ -2163,7 +2273,12 @@ export class AskBotAgent {
       ctx: Context,
     ): Promise<void> => {
       const harness = getHarness();
-      let claimed: { chatId: number; msgId?: number; snap: ReturnType<typeof buildAssistantTaskSnapshot> } | null = null;
+      let claimed: {
+        chatId: number;
+        msgId?: number;
+        childConversationId?: ConversationId;
+        snap: ReturnType<typeof buildAssistantTaskSnapshot>;
+      } | null = null;
       await harness.commit(async (tx) => {
         const doc = await tx.doc(BotStateDoc);
         const cur = doc.tasksById?.[taskId];
@@ -2196,7 +2311,12 @@ export class AskBotAgent {
           }
           delete doc.tasksById[oldId];
         }
-        claimed = { chatId: cur.chatId, msgId: cur.msgId, snap };
+        claimed = {
+          chatId: cur.chatId,
+          msgId: cur.msgId,
+          childConversationId: cur.childConversationId as ConversationId | undefined,
+          snap,
+        };
       }, ctx);
 
       narratorThrottleByTask.delete(taskId);
@@ -2207,14 +2327,30 @@ export class AskBotAgent {
       const toSend = claimed as {
         chatId: number;
         msgId?: number;
+        childConversationId?: ConversationId;
         snap: ReturnType<typeof buildAssistantTaskSnapshot>;
       } | null;
-      if (toSend?.msgId !== undefined) {
-        try {
-          await options.messenger.sendAssistantTaskUpdate?.(toSend.chatId, toSend.msgId, toSend.snap, false);
-        } catch {
-          // Best-effort delivery; durable terminal state is already claimed.
+      if (toSend) {
+        if (toSend.childConversationId !== undefined) {
+          await cancelOpenCardsForConversationAndEcho(
+            {
+              harness,
+              messenger: options.messenger,
+              secrets: options.secrets,
+              forms: options.forms,
+            },
+            toSend.childConversationId,
+            ctx,
+          );
         }
+        if (toSend.msgId !== undefined) {
+          try {
+            await options.messenger.sendAssistantTaskUpdate?.(toSend.chatId, toSend.msgId, toSend.snap, false);
+          } catch {
+            // Best-effort delivery; durable terminal state is already claimed.
+          }
+        }
+        await clearWaitingPresenceIfNoOpenCards(toSend.chatId, ctx);
       }
     };
 
@@ -2705,8 +2841,21 @@ export class AskBotAgent {
             output: [{ type: "text", text: `Task "${args.taskId}" is already finished or unknown in this chat.` }],
           };
         }
+        if (rec.childConversationId !== undefined) {
+          await cancelOpenCardsForConversationAndEcho(
+            {
+              harness,
+              messenger: options.messenger,
+              secrets: options.secrets,
+              forms: options.forms,
+            },
+            rec.childConversationId as ConversationId,
+            ctx,
+          );
+        }
         await harness.abortTask(Number(rec.taskId) as TaskId, ctx);
         await finalizeTaskCard(rec.taskId, "stopped", "Aturada", ctx);
+        await clearWaitingPresenceIfNoOpenCards(chatId, ctx);
         return {
           output: [{ type: "text", text: `Stopped task "${rec.title}" (${rec.taskId}).` }],
         };
@@ -2752,14 +2901,6 @@ export class AskBotAgent {
 
           const state = await getHarness().snapshot(BotStateDoc, ctx);
           if (!state?.cards[cardId]) {
-            const owningBgTaskForAsk = Object.values(state?.tasksById ?? {}).find(
-              (t) => t.childConversationId === api.conversationId && !TERMINAL_TASK_STATES.has(t.state),
-            );
-            if (owningBgTaskForAsk) {
-              // Mark the background task done as soon as its result/decision card lands so the user never sees
-              // a stale "1 task running" indicator or has to stop it manually while reading or dismissing the card.
-              await finalizeTaskCard(owningBgTaskForAsk.taskId, "done", "Fet", ctx);
-            }
             const preFlushed = await api.memo<boolean>(`askbot.q.preflush.${cardId}`, ctx);
             if (!preFlushed) {
               try {
@@ -3412,12 +3553,28 @@ export class AskBotAgent {
             if (closed && options.messenger.sendSecretUpdate) {
               await options.messenger.sendSecretUpdate(closed.chatId, closed.msgId, closed.terminalSnapshot, false);
             }
+            const chatId = closed?.chatId ?? (await resolveChatIdForConversation(api.conversationId, ctx));
+            if (chatId !== undefined) {
+              await clearWaitingPresenceIfNoOpenCards(chatId, ctx);
+            }
             return {
               output: [{ type: "text", text: "The secret request timed out. Do not ask for the secret in plain chat." }],
             };
           }
 
           if (signalState.value.outcome === "cancelled") {
+            const closed = secretManager.closePendingCard(cardId, "cancelled");
+            await getHarness().commit(async (tx) => {
+              const doc = await tx.doc(BotStateDoc);
+              if (doc.secretCards) delete doc.secretCards[cardId];
+            }, ctx);
+            if (closed && options.messenger.sendSecretUpdate) {
+              await options.messenger.sendSecretUpdate(closed.chatId, closed.msgId, closed.terminalSnapshot, false).catch(() => {});
+            }
+            const chatId = closed?.chatId ?? (await resolveChatIdForConversation(api.conversationId, ctx));
+            if (chatId !== undefined) {
+              await clearWaitingPresenceIfNoOpenCards(chatId, ctx);
+            }
             return {
               output: [
                 {
@@ -3426,6 +3583,11 @@ export class AskBotAgent {
                 },
               ],
             };
+          }
+
+          const receivedChatId = await resolveChatIdForConversation(api.conversationId, ctx);
+          if (receivedChatId !== undefined) {
+            await clearWaitingPresenceIfNoOpenCards(receivedChatId, ctx);
           }
 
           const ref = signalState.value.ref ?? "";
@@ -3964,6 +4126,7 @@ export class AskBotAgent {
                 cardId,
                 chatId,
                 msgId,
+                conversationId: Number(api.conversationId),
                 snapshot: created.snapshot,
                 expiresAtMs: created.expiresAtMs,
                 onSignal: (res) => {
@@ -3993,10 +4156,24 @@ export class AskBotAgent {
           }
 
           if (signalState.kind === "expired" || signalState.value.outcome === "expired") {
+            await formManager.cancelPending(cardId, "expired").catch(() => {});
+            const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
+            if (chatId !== undefined) {
+              await clearWaitingPresenceIfNoOpenCards(chatId, ctx);
+            }
             return { output: [{ type: "text", text: "The form expired before the user submitted it." }] };
           }
           if (signalState.value.outcome === "cancelled") {
+            await formManager.cancelPending(cardId, "cancelled").catch(() => {});
+            const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
+            if (chatId !== undefined) {
+              await clearWaitingPresenceIfNoOpenCards(chatId, ctx);
+            }
             return { output: [{ type: "text", text: "The user dismissed the form." }] };
+          }
+          const submittedChatId = await resolveChatIdForConversation(api.conversationId, ctx);
+          if (submittedChatId !== undefined) {
+            await clearWaitingPresenceIfNoOpenCards(submittedChatId, ctx);
           }
           return {
             output: [{ type: "text", text: signalState.value.valuesJson ?? "{}" }],
@@ -4829,9 +5006,6 @@ export class AskBotAgent {
 
             if (state.kind === "expired") {
               await closeCardAndEcho(signalKey, { state: "expired" }, ctx);
-              if (activeChatId !== undefined && !isMainInteractiveChat) {
-                await options.messenger.sendPresence?.(activeChatId, "idle");
-              }
               return { block: "Approval expired" };
             }
 
@@ -4891,28 +5065,22 @@ export class AskBotAgent {
                 signalKey,
                 { state: "answered", options: [isAlways ? "approve_always" : "approve"] },
                 ctx,
+                { clearPresence: !isMainInteractiveChat },
               );
-              if (activeChatId !== undefined) {
-                if (isMainInteractiveChat) {
-                  const pMsgs = getSystemMessages(resolveChatLocale(activeChatId));
-                  await options.messenger.sendPresence?.(
-                    activeChatId,
-                    "working",
-                    pMsgs.presenceWorking,
-                    10000,
-                  );
-                } else {
-                  await options.messenger.sendPresence?.(activeChatId, "idle");
-                }
+              if (activeChatId !== undefined && isMainInteractiveChat) {
+                const pMsgs = getSystemMessages(resolveChatLocale(activeChatId));
+                await options.messenger.sendPresence?.(
+                  activeChatId,
+                  "working",
+                  pMsgs.presenceWorking,
+                  10000,
+                );
               }
               return undefined;
             }
 
             if (state.value.decision === "cancelled") {
               await closeCardAndEcho(signalKey, { state: "cancelled" }, ctx);
-              if (activeChatId !== undefined && !isMainInteractiveChat) {
-                await options.messenger.sendPresence?.(activeChatId, "idle");
-              }
               return { block: "Approval cancelled" };
             }
 
@@ -4922,9 +5090,6 @@ export class AskBotAgent {
               { state: "answered", options: ["deny"] },
               ctx,
             );
-            if (activeChatId !== undefined && !isMainInteractiveChat) {
-              await options.messenger.sendPresence?.(activeChatId, "idle");
-            }
             return { block: "Action denied by user" };
           },
           afterTool: async (call, result, api, ctx) => {
@@ -5841,8 +6006,26 @@ export class AskBotAgent {
       }
     }
 
+    if (this.#forms) {
+      await this.#forms.cancelPendingForConversation(Number(conversationId)).catch(() => []);
+    }
+
     // Also wake any sleeping durable signal (including forms or already-orphaned secrets) in this conversation.
     await this.#cancelSleepingSignals({ conversationId }, "cancelled", context).catch(() => {});
+  }
+
+  async #clearWaitingPresenceIfNoOpenCards(
+    chatId: number,
+    context: Context = BACKGROUND_CONTEXT,
+  ): Promise<void> {
+    if (await hasOpenCardsForChat(this.#harness, chatId, this.#secrets, this.#forms, context)) {
+      return;
+    }
+    try {
+      await this.#messenger.sendPresence?.(chatId, "idle");
+    } catch {
+      // Best-effort presence clear; never block card or task handling.
+    }
   }
 
   #buildConfigSettings(activeModel: ModelRef, chatId?: number): BotConfigSetting[] {
@@ -6558,10 +6741,28 @@ export class AskBotAgent {
           canStop: false,
         });
       }, context);
+      if (target.childConversationId !== undefined) {
+        await cancelOpenCardsForConversationAndEcho(
+          {
+            harness: this.#harness,
+            messenger: this.#messenger,
+            secrets: this.#secrets,
+            forms: this.#forms,
+          },
+          target.childConversationId as ConversationId,
+          context,
+        );
+        await this.#cancelSleepingSignals(
+          { conversationId: target.childConversationId as ConversationId },
+          "cancelled",
+          context,
+        ).catch(() => {});
+      }
       await this.#harness.abortTask(Number(target.taskId) as TaskId, context);
       if (claimedSnap && target.msgId !== undefined) {
         await this.#messenger.sendAssistantTaskUpdate?.(chatId, target.msgId, claimedSnap, false).catch(() => {});
       }
+      await this.#clearWaitingPresenceIfNoOpenCards(chatId, context);
       await this.#messenger.sendText(chatId, `Aturada: ${target.title}`);
       return;
     }
@@ -6981,7 +7182,10 @@ export class AskBotAgent {
 
     if (this.#forms) {
       const handled = await this.#forms.handleClientAction(chatId, msgId, payload);
-      if (handled) return "delivered";
+      if (handled) {
+        await this.#clearWaitingPresenceIfNoOpenCards(chatId, context);
+        return "delivered";
+      }
     }
 
     if (this.#secrets) {
@@ -7029,6 +7233,7 @@ export class AskBotAgent {
         if (this.#messenger.sendSecretUpdate) {
           await this.#messenger.sendSecretUpdate(chatId, msgId, res.terminalSnapshot, false).catch(() => {});
         }
+        await this.#clearWaitingPresenceIfNoOpenCards(chatId, context);
         return "delivered";
       }
     }
@@ -7080,10 +7285,28 @@ export class AskBotAgent {
           doc.lastSerialByMsgId[String(msgId)] = serial;
         }
       }, context);
+      if (taskRec.childConversationId !== undefined) {
+        await cancelOpenCardsForConversationAndEcho(
+          {
+            harness: this.#harness,
+            messenger: this.#messenger,
+            secrets: this.#secrets,
+            forms: this.#forms,
+          },
+          taskRec.childConversationId as ConversationId,
+          context,
+        );
+        await this.#cancelSleepingSignals(
+          { conversationId: taskRec.childConversationId as ConversationId },
+          "cancelled",
+          context,
+        ).catch(() => {});
+      }
       await this.#harness.abortTask(Number(taskRec.taskId) as TaskId, context);
       if (claimedSnap) {
         await this.#messenger.sendAssistantTaskUpdate?.(chatId, msgId, claimedSnap, false).catch(() => {});
       }
+      await this.#clearWaitingPresenceIfNoOpenCards(chatId, context);
       return "delivered";
     }
 
@@ -7390,6 +7613,7 @@ export class AskBotAgent {
         doc.lastSerialByMsgId[String(msgId)] = serial;
       }
     }, context);
+    await this.#clearWaitingPresenceIfNoOpenCards(card.chatId, context);
     return "closed";
   }
 }

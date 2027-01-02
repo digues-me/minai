@@ -366,6 +366,13 @@ export class SecretManager {
     return this.#pendingByCardId.get(cardId);
   }
 
+  hasPendingForChat(chatId: number): boolean {
+    for (const pending of this.#pendingByCardId.values()) {
+      if (pending.chatId === chatId) return true;
+    }
+    return false;
+  }
+
   closePendingCard(
     cardId: string,
     terminalState: "received" | "cancelled" | "expired",

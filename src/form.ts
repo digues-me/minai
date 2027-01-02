@@ -23,6 +23,7 @@ export interface PendingFormRecord {
   readonly cardId: string;
   readonly chatId: number;
   readonly msgId: number;
+  readonly conversationId?: number;
   snapshot: FormSnapshot;
   readonly expiresAtMs: number;
   onSignal?: (result: FormSignalResult) => void;
@@ -54,6 +55,31 @@ export class FormManager {
 
   getByMsgId(msgId: number): PendingFormRecord | undefined {
     return this.#byMsgId.get(msgId);
+  }
+
+  hasPendingForChat(chatId: number): boolean {
+    for (const rec of this.#byCardId.values()) {
+      if (rec.chatId === chatId && rec.snapshot.state === "open") return true;
+    }
+    return false;
+  }
+
+  async cancelPending(cardId: string, state: "cancelled" | "expired" = "cancelled"): Promise<boolean> {
+    const rec = this.#byCardId.get(cardId);
+    if (!rec || rec.snapshot.state !== "open") return false;
+    await this.#finish(rec, state);
+    return true;
+  }
+
+  async cancelPendingForConversation(conversationId: number): Promise<number[]> {
+    const affectedChats: number[] = [];
+    for (const rec of [...this.#byCardId.values()]) {
+      if (rec.conversationId === conversationId && rec.snapshot.state === "open") {
+        await this.#finish(rec, "cancelled");
+        affectedChats.push(rec.chatId);
+      }
+    }
+    return affectedChats;
   }
 
   createOpenSnapshot(

@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { AskBotAgent } from "../src/agent.ts";
+import type { AskSnapshot } from "../src/ask.ts";
+import type { AssistantTaskSnapshot } from "../src/assistant-task.ts";
 import type { BotConfigSnapshot } from "../src/bot-config.ts";
 import { DeltaChatTransport, type BotMessenger } from "../src/deltachat.ts";
 import {
@@ -13,6 +15,7 @@ import {
   encodeControlFrame,
   FRAME_TYPE_CONTROL,
   REALTIME_HEADER_BYTES,
+  type PresenceKind,
 } from "../src/presence.ts";
 
 describe("minai presence v1 framing", () => {
@@ -201,6 +204,441 @@ describe("anchor recovery (republishAnchors + /sync /start)", () => {
         assert.equal(texts.at(-1), "Hi! How can I help you?");
         assert.equal(configUpdates.at(-1)?.msgId, configCards[0]!.msgId);
         assert.equal(configUpdates.at(-1)?.state, "closed");
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error(`Timed out waiting after ${timeoutMs}ms`);
+}
+
+describe("waiting_for_user presence clearing", () => {
+  it("retransmits terminal idle once after 500ms in DeltaChatTransport unless superseded", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "minai-idle-retransmit-"));
+    try {
+      const realtimeFrames: Array<{ msgId: number; kind: string }> = [];
+      let nextMsgId = 600;
+      const fakeDc = {
+        rpc: {
+          getFullChatById: async () => ({
+            chatType: "Single",
+            selfInGroup: false,
+            contactIds: [10],
+            pastContactIds: [],
+            isContactRequest: false,
+            isDeviceChat: false,
+            isSelfTalk: false,
+            name: "Marc",
+          }),
+          getContact: async () => ({ address: "marc@example.com" }),
+          sendMsg: async () => nextMsgId++,
+          sendWebxdcRealtimeData: async (_acc: number, msgId: number, data: number[]) => {
+            const payload = JSON.parse(
+              new TextDecoder().decode(Uint8Array.from(data).subarray(REALTIME_HEADER_BYTES)),
+            ) as { kind: string };
+            realtimeFrames.push({ msgId, kind: payload.kind });
+          },
+          sendWebxdcRealtimeAdvertisement: async () => {},
+          setConfig: async () => {},
+          stopIo: async () => {},
+        },
+        close: () => {},
+      };
+
+      const transport = new DeltaChatTransport(fakeDc as any, {
+        accountsDir: join(dir, "accounts"),
+        tempDir: join(dir, "tmp"),
+        botName: "Minai",
+        allowedContacts: new Set(["marc@example.com"]),
+      });
+
+      try {
+        await transport.sendPresence(10, "waiting_for_user", "Waiting...", 15000);
+        realtimeFrames.length = 0;
+
+        await transport.sendPresence(10, "idle");
+        assert.equal(realtimeFrames.filter((f) => f.kind === "idle").length, 1);
+
+        await waitFor(() => realtimeFrames.filter((f) => f.kind === "idle").length === 2, 1_500);
+        assert.equal(realtimeFrames.filter((f) => f.kind === "idle").length, 2);
+
+        // Superseding an idle with a new presence cancels the pending 500ms idle retransmit.
+        realtimeFrames.length = 0;
+        await transport.sendPresence(10, "idle");
+        assert.equal(realtimeFrames.filter((f) => f.kind === "idle").length, 1);
+
+        await transport.sendPresence(10, "thinking", "Thinking...", 10000);
+        await new Promise((r) => setTimeout(r, 700));
+        assert.equal(
+          realtimeFrames.filter((f) => f.kind === "idle").length,
+          1,
+          "superseded idle must not retransmit after 500ms",
+        );
+        assert.ok(realtimeFrames.some((f) => f.kind === "thinking"));
+      } finally {
+        await transport.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("clears waiting_for_user to idle when cancelling an ask_user card in a background task that replies NO_REPLY", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "minai-presence-bg-cancel-"));
+    try {
+      const faux = fauxProvider();
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const model = faux.getModel();
+
+      let mainTurn = 0;
+      let bgTurn = 0;
+      const responder = (ctx: { messages: unknown[] }) => {
+        const isBg = JSON.stringify(ctx.messages).includes("[Background task");
+        if (!isBg) {
+          mainTurn += 1;
+          if (mainTurn === 1) {
+            return fauxAssistantMessage(
+              [
+                fauxToolCall("spawn_task", {
+                  kind: "local",
+                  title: "Comprovar servidor",
+                  brief: "Pregunta a l'usuari abans de continuar.",
+                }),
+              ],
+              { stopReason: "toolUse" },
+            );
+          }
+          return fauxAssistantMessage("NO_REPLY");
+        }
+        bgTurn += 1;
+        if (bgTurn === 1) {
+          return fauxAssistantMessage(
+            [
+              fauxToolCall("ask_user", {
+                prompt: "Vols continuar?",
+                options: [{ id: "yes", label: "Sí" }, { id: "no", label: "No" }],
+              }),
+            ],
+            { stopReason: "toolUse" },
+          );
+        }
+        return fauxAssistantMessage("NO_REPLY");
+      };
+      faux.setResponses(Array.from({ length: 8 }, () => responder));
+
+      let nextMsgId = 300;
+      const askCards: Array<{ msgId: number; chatId: number; snapshot: AskSnapshot }> = [];
+      const askUpdates: Array<{ msgId: number; chatId: number; snapshot: AskSnapshot }> = [];
+      const taskUpdates: Array<{ msgId: number; chatId: number; snapshot: AssistantTaskSnapshot }> = [];
+      const presences: Array<{ chatId: number; kind: PresenceKind; label?: string }> = [];
+
+      const messenger: BotMessenger = {
+        accountId: 1,
+        sendText: async () => nextMsgId++,
+        sendAskCard: async (chatId, _cardId, snapshot) => {
+          const msgId = nextMsgId++;
+          askCards.push({ msgId, chatId, snapshot });
+          return msgId;
+        },
+        sendAskUpdate: async (chatId, msgId, snapshot) => {
+          askUpdates.push({ msgId, chatId, snapshot });
+        },
+        sendAssistantTaskCard: async () => nextMsgId++,
+        sendAssistantTaskUpdate: async (chatId, msgId, snapshot) => {
+          taskUpdates.push({ msgId, chatId, snapshot });
+        },
+        sendPresence: async (chatId, kind, label) => {
+          presences.push({ chatId, kind, ...(label !== undefined ? { label } : {}) });
+        },
+        fetchWebxdcUpdates: async () => [],
+      };
+
+      const agent = await AskBotAgent.open({
+        sqlitePath: join(dir, "bot.sqlite"),
+        models,
+        model: { provider: model.provider, modelId: model.id },
+        messenger,
+        tools: [],
+      });
+
+      try {
+        await agent.handleIncomingText(10, 1, "comprova el servidor");
+        await waitFor(() => askCards.length === 1);
+        await waitFor(() => presences.some((p) => p.kind === "waiting_for_user"));
+
+        const card = askCards[0]!;
+        const beforeCancelCount = presences.length;
+        const res = await agent.handleWebxdcUpdate(10, card.msgId, 2, {
+          v: 1,
+          action: "dismiss",
+          baseSeq: card.snapshot.seq,
+        });
+        assert.equal(res, "delivered");
+
+        await waitFor(() => taskUpdates.some((u) => u.snapshot.state === "done"));
+        assert.ok(askUpdates.some((u) => u.msgId === card.msgId && u.snapshot.state === "cancelled"));
+
+        const afterCancel = presences.slice(beforeCancelCount);
+        assert.ok(afterCancel.some((p) => p.kind === "idle"));
+        assert.equal(presences.at(-1)?.kind, "idle");
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("clears waiting_for_user to idle and cancels open child-conversation cards when stopping a background task", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "minai-presence-bg-stop-"));
+    try {
+      const faux = fauxProvider();
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const model = faux.getModel();
+
+      let mainTurn = 0;
+      const responder = (ctx: { messages: unknown[] }) => {
+        const isBg = JSON.stringify(ctx.messages).includes("[Background task");
+        if (!isBg) {
+          mainTurn += 1;
+          if (mainTurn === 1) {
+            return fauxAssistantMessage(
+              [
+                fauxToolCall("spawn_task", {
+                  kind: "local",
+                  title: "Tasca llarga",
+                  brief: "Demana confirmació a l'usuari.",
+                }),
+              ],
+              { stopReason: "toolUse" },
+            );
+          }
+          return fauxAssistantMessage("NO_REPLY");
+        }
+        return fauxAssistantMessage(
+          [
+            fauxToolCall("ask_user", {
+              prompt: "Quina opció vols?",
+              options: [{ id: "a", label: "A" }, { id: "b", label: "B" }],
+            }),
+          ],
+          { stopReason: "toolUse" },
+        );
+      };
+      faux.setResponses(Array.from({ length: 8 }, () => responder));
+
+      let nextMsgId = 400;
+      const askCards: Array<{ msgId: number; chatId: number; snapshot: AskSnapshot }> = [];
+      const askUpdates: Array<{ msgId: number; chatId: number; snapshot: AskSnapshot }> = [];
+      const taskCards: Array<{ msgId: number; chatId: number; snapshot: AssistantTaskSnapshot }> = [];
+      const taskUpdates: Array<{ msgId: number; chatId: number; snapshot: AssistantTaskSnapshot }> = [];
+      const presences: Array<{ chatId: number; kind: PresenceKind }> = [];
+
+      const messenger: BotMessenger = {
+        accountId: 1,
+        sendText: async () => nextMsgId++,
+        sendAskCard: async (chatId, _cardId, snapshot) => {
+          const msgId = nextMsgId++;
+          askCards.push({ msgId, chatId, snapshot });
+          return msgId;
+        },
+        sendAskUpdate: async (chatId, msgId, snapshot) => {
+          askUpdates.push({ msgId, chatId, snapshot });
+        },
+        sendAssistantTaskCard: async (chatId, _taskId, snapshot) => {
+          const msgId = nextMsgId++;
+          taskCards.push({ msgId, chatId, snapshot });
+          return msgId;
+        },
+        sendAssistantTaskUpdate: async (chatId, msgId, snapshot) => {
+          taskUpdates.push({ msgId, chatId, snapshot });
+        },
+        sendPresence: async (chatId, kind) => {
+          presences.push({ chatId, kind });
+        },
+        fetchWebxdcUpdates: async () => [],
+      };
+
+      const agent = await AskBotAgent.open({
+        sqlitePath: join(dir, "bot.sqlite"),
+        models,
+        model: { provider: model.provider, modelId: model.id },
+        messenger,
+        tools: [],
+      });
+
+      try {
+        await agent.handleIncomingText(10, 1, "engega la tasca llarga");
+        await waitFor(() => askCards.length === 1 && taskCards.length === 1);
+        await waitFor(() => presences.some((p) => p.kind === "waiting_for_user"));
+
+        const beforeStopCount = presences.length;
+        const stopRes = await agent.handleWebxdcUpdate(10, taskCards[0]!.msgId, 2, {
+          v: 1,
+          action: "stop",
+        });
+        assert.equal(stopRes, "delivered");
+
+        assert.ok(askUpdates.some((u) => u.msgId === askCards[0]!.msgId && u.snapshot.state === "cancelled"));
+        assert.ok(taskUpdates.some((u) => u.msgId === taskCards[0]!.msgId && u.snapshot.state === "stopped"));
+
+        const afterStop = presences.slice(beforeStopCount);
+        assert.ok(afterStop.some((p) => p.kind === "idle"));
+        assert.equal(presences.at(-1)?.kind, "idle");
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does NOT prematurely clear waiting_for_user when cancelling one card while another card remains open in the same chat", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "minai-presence-multi-card-"));
+    try {
+      const faux = fauxProvider();
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const model = faux.getModel();
+
+      let mainTurn = 0;
+      let bg1Turn = 0;
+      let bg2Turn = 0;
+      const responder = (ctx: { messages: unknown[] }) => {
+        const serialized = JSON.stringify(ctx.messages);
+        if (serialized.includes("Brief U")) {
+          bg1Turn += 1;
+          if (bg1Turn === 1) {
+            return fauxAssistantMessage(
+              [
+                fauxToolCall("ask_user", {
+                  prompt: "Pregunta 1",
+                  options: [{ id: "a", label: "A" }],
+                }),
+              ],
+              { stopReason: "toolUse" },
+            );
+          }
+          return fauxAssistantMessage("NO_REPLY");
+        }
+        if (serialized.includes("Brief Dos")) {
+          bg2Turn += 1;
+          if (bg2Turn === 1) {
+            return fauxAssistantMessage(
+              [
+                fauxToolCall("ask_user", {
+                  prompt: "Pregunta 2",
+                  options: [{ id: "b", label: "B" }],
+                }),
+              ],
+              { stopReason: "toolUse" },
+            );
+          }
+          return fauxAssistantMessage("NO_REPLY");
+        }
+        mainTurn += 1;
+        if (mainTurn === 1) {
+          return fauxAssistantMessage(
+            [
+              fauxToolCall("spawn_task", {
+                kind: "local",
+                title: "Tasca 1",
+                brief: "Brief U",
+              }),
+              fauxToolCall("spawn_task", {
+                kind: "local",
+                title: "Tasca 2",
+                brief: "Brief Dos",
+              }),
+            ],
+            { stopReason: "toolUse" },
+          );
+        }
+        return fauxAssistantMessage("NO_REPLY");
+      };
+      faux.setResponses(Array.from({ length: 12 }, () => responder));
+
+      let nextMsgId = 500;
+      const askCards: Array<{ msgId: number; chatId: number; snapshot: AskSnapshot }> = [];
+      const askUpdates: Array<{ msgId: number; chatId: number; snapshot: AskSnapshot }> = [];
+      const taskUpdates: Array<{ msgId: number; chatId: number; snapshot: AssistantTaskSnapshot }> = [];
+      const presences: Array<{ chatId: number; kind: PresenceKind }> = [];
+
+      const messenger: BotMessenger = {
+        accountId: 1,
+        sendText: async () => nextMsgId++,
+        sendAskCard: async (chatId, _cardId, snapshot) => {
+          const msgId = nextMsgId++;
+          askCards.push({ msgId, chatId, snapshot });
+          return msgId;
+        },
+        sendAskUpdate: async (chatId, msgId, snapshot) => {
+          askUpdates.push({ msgId, chatId, snapshot });
+        },
+        sendAssistantTaskCard: async () => nextMsgId++,
+        sendAssistantTaskUpdate: async (chatId, msgId, snapshot) => {
+          taskUpdates.push({ msgId, chatId, snapshot });
+        },
+        sendPresence: async (chatId, kind) => {
+          presences.push({ chatId, kind });
+        },
+        fetchWebxdcUpdates: async () => [],
+      };
+
+      const agent = await AskBotAgent.open({
+        sqlitePath: join(dir, "bot.sqlite"),
+        models,
+        model: { provider: model.provider, modelId: model.id },
+        messenger,
+        tools: [],
+      });
+
+      try {
+        await agent.handleIncomingText(10, 1, "llança dues tasques");
+        await waitFor(() => askCards.length === 2);
+
+        const firstCard = askCards[0]!;
+        const secondCard = askCards[1]!;
+
+        // Cancel only the first card while the second card is still open.
+        const beforeFirstCancel = presences.length;
+        const res1 = await agent.handleWebxdcUpdate(10, firstCard.msgId, 2, {
+          v: 1,
+          action: "dismiss",
+          baseSeq: firstCard.snapshot.seq,
+        });
+        assert.equal(res1, "delivered");
+        await waitFor(() => taskUpdates.some((u) => u.snapshot.state === "done"));
+
+        const afterFirstCancel = presences.slice(beforeFirstCancel);
+        assert.equal(
+          afterFirstCancel.some((p) => p.kind === "idle"),
+          false,
+          "must not emit idle while second card is still open",
+        );
+
+        // Now cancel the second card -> all cards closed, presence clears to idle.
+        const beforeSecondCancel = presences.length;
+        const res2 = await agent.handleWebxdcUpdate(10, secondCard.msgId, 2, {
+          v: 1,
+          action: "dismiss",
+          baseSeq: secondCard.snapshot.seq,
+        });
+        assert.equal(res2, "delivered");
+        await waitFor(() => presences.slice(beforeSecondCancel).some((p) => p.kind === "idle"));
+        assert.equal(presences.at(-1)?.kind, "idle");
       } finally {
         await agent.close();
       }
