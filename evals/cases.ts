@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { defineTool } from "@earendil-works/pi-durable";
-import { obj, str, type Static } from "@earendil-works/pi-schema";
+import { arr, obj, str, type Static } from "@earendil-works/pi-schema";
 import type { RegisteredBotTool } from "../src/tools.ts";
 import { createEvalEnv, waitFor, type EvalModelConfig, type RecordedToolCall, type TimelineEvent } from "./harness.ts";
 
