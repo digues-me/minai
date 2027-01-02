@@ -1,7 +1,6 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { createModels, createProvider, type MutableModels } from "@earendil-works/pi-ai/models";
 import { FileCredentialStore } from "./auth.ts";
-import { buildHtmlCardXdc } from "./html-card.ts";
 import { isSensitiveLocalPath, SecretManager } from "./secrets.ts";
 import { buildTerminalSecretSnapshot, type SecretSnapshot } from "agent-chat-controls";
 import { spawn } from "node:child_process";
@@ -53,7 +52,6 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { arr, bool, lit, map, num, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
@@ -483,21 +481,6 @@ const SecretDeleteParams = obj({
 });
 
 // --- ask_user tool schema (strictly kind: "question", single or 2..4 batch) ---
-
-const SendHtmlCardParams = obj({
-  title: str({ description: "Short card title shown in header and chat preview (e.g. 'Resum mensual', 'Comparativa vols')" }),
-  html: str({
-    description:
-      "Clean static HTML body fragment (no <script> or external URLs). Built-in Apple-clean light/dark CSS provides: .kpi-grid + .kpi (.kpi-label, .kpi-value), table (th/td with class='num' for right-aligned numbers), .badge.ok / .badge.warn / .badge.bad, h2, h3, ul, .muted, .divider.",
-  }),
-  aspectRatio: opt(
-    num({
-      description:
-        "Width/height ratio in 0.5..3.0 (viewport is 360px wide). Use 0.5 for tall tables/dashboards (720px tall), 0.75 for medium summaries (480px, default), 1.2 for compact KPIs (300px).",
-    }),
-  ),
-  caption: opt(str({ description: "Optional 1-2 line plain-text summary shown with the card" })),
-});
 
 const AskUserOptionSchema = obj({
   id: str({ description: "1-32 ASCII chars [A-Za-z0-9_-]" }),
@@ -1601,6 +1584,168 @@ export interface AskBotOptions {
   readonly forms?: FormManager;
 }
 
+interface PresenceCardDeps {
+  readonly harness: Harness;
+  readonly messenger: BotMessenger;
+  readonly secrets?: SecretManager;
+  readonly forms?: FormManager;
+}
+
+async function clearWaitingPresenceIfNoOpenCards(
+  deps: PresenceCardDeps,
+  chatId: number,
+  ctx: Context,
+): Promise<void> {
+  const state = await deps.harness.snapshot(BotStateDoc, ctx);
+  const hasOpenAskOrApproval = Object.values(state?.cards ?? {}).some(
+    (c) => c.chatId === chatId && !c.closed,
+  );
+  if (hasOpenAskOrApproval) return;
+
+  const hasOpenSecretDoc = Object.values(state?.secretCards ?? {}).some(
+    (s) => s.chatId === chatId,
+  );
+  if (hasOpenSecretDoc) return;
+
+  if (deps.secrets?.hasPendingForChat(chatId)) return;
+  if (deps.forms?.hasPendingForChat(chatId)) return;
+
+  await deps.messenger.sendPresence?.(chatId, "idle");
+}
+
+async function cancelSleepingSignals(
+  harness: Harness,
+  query: { conversationId?: ConversationId },
+  mode: "cancelled" | "expired",
+  context: Context,
+): Promise<number> {
+  let signalled = 0;
+  await harness.commit(async (tx) => {
+    let cursor: Readonly<Record<string, import("@earendil-works/chord/json").JsonValue>> | undefined;
+    for (let pageIdx = 0; pageIdx < 20; pageIdx += 1) {
+      const page = await tx.scanTasks({ ...query, status: "sleeping" }, 50, cursor);
+      for (const task of page.items) {
+        const stateObj = task.state as { signals?: ReadonlyArray<{ signal?: string; key?: string }> } | null;
+        const waits = stateObj?.signals;
+        if (!Array.isArray(waits) || waits.length === 0) continue;
+        for (const wait of waits) {
+          if (!wait.signal || !wait.key) continue;
+          if (wait.signal === SecretSignal.name) {
+            await tx.signal(task.id, SecretSignal, wait.key, { outcome: mode });
+            signalled += 1;
+          } else if (wait.signal === FormSignal.name) {
+            await tx.signal(task.id, FormSignal, wait.key, { outcome: mode });
+            signalled += 1;
+          } else if (mode === "cancelled" && wait.signal === QuestionSignal.name) {
+            await tx.signal(task.id, QuestionSignal, wait.key, { outcome: "cancelled" });
+            signalled += 1;
+          } else if (mode === "cancelled" && wait.signal === ApprovalSignal.name) {
+            await tx.signal(task.id, ApprovalSignal, wait.key, { decision: "cancelled" });
+            signalled += 1;
+          }
+        }
+      }
+      if (!page.next || page.items.length === 0) break;
+      cursor = page.next;
+    }
+  }, context);
+  return signalled;
+}
+
+async function cancelOpenCardsForConversationImpl(
+  deps: PresenceCardDeps,
+  conversationId: ConversationId,
+  context: Context,
+): Promise<void> {
+  const state = await deps.harness.snapshot(BotStateDoc, context);
+  if (!state) return;
+
+  const affectedChats = new Set<number>();
+  let cancelledAny = false;
+
+  const openCards = Object.values(state.cards).filter(
+    (c) => c.conversationId === conversationId && !c.closed,
+  );
+  for (const card of openCards) {
+    cancelledAny = true;
+    affectedChats.add(card.chatId);
+    const terminal = buildTerminalSnapshot(card.snapshot, { state: "cancelled" });
+    await deps.messenger.sendAskUpdate(card.chatId, card.msgId, terminal, false).catch(() => {});
+    await deps.harness.commit(async (tx) => {
+      const doc = await tx.doc(BotStateDoc);
+      const current = doc.cards[card.signalKey];
+      if (!current || current.closed) return;
+      const cloned = JSON.parse(JSON.stringify(current)) as StoredCard;
+      doc.cards[card.signalKey] = { ...cloned, closed: true };
+    }, context);
+    if (card.kind === "approval") {
+      await deps.harness
+        .signal(
+          card.taskId as TaskId,
+          ApprovalSignal,
+          card.signalKey,
+          { decision: "cancelled" },
+          context,
+        )
+        .catch(() => {});
+    } else {
+      await deps.harness
+        .signal(
+          card.taskId as TaskId,
+          QuestionSignal,
+          card.signalKey,
+          { outcome: "cancelled" },
+          context,
+        )
+        .catch(() => {});
+    }
+  }
+
+  const openSecrets = Object.values(state.secretCards ?? {}).filter(
+    (s) => s.conversationId !== undefined && s.conversationId === Number(conversationId),
+  );
+  for (const secretCard of openSecrets) {
+    cancelledAny = true;
+    affectedChats.add(secretCard.chatId);
+    const closed = deps.secrets?.closePendingCard(secretCard.cardId, "cancelled");
+    await deps.harness.commit(async (tx) => {
+      const rawTaskId = secretCard.taskId ?? secretCard.cardId.replace(/^secret:/, "");
+      const numericTaskId = Number(rawTaskId);
+      if (Number.isFinite(numericTaskId) && numericTaskId > 0) {
+        await tx.signal(numericTaskId as TaskId, SecretSignal, secretCard.cardId, { outcome: "cancelled" });
+      }
+      const doc = await tx.doc(BotStateDoc);
+      if (doc.secretCards) delete doc.secretCards[secretCard.cardId];
+    }, context);
+    if (deps.messenger.sendSecretUpdate) {
+      const terminal = closed?.terminalSnapshot ?? buildTerminalSecretSnapshot(secretCard.snapshot, "cancelled");
+      await deps.messenger.sendSecretUpdate(secretCard.chatId, secretCard.msgId, terminal, false).catch(() => {});
+    }
+  }
+
+  if (deps.forms) {
+    const formChats = await deps.forms.cancelPendingForConversation(Number(conversationId)).catch(() => []);
+    for (const formChatId of formChats) {
+      cancelledAny = true;
+      affectedChats.add(formChatId);
+    }
+  }
+
+  // Also wake any sleeping durable signal (including forms or already-orphaned secrets) in this conversation.
+  const signalled = await cancelSleepingSignals(deps.harness, { conversationId }, "cancelled", context).catch(() => 0);
+  if (signalled > 0) {
+    cancelledAny = true;
+    const convChatId = state.chatByConversation[conversationId];
+    if (convChatId !== undefined) affectedChats.add(convChatId);
+  }
+
+  if (cancelledAny) {
+    for (const chatId of affectedChats) {
+      await clearWaitingPresenceIfNoOpenCards(deps, chatId, context);
+    }
+  }
+}
+
 export class AskBotAgent {
   readonly #harness: Harness;
   readonly #models: Models;
@@ -1893,6 +2038,16 @@ export class AskBotAgent {
       return harnessRef;
     };
 
+    const presenceDeps = (): PresenceCardDeps => ({
+      harness: getHarness(),
+      messenger: options.messenger,
+      secrets: options.secrets,
+      forms: options.forms,
+    });
+
+    const clearWaitingPresence = (chatId: number, ctx: Context): Promise<void> =>
+      clearWaitingPresenceIfNoOpenCards(presenceDeps(), chatId, ctx);
+
     const closeCardAndEcho = async (
       cardId: string,
       outcome: TerminalOutcome,
@@ -1914,6 +2069,8 @@ export class AskBotAgent {
         const cloned = JSON.parse(JSON.stringify(current)) as StoredCard;
         doc.cards[cardId] = { ...cloned, closed: true };
       }, ctx);
+
+      await clearWaitingPresence(card.chatId, ctx);
     };
 
     const resolveChatIdForConversation = async (
@@ -2082,6 +2239,8 @@ export class AskBotAgent {
             }
             if (isInteractiveChat || !isNoReply) {
               await options.messenger.sendPresence?.(chatId, "done", undefined, 4000);
+            } else {
+              await clearWaitingPresence(chatId, ctx);
             }
           }
 
@@ -2180,7 +2339,12 @@ export class AskBotAgent {
       ctx: Context,
     ): Promise<void> => {
       const harness = getHarness();
-      let claimed: { chatId: number; msgId?: number; snap: ReturnType<typeof buildAssistantTaskSnapshot> } | null = null;
+      let claimed: {
+        chatId: number;
+        msgId?: number;
+        childConversationId?: number;
+        snap: ReturnType<typeof buildAssistantTaskSnapshot>;
+      } | null = null;
       await harness.commit(async (tx) => {
         const doc = await tx.doc(BotStateDoc);
         const cur = doc.tasksById?.[taskId];
@@ -2213,7 +2377,12 @@ export class AskBotAgent {
           }
           delete doc.tasksById[oldId];
         }
-        claimed = { chatId: cur.chatId, msgId: cur.msgId, snap };
+        claimed = {
+          chatId: cur.chatId,
+          msgId: cur.msgId,
+          childConversationId: cur.childConversationId,
+          snap,
+        };
       }, ctx);
 
       narratorThrottleByTask.delete(taskId);
@@ -2224,14 +2393,25 @@ export class AskBotAgent {
       const toSend = claimed as {
         chatId: number;
         msgId?: number;
+        childConversationId?: number;
         snap: ReturnType<typeof buildAssistantTaskSnapshot>;
       } | null;
-      if (toSend?.msgId !== undefined) {
-        try {
-          await options.messenger.sendAssistantTaskUpdate?.(toSend.chatId, toSend.msgId, toSend.snap, false);
-        } catch {
-          // Best-effort delivery; durable terminal state is already claimed.
+      if (toSend) {
+        if (terminalState === "stopped" && toSend.childConversationId !== undefined) {
+          await cancelOpenCardsForConversationImpl(
+            presenceDeps(),
+            toSend.childConversationId as ConversationId,
+            ctx,
+          ).catch(() => {});
         }
+        if (toSend.msgId !== undefined) {
+          try {
+            await options.messenger.sendAssistantTaskUpdate?.(toSend.chatId, toSend.msgId, toSend.snap, false);
+          } catch {
+            // Best-effort delivery; durable terminal state is already claimed.
+          }
+        }
+        await clearWaitingPresence(toSend.chatId, ctx);
       }
     };
 
@@ -2721,6 +2901,13 @@ export class AskBotAgent {
           return {
             output: [{ type: "text", text: `Task "${args.taskId}" is already finished or unknown in this chat.` }],
           };
+        }
+        if (rec.childConversationId !== undefined) {
+          await cancelOpenCardsForConversationImpl(
+            presenceDeps(),
+            rec.childConversationId as ConversationId,
+            ctx,
+          ).catch(() => {});
         }
         await harness.abortTask(Number(rec.taskId) as TaskId, ctx);
         await finalizeTaskCard(rec.taskId, "stopped", "Aturada", ctx);
@@ -3421,12 +3608,24 @@ export class AskBotAgent {
             if (closed && options.messenger.sendSecretUpdate) {
               await options.messenger.sendSecretUpdate(closed.chatId, closed.msgId, closed.terminalSnapshot, false);
             }
+            const chatId = closed?.chatId ?? (await resolveChatIdForConversation(api.conversationId, ctx));
+            if (chatId !== undefined) await clearWaitingPresence(chatId, ctx);
             return {
               output: [{ type: "text", text: "The secret request timed out. Do not ask for the secret in plain chat." }],
             };
           }
 
           if (signalState.value.outcome === "cancelled") {
+            const closed = secretManager.closePendingCard(cardId, "cancelled");
+            await getHarness().commit(async (tx) => {
+              const doc = await tx.doc(BotStateDoc);
+              if (doc.secretCards) delete doc.secretCards[cardId];
+            }, ctx);
+            if (closed && options.messenger.sendSecretUpdate) {
+              await options.messenger.sendSecretUpdate(closed.chatId, closed.msgId, closed.terminalSnapshot, false);
+            }
+            const chatId = closed?.chatId ?? (await resolveChatIdForConversation(api.conversationId, ctx));
+            if (chatId !== undefined) await clearWaitingPresence(chatId, ctx);
             return {
               output: [
                 {
@@ -3436,6 +3635,9 @@ export class AskBotAgent {
               ],
             };
           }
+
+          const receivedChatId = await resolveChatIdForConversation(api.conversationId, ctx);
+          if (receivedChatId !== undefined) await clearWaitingPresence(receivedChatId, ctx);
 
           const ref = signalState.value.ref ?? "";
           const shortId = ref.startsWith("secret://") ? ref.slice("secret://".length) : ref;
@@ -3973,6 +4175,7 @@ export class AskBotAgent {
                 cardId,
                 chatId,
                 msgId,
+                conversationId: Number(api.conversationId),
                 snapshot: created.snapshot,
                 expiresAtMs: created.expiresAtMs,
                 onSignal: (res) => {
@@ -4001,12 +4204,18 @@ export class AskBotAgent {
             };
           }
 
+          const formChatId = await resolveChatIdForConversation(api.conversationId, ctx);
           if (signalState.kind === "expired" || signalState.value.outcome === "expired") {
+            await formManager.cancelPending(cardId, "expired").catch(() => {});
+            if (formChatId !== undefined) await clearWaitingPresence(formChatId, ctx);
             return { output: [{ type: "text", text: "The form expired before the user submitted it." }] };
           }
           if (signalState.value.outcome === "cancelled") {
+            await formManager.cancelPending(cardId, "cancelled").catch(() => {});
+            if (formChatId !== undefined) await clearWaitingPresence(formChatId, ctx);
             return { output: [{ type: "text", text: "The user dismissed the form." }] };
           }
+          if (formChatId !== undefined) await clearWaitingPresence(formChatId, ctx);
           return {
             output: [{ type: "text", text: signalState.value.valuesJson ?? "{}" }],
           };
@@ -4016,53 +4225,8 @@ export class AskBotAgent {
       policyByTool.set("ask_form", { risk: "read" });
     }
 
-    const sendHtmlCardTool = options.messenger.sendFile
-      ? defineTool({
-          name: "send_html_card",
-          description:
-            "Send a clean native visual HTML card inline in chat (rendered in Light/Dark Mode at 360px width, tappable for full-screen view). Use whenever presenting tables, financial/budget breakdowns, product/travel/price comparisons, schedules, or multi-category summaries that would otherwise become a dense wall of text. Write concise semantic HTML using built-in classes (.kpi-grid, .kpi, .kpi-label, .kpi-value, table, .num, .badge.ok/.warn/.bad, h2, ul, .muted). Never include raw UUIDs or internal IDs unless asked.",
-          parameters: SendHtmlCardParams,
-          replay: "safe",
-          execute: async (args: Static<typeof SendHtmlCardParams>, api, ctx) => {
-            const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
-            if (chatId === undefined) {
-              return { output: [{ type: "text", text: "Error: no Delta Chat room bound to this conversation." }], isError: true };
-            }
-            const cleanTitle = options.secrets ? options.secrets.scrubText(args.title) : args.title;
-            const cleanHtml = options.secrets ? options.secrets.scrubText(args.html) : args.html;
-            const cleanCaption = args.caption && options.secrets ? options.secrets.scrubText(args.caption) : args.caption;
-            const built = buildHtmlCardXdc({
-              title: cleanTitle,
-              html: cleanHtml,
-              aspectRatio: args.aspectRatio,
-            });
-            const tmpBase = options.workspaceDir ? resolve(options.workspaceDir, ".tmp") : tmpdir();
-            mkdirSync(tmpBase, { recursive: true, mode: 0o700 });
-            if (options.workspaceDir) {
-              pruneInboxDir(tmpBase);
-            }
-            const digest = createHash("sha256").update(built.zip).digest("hex").slice(0, 8);
-            const filePath = join(tmpBase, `${Date.now()}-${digest}-${built.filename}`);
-            writeFileSync(filePath, built.zip, { mode: 0o600 });
-            const msgId = await options.messenger.sendFile!(chatId, filePath, {
-              filename: built.filename,
-              ...(cleanCaption?.trim() ? { caption: cleanCaption.trim() } : {}),
-            });
-            return {
-              output: [
-                {
-                  type: "text",
-                  text: `Sent HTML card "${cleanTitle}" (${built.filename}, ${built.reservedHeightPx}px tall, msgId=${msgId}).`,
-                },
-              ],
-            };
-          },
-        })
-      : undefined;
-
     const builtInTools = [
       askUserTool,
-      ...(sendHtmlCardTool ? [sendHtmlCardTool] : []),
       ...secretTools,
       ...formTools,
       spawnTaskTool,
@@ -4078,9 +4242,6 @@ export class AskBotAgent {
       ...(hasUpdateWorkspaceDocTool || !options.workspaceDir ? [] : [updateWorkspaceDocTool]),
     ];
     policyByTool.set("spawn_task", { risk: "read" });
-    if (sendHtmlCardTool) {
-      policyByTool.set("send_html_card", { risk: "read" });
-    }
     policyByTool.set("task_status", { risk: "read" });
     policyByTool.set("task_steer", { risk: "read" });
     policyByTool.set("task_stop", { risk: "read" });
@@ -4886,9 +5047,6 @@ export class AskBotAgent {
 
             if (state.kind === "expired") {
               await closeCardAndEcho(signalKey, { state: "expired" }, ctx);
-              if (activeChatId !== undefined && !isMainInteractiveChat) {
-                await options.messenger.sendPresence?.(activeChatId, "idle");
-              }
               return { block: "Approval expired" };
             }
 
@@ -4949,27 +5107,20 @@ export class AskBotAgent {
                 { state: "answered", options: [isAlways ? "approve_always" : "approve"] },
                 ctx,
               );
-              if (activeChatId !== undefined) {
-                if (isMainInteractiveChat) {
-                  const pMsgs = getSystemMessages(resolveChatLocale(activeChatId));
-                  await options.messenger.sendPresence?.(
-                    activeChatId,
-                    "working",
-                    pMsgs.presenceWorking,
-                    10000,
-                  );
-                } else {
-                  await options.messenger.sendPresence?.(activeChatId, "idle");
-                }
+              if (activeChatId !== undefined && isMainInteractiveChat) {
+                const pMsgs = getSystemMessages(resolveChatLocale(activeChatId));
+                await options.messenger.sendPresence?.(
+                  activeChatId,
+                  "working",
+                  pMsgs.presenceWorking,
+                  10000,
+                );
               }
               return undefined;
             }
 
             if (state.value.decision === "cancelled") {
               await closeCardAndEcho(signalKey, { state: "cancelled" }, ctx);
-              if (activeChatId !== undefined && !isMainInteractiveChat) {
-                await options.messenger.sendPresence?.(activeChatId, "idle");
-              }
               return { block: "Approval cancelled" };
             }
 
@@ -4979,9 +5130,6 @@ export class AskBotAgent {
               { state: "answered", options: ["deny"] },
               ctx,
             );
-            if (activeChatId !== undefined && !isMainInteractiveChat) {
-              await options.messenger.sendPresence?.(activeChatId, "idle");
-            }
             return { block: "Action denied by user" };
           },
           afterTool: async (call, result, api, ctx) => {
@@ -5802,42 +5950,25 @@ export class AskBotAgent {
     return (finalState?.chats[key] ?? created.id) as ConversationId;
   }
 
-  async #cancelSleepingSignals(
+  #presenceDeps(): PresenceCardDeps {
+    return {
+      harness: this.#harness,
+      messenger: this.#messenger,
+      secrets: this.#secrets,
+      forms: this.#forms,
+    };
+  }
+
+  #clearWaitingPresence(chatId: number, context: Context = BACKGROUND_CONTEXT): Promise<void> {
+    return clearWaitingPresenceIfNoOpenCards(this.#presenceDeps(), chatId, context);
+  }
+
+  #cancelSleepingSignals(
     query: { conversationId?: ConversationId },
     mode: "cancelled" | "expired",
     context: Context,
   ): Promise<number> {
-    let signalled = 0;
-    await this.#harness.commit(async (tx) => {
-      let cursor: Readonly<Record<string, import("@earendil-works/chord/json").JsonValue>> | undefined;
-      for (let pageIdx = 0; pageIdx < 20; pageIdx += 1) {
-        const page = await tx.scanTasks({ ...query, status: "sleeping" }, 50, cursor);
-        for (const task of page.items) {
-          const stateObj = task.state as { signals?: ReadonlyArray<{ signal?: string; key?: string }> } | null;
-          const waits = stateObj?.signals;
-          if (!Array.isArray(waits) || waits.length === 0) continue;
-          for (const wait of waits) {
-            if (!wait.signal || !wait.key) continue;
-            if (wait.signal === SecretSignal.name) {
-              await tx.signal(task.id, SecretSignal, wait.key, { outcome: mode });
-              signalled += 1;
-            } else if (wait.signal === FormSignal.name) {
-              await tx.signal(task.id, FormSignal, wait.key, { outcome: mode });
-              signalled += 1;
-            } else if (mode === "cancelled" && wait.signal === QuestionSignal.name) {
-              await tx.signal(task.id, QuestionSignal, wait.key, { outcome: "cancelled" });
-              signalled += 1;
-            } else if (mode === "cancelled" && wait.signal === ApprovalSignal.name) {
-              await tx.signal(task.id, ApprovalSignal, wait.key, { decision: "cancelled" });
-              signalled += 1;
-            }
-          }
-        }
-        if (!page.next || page.items.length === 0) break;
-        cursor = page.next;
-      }
-    }, context);
-    return signalled;
+    return cancelSleepingSignals(this.#harness, query, mode, context);
   }
 
   /**
@@ -5848,58 +5979,7 @@ export class AskBotAgent {
     conversationId: ConversationId,
     context: Context = BACKGROUND_CONTEXT,
   ): Promise<void> {
-    const state = await this.#harness.snapshot(BotStateDoc, context);
-    if (!state) return;
-
-    const openCards = Object.values(state.cards).filter(
-      (c) => c.conversationId === conversationId && !c.closed,
-    );
-    for (const card of openCards) {
-      if (card.kind === "approval") {
-        await this.#harness
-          .signal(
-            card.taskId as TaskId,
-            ApprovalSignal,
-            card.signalKey,
-            { decision: "cancelled" },
-            context,
-          )
-          .catch(() => {});
-      } else {
-        await this.#harness
-          .signal(
-            card.taskId as TaskId,
-            QuestionSignal,
-            card.signalKey,
-            { outcome: "cancelled" },
-            context,
-          )
-          .catch(() => {});
-      }
-    }
-
-    const openSecrets = Object.values(state.secretCards ?? {}).filter(
-      (s) => s.conversationId !== undefined && s.conversationId === Number(conversationId),
-    );
-    for (const secretCard of openSecrets) {
-      const closed = this.#secrets?.closePendingCard(secretCard.cardId, "cancelled");
-      await this.#harness.commit(async (tx) => {
-        const rawTaskId = secretCard.taskId ?? secretCard.cardId.replace(/^secret:/, "");
-        const numericTaskId = Number(rawTaskId);
-        if (Number.isFinite(numericTaskId) && numericTaskId > 0) {
-          await tx.signal(numericTaskId as TaskId, SecretSignal, secretCard.cardId, { outcome: "cancelled" });
-        }
-        const doc = await tx.doc(BotStateDoc);
-        if (doc.secretCards) delete doc.secretCards[secretCard.cardId];
-      }, context);
-      if (this.#messenger.sendSecretUpdate) {
-        const terminal = closed?.terminalSnapshot ?? buildTerminalSecretSnapshot(secretCard.snapshot, "cancelled");
-        await this.#messenger.sendSecretUpdate(secretCard.chatId, secretCard.msgId, terminal, false).catch(() => {});
-      }
-    }
-
-    // Also wake any sleeping durable signal (including forms or already-orphaned secrets) in this conversation.
-    await this.#cancelSleepingSignals({ conversationId }, "cancelled", context).catch(() => {});
+    await cancelOpenCardsForConversationImpl(this.#presenceDeps(), conversationId, context);
   }
 
   #buildConfigSettings(activeModel: ModelRef, chatId?: number): BotConfigSetting[] {
@@ -6615,10 +6695,14 @@ export class AskBotAgent {
           canStop: false,
         });
       }, context);
+      if (target.childConversationId !== undefined) {
+        await this.cancelOpenCardsForConversation(target.childConversationId as ConversationId, context);
+      }
       await this.#harness.abortTask(Number(target.taskId) as TaskId, context);
       if (claimedSnap && target.msgId !== undefined) {
         await this.#messenger.sendAssistantTaskUpdate?.(chatId, target.msgId, claimedSnap, false).catch(() => {});
       }
+      await this.#clearWaitingPresence(chatId, context);
       await this.#messenger.sendText(chatId, `Aturada: ${target.title}`);
       return;
     }
@@ -7038,7 +7122,10 @@ export class AskBotAgent {
 
     if (this.#forms) {
       const handled = await this.#forms.handleClientAction(chatId, msgId, payload);
-      if (handled) return "delivered";
+      if (handled) {
+        await this.#clearWaitingPresence(chatId, context);
+        return "delivered";
+      }
     }
 
     if (this.#secrets) {
@@ -7086,6 +7173,7 @@ export class AskBotAgent {
         if (this.#messenger.sendSecretUpdate) {
           await this.#messenger.sendSecretUpdate(chatId, msgId, res.terminalSnapshot, false).catch(() => {});
         }
+        await this.#clearWaitingPresence(chatId, context);
         return "delivered";
       }
     }
@@ -7137,10 +7225,14 @@ export class AskBotAgent {
           doc.lastSerialByMsgId[String(msgId)] = serial;
         }
       }, context);
+      if (taskRec.childConversationId !== undefined) {
+        await this.cancelOpenCardsForConversation(taskRec.childConversationId as ConversationId, context);
+      }
       await this.#harness.abortTask(Number(taskRec.taskId) as TaskId, context);
       if (claimedSnap) {
         await this.#messenger.sendAssistantTaskUpdate?.(chatId, msgId, claimedSnap, false).catch(() => {});
       }
+      await this.#clearWaitingPresence(chatId, context);
       return "delivered";
     }
 
@@ -7447,6 +7539,7 @@ export class AskBotAgent {
         doc.lastSerialByMsgId[String(msgId)] = serial;
       }
     }, context);
+    await this.#clearWaitingPresence(card.chatId, context);
     return "closed";
   }
 }
