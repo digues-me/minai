@@ -20,6 +20,7 @@ export interface BotModuleRuntime {
     maxTurns: number;
     chatId?: number;
     model?: { provider: string; modelId: string };
+    tainted?: boolean;
   }): Promise<{ delivered: boolean; text: string; skippedReason?: string; failed?: boolean; error?: string }>;
   cleanupRoutineConversation?(routineId: string): Promise<void>;
   refreshOpenConfigCards?(notice?: string): Promise<void>;

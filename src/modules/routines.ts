@@ -1014,6 +1014,7 @@ export function createRoutinesModule(
               prompt: `${watch.agentPrompt}\n\nMatched value: ${extracted}`,
               maxTurns: 16,
               chatId: watch.ownerChatId,
+              tainted: true,
             });
             if (!res.delivered) {
               const reason = res.error ?? res.skippedReason;

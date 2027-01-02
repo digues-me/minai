@@ -841,10 +841,11 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
         assert.ok(executed.includes("bash_with_secret:echo clean"));
         assert.ok(executed.includes("http_get"));
         assert.equal(executed.includes("bash_with_secret:echo first-after-web"), false);
+        // Even tapping approve_always must NOT bypass taint on subsequent bash_with_secret calls in a tainted turn!
         await agent.handleWebxdcUpdate(10, messenger.cards[1]!.msgId, 1, {
           v: 1,
           action: "answer",
-          options: ["approve"],
+          options: ["approve_always"],
         });
 
         await waitFor(() => messenger.cards.length === 3);

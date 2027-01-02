@@ -4447,18 +4447,16 @@ export class AskBotAgent {
                 }
               }
               if (isGuestTurn) return "confirm";
-              if (grantScope && approvals.has(grantScope.key)) return "read";
-              // Tainted turns require explicit confirmation per sensitive call unless permanently allowed.
+              // Tainted turns ALWAYS require explicit confirmation for taint-sensitive tools (never bypassed by saved grants).
               if (isTainted && isTaintSensitiveTool(call.name, argsObj)) {
                 return "confirm";
               }
+              if (grantScope && approvals.has(grantScope.key)) return "read";
               if (resolved === "read") return "read";
               if (resolved === "owner") {
                 if (isInteractiveConv) return "read";
-                // Operational owner tools (e.g. YNAB/Google/HTTP in owner-created routines) run directly;
-                // self-modifying tools (memory, personality, routines) still confirm in automated runs.
-                if (!AUTOMATED_SELF_MOD_TOOLS.has(call.name)) return "read";
-                return "confirm";
+                if (AUTOMATED_SELF_MOD_TOOLS.has(call.name)) return "confirm";
+                return isTainted ? "confirm" : "read";
               }
               if (
                 isInteractiveConv &&
@@ -5332,6 +5330,7 @@ export class AskBotAgent {
       maxTurns: number;
       chatId?: number;
       model?: ModelRef;
+      tainted?: boolean;
     },
     context: Context = BACKGROUND_CONTEXT,
   ): Promise<{ delivered: boolean; text: string; skippedReason?: string; failed?: boolean; error?: string }> {
@@ -5411,6 +5410,14 @@ export class AskBotAgent {
             doc.chatByConversation[conv!.id] = chatId;
           }, context);
         }
+      }
+
+      if (params.tainted) {
+        await this.#harness.commit(async (tx) => {
+          const doc = await tx.doc(BotStateDoc);
+          if (!doc.taintedConversations) doc.taintedConversations = {};
+          doc.taintedConversations[String(conv!.id)] = true;
+        }, context);
       }
 
       const usageBefore = totalUsageCost(await this.#harness.snapshot(UsageDoc, conv.id, context));
