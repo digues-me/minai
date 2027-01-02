@@ -1,7 +1,7 @@
 export type BotLocale = "ca" | "es" | "en";
 
 const CATALAN_HINT_RE =
-  /\b(?:hola|bon dia|bona tarda|bona nit|siusplau|si us plau|gràcies|mercès|vull|necessito|pots|podries|ajuda'm|ajudar|què|això|perquè|com|també|molt|està|són|fes-me|mira'm|recorda'm|envia'm|busca'm|diga'm|avui|demà|català)\b/i;
+  /\b(?:hola|bon dia|bona tarda|bona nit|siusplau|si us plau|gràcies|gracies|mercès|vull|vols|volem|necessito|pots|podries|ajuda'm|ajudar|què|això|aixo|allò|perquè|perque|com|també|tambe|molt|està|són|fes-me|mira'm|recorda'm|envia'm|busca'm|diga'm|avui|demà|dema|català|quin|quina|quins|quines|els|les|dels|pel|pels|amb|per|anar|fer|millor|millors|aquest|aquesta|aquests|aquestes|quan|quant|quants|quantes|tinc|tens|hem|heu|han|estic|ets|som|sou|gens|caldria|hauria|hauries)\b/i;
 
 const SPANISH_HINT_RE =
   /\b(?:buenos días|buenas tardes|buenas noches|por favor|gracias|quiero|necesito|puedes|podrías|ayúdame|ayudar|qué|esto|porque|cómo|también|muy|está|son|hazme|mírame|recuérdame|envíame|búscame|dime|hoy|mañana|español)\b/i;
