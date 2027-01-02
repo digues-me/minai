@@ -1,6 +1,7 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { createModels, createProvider, type MutableModels } from "@earendil-works/pi-ai/models";
 import { FileCredentialStore } from "./auth.ts";
+import { buildHtmlCardXdc } from "./html-card.ts";
 import { isSensitiveLocalPath, SecretManager } from "./secrets.ts";
 import { buildTerminalSecretSnapshot, type SecretSnapshot } from "agent-chat-controls";
 import { spawn } from "node:child_process";
@@ -52,6 +53,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { arr, bool, lit, map, num, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
@@ -481,6 +483,21 @@ const SecretDeleteParams = obj({
 });
 
 // --- ask_user tool schema (strictly kind: "question", single or 2..4 batch) ---
+
+const SendHtmlCardParams = obj({
+  title: str({ description: "Short card title shown in header and chat preview (e.g. 'Resum mensual', 'Comparativa vols')" }),
+  html: str({
+    description:
+      "Clean static HTML body fragment (no <script> or external URLs). Built-in Apple-clean light/dark CSS provides: .kpi-grid + .kpi (.kpi-label, .kpi-value), table (th/td with class='num' for right-aligned numbers), .badge.ok / .badge.warn / .badge.bad, h2, h3, ul, .muted, .divider.",
+  }),
+  aspectRatio: opt(
+    num({
+      description:
+        "Width/height ratio in 0.5..3.0 (viewport is 360px wide). Use 0.5 for tall tables/dashboards (720px tall), 0.75 for medium summaries (480px, default), 1.2 for compact KPIs (300px).",
+    }),
+  ),
+  caption: opt(str({ description: "Optional 1-2 line plain-text summary shown with the card" })),
+});
 
 const AskUserOptionSchema = obj({
   id: str({ description: "1-32 ASCII chars [A-Za-z0-9_-]" }),
@@ -3999,8 +4016,53 @@ export class AskBotAgent {
       policyByTool.set("ask_form", { risk: "read" });
     }
 
+    const sendHtmlCardTool = options.messenger.sendFile
+      ? defineTool({
+          name: "send_html_card",
+          description:
+            "Send a clean native visual HTML card inline in chat (rendered in Light/Dark Mode at 360px width, tappable for full-screen view). Use whenever presenting tables, financial/budget breakdowns, product/travel/price comparisons, schedules, or multi-category summaries that would otherwise become a dense wall of text. Write concise semantic HTML using built-in classes (.kpi-grid, .kpi, .kpi-label, .kpi-value, table, .num, .badge.ok/.warn/.bad, h2, ul, .muted). Never include raw UUIDs or internal IDs unless asked.",
+          parameters: SendHtmlCardParams,
+          replay: "safe",
+          execute: async (args: Static<typeof SendHtmlCardParams>, api, ctx) => {
+            const chatId = await resolveChatIdForConversation(api.conversationId, ctx);
+            if (chatId === undefined) {
+              return { output: [{ type: "text", text: "Error: no Delta Chat room bound to this conversation." }], isError: true };
+            }
+            const cleanTitle = options.secrets ? options.secrets.scrubText(args.title) : args.title;
+            const cleanHtml = options.secrets ? options.secrets.scrubText(args.html) : args.html;
+            const cleanCaption = args.caption && options.secrets ? options.secrets.scrubText(args.caption) : args.caption;
+            const built = buildHtmlCardXdc({
+              title: cleanTitle,
+              html: cleanHtml,
+              aspectRatio: args.aspectRatio,
+            });
+            const tmpBase = options.workspaceDir ? resolve(options.workspaceDir, ".tmp") : tmpdir();
+            mkdirSync(tmpBase, { recursive: true, mode: 0o700 });
+            if (options.workspaceDir) {
+              pruneInboxDir(tmpBase);
+            }
+            const digest = createHash("sha256").update(built.zip).digest("hex").slice(0, 8);
+            const filePath = join(tmpBase, `${Date.now()}-${digest}-${built.filename}`);
+            writeFileSync(filePath, built.zip, { mode: 0o600 });
+            const msgId = await options.messenger.sendFile!(chatId, filePath, {
+              filename: built.filename,
+              ...(cleanCaption?.trim() ? { caption: cleanCaption.trim() } : {}),
+            });
+            return {
+              output: [
+                {
+                  type: "text",
+                  text: `Sent HTML card "${cleanTitle}" (${built.filename}, ${built.reservedHeightPx}px tall, msgId=${msgId}).`,
+                },
+              ],
+            };
+          },
+        })
+      : undefined;
+
     const builtInTools = [
       askUserTool,
+      ...(sendHtmlCardTool ? [sendHtmlCardTool] : []),
       ...secretTools,
       ...formTools,
       spawnTaskTool,
@@ -4016,6 +4078,9 @@ export class AskBotAgent {
       ...(hasUpdateWorkspaceDocTool || !options.workspaceDir ? [] : [updateWorkspaceDocTool]),
     ];
     policyByTool.set("spawn_task", { risk: "read" });
+    if (sendHtmlCardTool) {
+      policyByTool.set("send_html_card", { risk: "read" });
+    }
     policyByTool.set("task_status", { risk: "read" });
     policyByTool.set("task_steer", { risk: "read" });
     policyByTool.set("task_stop", { risk: "read" });
