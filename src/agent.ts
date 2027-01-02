@@ -623,15 +623,47 @@ export function sleepWithContext(ms: number, ctx: Context): Promise<void> {
   });
 }
 
-const LIST_ITEM_RE = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/;
+const LIST_ITEM_RE = /^[ \t]*(?:[-*+•]|\d+[.)])[ \t]+/;
 const HEADING_LINE_RE = /^[ \t]{0,3}#{1,6}[ \t]+\S/;
+const BOLD_SECTION_RE = /^[ \t]*\*\*[^*\n]{1,80}\*\*:?[ \t]*$/;
+const LABEL_HEADER_RE = /^[ \t]*[^:\n]{2,48}:[ \t]*$/;
 const INDENTED_CODE_RE = /^(?: {4}|\t)/;
+const DEFAULT_MAX_REPORT_CHARS = 4_000;
+const MAX_HTTP_INLINE_CHARS = 48_000;
+
+export function isStructuredReport(text: string): boolean {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  let sectionHeaders = 0;
+  let listItems = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (LIST_ITEM_RE.test(line)) {
+      listItems += 1;
+      continue;
+    }
+    if (HEADING_LINE_RE.test(line) || BOLD_SECTION_RE.test(line)) {
+      sectionHeaders += 1;
+      continue;
+    }
+    if (LABEL_HEADER_RE.test(line)) {
+      const next = lines[i + 1] ?? "";
+      if (LIST_ITEM_RE.test(next)) {
+        sectionHeaders += 1;
+      }
+    }
+  }
+  return sectionHeaders >= 2 || (sectionHeaders >= 1 && listItems >= 3);
+}
 
 export function splitReplyParagraphs(
   text: string,
   maxBubbles = DEFAULT_MAX_REPLY_BUBBLES,
 ): string[] {
   const normalized = text.replace(/\r\n?/g, "\n");
+  if (isStructuredReport(normalized)) {
+    const trimmed = normalized.trim();
+    return trimmed.length > 0 ? [trimmed] : [];
+  }
   const lines = normalized.split("\n");
   const rawBlocks: string[] = [];
   let current: string[] = [];
@@ -1529,6 +1561,7 @@ export class AskBotAgent {
   readonly #timeZone: string;
   readonly #now: () => number;
   readonly #replyBubbleDelayMs: number;
+  readonly #maxReplyChars: number;
   readonly #sleep: (ms: number, ctx: Context) => Promise<void>;
   readonly #secrets?: SecretManager;
   readonly #forms?: FormManager;
@@ -1599,6 +1632,7 @@ export class AskBotAgent {
     forms?: FormManager,
     resolveChatLocale: (chatId?: number) => BotLocale = () => "en",
     observeChatText: (chatId: number, text: string) => void = () => {},
+    maxReplyChars = 900,
   ) {
     this.#harness = harness;
     this.#models = models;
@@ -1613,6 +1647,7 @@ export class AskBotAgent {
     this.#timeZone = timeZone;
     this.#now = now;
     this.#replyBubbleDelayMs = replyBubbleDelayMs ?? DEFAULT_REPLY_BUBBLE_DELAY_MS;
+    this.#maxReplyChars = maxReplyChars;
     this.#sleep = sleep ?? sleepWithContext;
     this.#secrets = secrets;
     this.#forms = forms;
@@ -1878,7 +1913,11 @@ export class AskBotAgent {
                 await finalizeTaskCard(owningBgTask.taskId, "done", "Fet", ctx);
               }
               const stripTrailingPeriod = stylePrefersNoTrailingPeriods(options.workspaceDir);
-              const normalizedText = normalizeChatTypography(trimVisibly(rawText, maxReplyChars), {
+              const effectiveReplyChars =
+                !isInteractiveChat || isStructuredReport(rawText)
+                  ? Math.max(maxReplyChars, DEFAULT_MAX_REPORT_CHARS)
+                  : maxReplyChars;
+              const normalizedText = normalizeChatTypography(trimVisibly(rawText, effectiveReplyChars), {
                 stripTrailingPeriod,
               });
               const bubbles = splitReplyParagraphs(normalizedText).map((b) =>
@@ -3373,7 +3412,21 @@ export class AskBotAgent {
               signal: controller.signal,
             });
             const rawText = await res.text();
-            const safeBody = secretManager.scrubText(rawText).slice(0, 16_000);
+            const scrubbed = secretManager.scrubText(rawText);
+            const truncated = scrubbed.length > MAX_HTTP_INLINE_CHARS;
+            const safeBody = truncated ? scrubbed.slice(0, MAX_HTTP_INLINE_CHARS) : scrubbed;
+            let savedPath: string | undefined;
+            if (truncated && options.workspaceDir) {
+              try {
+                const tmpDir = join(options.workspaceDir, ".tmp");
+                mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
+                const digest = createHash("sha256").update(scrubbed).digest("hex").slice(0, 10);
+                savedPath = join(tmpDir, `http-${Date.now()}-${digest}.txt`);
+                writeFileSync(savedPath, scrubbed, { encoding: "utf8", mode: 0o600 });
+              } catch {
+                savedPath = undefined;
+              }
+            }
             return {
               output: [
                 {
@@ -3382,6 +3435,14 @@ export class AskBotAgent {
                     status: res.status,
                     statusText: res.statusText,
                     contentType: res.headers.get("content-type"),
+                    ...(truncated
+                      ? {
+                          truncated: true,
+                          totalChars: scrubbed.length,
+                          shownChars: safeBody.length,
+                          ...(savedPath ? { savedPath } : {}),
+                        }
+                      : {}),
                     body: safeBody,
                   }),
                 },
@@ -4062,7 +4123,15 @@ export class AskBotAgent {
               }
             }
             const text = extractAssistantText(answer);
-            if (Array.from(text).length <= maxReplyChars) return undefined;
+            const docForLimit = await getHarness().snapshot(BotStateDoc, ctx);
+            const isMainInteractiveChat = Object.values(docForLimit?.chats ?? {}).includes(
+              api.conversationId,
+            );
+            const effectiveLimit =
+              !isMainInteractiveChat || isStructuredReport(text)
+                ? Math.max(maxReplyChars, DEFAULT_MAX_REPORT_CHARS)
+                : maxReplyChars;
+            if (Array.from(text).length <= effectiveLimit) return undefined;
 
             const alreadyRewritten = await api.memo<boolean>("askbot.rewritten", ctx);
             if (alreadyRewritten) return undefined;
@@ -4070,7 +4139,7 @@ export class AskBotAgent {
             await api.memo("askbot.rewritten", true, ctx);
             return {
               kind: "continue",
-              continue: `<harness>Output exceeded ${maxReplyChars} characters for mobile chat. Rewrite concisely in under ${maxReplyChars} characters, direct and plain, no filler.</harness>`,
+              continue: `<harness>Output exceeded ${effectiveLimit} characters for mobile chat. Rewrite concisely in under ${effectiveLimit} characters, direct and plain, no filler.</harness>`,
             };
           },
           afterRun: async (run) => {
@@ -4939,6 +5008,7 @@ export class AskBotAgent {
       options.forms,
       resolveChatLocale,
       observeChatText,
+      maxReplyChars,
     );
   }
 
@@ -5013,7 +5083,10 @@ export class AskBotAgent {
     source: string,
     context: Context = BACKGROUND_CONTEXT,
   ): Promise<boolean> {
-    const finalText = trimVisibly(text, 900);
+    const effectiveLimit = isStructuredReport(text)
+      ? Math.max(this.#maxReplyChars, DEFAULT_MAX_REPORT_CHARS)
+      : this.#maxReplyChars;
+    const finalText = trimVisibly(text, effectiveLimit);
     const bubbles = splitReplyParagraphs(finalText);
     for (let i = 0; i < bubbles.length; i++) {
       await this.#messenger.sendText(chatId, bubbles[i]!);

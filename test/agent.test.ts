@@ -28,6 +28,7 @@ import {
   selectEffectiveModel,
   DEFAULT_REPLY_BUBBLE_DELAY_MS,
   sleepWithContext,
+  isStructuredReport,
   splitReplyParagraphs,
 } from "../src/agent.ts";
 import { snapshotToWirePayload, validateSnapshot, type AskSnapshot } from "../src/ask.ts";
@@ -1335,6 +1336,20 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
       splitReplyParagraphs("P1\n\nP2\n\nP3\n\nP4\n\nP5\n\nP6\n\nP7"),
       ["P1", "P2", "P3", "P4", "P5\n\nP6\n\nP7"],
     );
+    const structuredReport = [
+      "**1. Liquiditat**",
+      "• CaixaBank: 3.719,09 EUR",
+      "• BBVA: 831,88 EUR",
+      "",
+      "**2. Moviments pendents**",
+      "• Bon Preu: -35,97 EUR",
+      "• SHEIN: -56,16 EUR",
+      "",
+      "Vols que aprovi aquesta tanda?",
+    ].join("\n");
+    assert.equal(isStructuredReport(structuredReport), true);
+    assert.equal(isStructuredReport("Hola, que tal?\n\nTot be per aqui."), false);
+    assert.deepEqual(splitReplyParagraphs(structuredReport), [structuredReport]);
 
     const env = makeTempEnv();
     try {

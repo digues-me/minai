@@ -1221,7 +1221,18 @@ function stageMcpImageOutputs(
           args.tool,
           llmContent as ReadonlyArray<{ type: string; data?: string; mimeType?: string }>,
         );
-        const limited = await limitMcpContent(llmContent);
+        const saveOversizedOutput = workspaceDir
+          ? async (data: string | Uint8Array, extension: string): Promise<string> => {
+              const tmpDir = join(workspaceDir, ".tmp");
+              mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
+              const safeTool = args.tool.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40) || "tool";
+              const safeExt = extension.startsWith(".") ? extension.slice(0, 12) : `.${extension.slice(0, 12)}`;
+              const filePath = join(tmpDir, `mcp-${safeTool}-${Date.now()}${safeExt}`);
+              writeFileSync(filePath, data, { mode: 0o600 });
+              return filePath;
+            }
+          : undefined;
+        const limited = await limitMcpContent(llmContent, saveOversizedOutput);
         const output =
           limited.content.length > 0
             ? [...limited.content]
