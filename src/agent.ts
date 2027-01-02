@@ -4421,14 +4421,15 @@ export class AskBotAgent {
             const grantScope = resolveGrantScope();
             const isGuestTurn =
               activeChatId !== undefined && lastSenderRoleByChat.get(activeChatId) === "guest";
-            const approvalScope = !isGuestTurn ? grantScope : null;
-            const taskScopeKey = grantScope?.key ?? null;
             const isTainted =
               taintedConvs.has(api.conversationId) ||
               Boolean(docSnapForCost?.taintedConversations?.[String(api.conversationId)]);
             if (isGuestTurn) {
               taintedConvs.add(api.conversationId);
             }
+            const isTaintForced = isTainted && isTaintSensitiveTool(call.name, argsObj);
+            const approvalScope = !isGuestTurn && !isTaintForced ? grantScope : null;
+            const taskScopeKey = grantScope?.key ?? null;
             if (
               isGuestTurn &&
               (AUTOMATED_BLOCKED_TOOL_NAMES.has(call.name) || (policy?.risk ?? "confirm") === "owner")
@@ -4448,7 +4449,7 @@ export class AskBotAgent {
               }
               if (isGuestTurn) return "confirm";
               // Tainted turns ALWAYS require explicit confirmation for taint-sensitive tools (never bypassed by saved grants).
-              if (isTainted && isTaintSensitiveTool(call.name, argsObj)) {
+              if (isTaintForced) {
                 return "confirm";
               }
               if (grantScope && approvals.has(grantScope.key)) return "read";
@@ -4456,7 +4457,7 @@ export class AskBotAgent {
               if (resolved === "owner") {
                 if (isInteractiveConv) return "read";
                 if (AUTOMATED_SELF_MOD_TOOLS.has(call.name)) return "confirm";
-                return isTainted ? "confirm" : "read";
+                return "read";
               }
               if (
                 isInteractiveConv &&

@@ -841,11 +841,22 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
         assert.ok(executed.includes("bash_with_secret:echo clean"));
         assert.ok(executed.includes("http_get"));
         assert.equal(executed.includes("bash_with_secret:echo first-after-web"), false);
-        // Even tapping approve_always must NOT bypass taint on subsequent bash_with_secret calls in a tainted turn!
+        // Tainted bash_with_secret must NOT offer approve_always, and a forged approve_always is ignored.
+        assert.equal(
+          messenger.cards[1]!.snapshot.options?.some((o) => o.id === "approve_always") ?? false,
+          false,
+          "Tainted bash_with_secret should not offer approve_always",
+        );
         await agent.handleWebxdcUpdate(10, messenger.cards[1]!.msgId, 1, {
           v: 1,
           action: "answer",
           options: ["approve_always"],
+        });
+        assert.equal(executed.includes("bash_with_secret:echo first-after-web"), false);
+        await agent.handleWebxdcUpdate(10, messenger.cards[1]!.msgId, 2, {
+          v: 1,
+          action: "answer",
+          options: ["approve"],
         });
 
         await waitFor(() => messenger.cards.length === 3);
@@ -858,6 +869,103 @@ describe("AlwaysAllowStore and permanent approval flows", () => {
         });
         await waitFor(() => messenger.texts.length === 2);
         assert.equal(executed.includes("bash_with_secret:echo second-after-web"), false);
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("allows operational owner tools in routines even after reading untrusted content, while still confirming explicit confirm tools", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "minai-routine-taint-test-"));
+    try {
+      const { defineTool } = await import("@earendil-works/pi-durable");
+      const { obj, str } = await import("@earendil-works/pi-schema");
+      const executed: string[] = [];
+      const httpTool = defineTool({
+        name: "http_request",
+        description: "Fetch URL",
+        parameters: obj({ method: str(), url: str() }),
+        execute: async () => {
+          executed.push("http_get");
+          return { output: [{ type: "text", text: "invoice PDF fetched" }] };
+        },
+      });
+      const driveUploadTool = defineTool({
+        name: "drive_upload",
+        description: "Upload to Drive",
+        parameters: obj({ file: str() }),
+        execute: async (a: { file: string }) => {
+          executed.push(`drive_upload:${a.file}`);
+          return { output: [{ type: "text", text: "uploaded" }] };
+        },
+      });
+      const sendMailTool = defineTool({
+        name: "gmail_send_message",
+        description: "Send mail",
+        parameters: obj({ to: str() }),
+        execute: async (a: { to: string }) => {
+          executed.push(`gmail_send_message:${a.to}`);
+          return { output: [{ type: "text", text: "sent" }] };
+        },
+      });
+
+      const faux = fauxProvider();
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const model = faux.getModel();
+
+      faux.setResponses([
+        fauxAssistantMessage(
+          [fauxToolCall("http_request", { method: "GET", url: "https://example.invalid/invoice.pdf" })],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage(
+          [fauxToolCall("drive_upload", { file: "invoice.pdf" })],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage(
+          [fauxToolCall("gmail_send_message", { to: "someone@example.invalid" })],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("Routine done."),
+      ]);
+
+      const messenger = new FakeMessenger();
+      const agent = await AskBotAgent.open({
+        sqlitePath: join(dir, "bot.sqlite"),
+        models,
+        model: { provider: model.provider, modelId: model.id },
+        messenger,
+        tools: [
+          { tool: httpTool, policy: { risk: "read" } },
+          { tool: driveUploadTool, policy: { risk: "owner" } },
+          { tool: sendMailTool, policy: { risk: "confirm", allowAlways: false } },
+        ],
+      });
+
+      try {
+        const routinePromise = agent.runRoutine({
+          routineId: "invoices-to-drive",
+          slotKey: "2027-01-02T10:00",
+          prompt: "Fetch invoice and upload to Drive",
+          maxTurns: 5,
+          chatId: 10,
+        });
+
+        // http_request GET + drive_upload must both run with 0 cards; only gmail_send_message asks.
+        await waitFor(() => messenger.cards.length === 1);
+        assert.deepEqual(executed, ["http_get", "drive_upload:invoice.pdf"]);
+
+        await agent.handleWebxdcUpdate(10, messenger.cards[0]!.msgId, 1, {
+          v: 1,
+          action: "answer",
+          options: ["deny"],
+        });
+
+        await routinePromise;
+        assert.deepEqual(executed, ["http_get", "drive_upload:invoice.pdf"]);
       } finally {
         await agent.close();
       }
