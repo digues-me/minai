@@ -4351,9 +4351,9 @@ export class AskBotAgent {
             const isInteractiveBgTask = Boolean(
               docSnapForCost?.interactiveTaskConversations?.[String(api.conversationId)],
             );
-            const isInteractiveConv =
-              (activeChatId !== undefined && docSnapForCost?.chats[String(activeChatId)] === api.conversationId) ||
-              isInteractiveBgTask;
+            const isMainInteractiveChat =
+              activeChatId !== undefined && docSnapForCost?.chats[String(activeChatId)] === api.conversationId;
+            const isInteractiveConv = isMainInteractiveChat || isInteractiveBgTask;
             if (!isInteractiveConv && (docSnapForCost?.backgroundSpendByDay?.[day] ?? 0) >= maxBackgroundCostUsd) {
               return { block: "Daily background spend limit reached" };
             }
@@ -4497,7 +4497,7 @@ export class AskBotAgent {
                         narratorInFlight.delete(bgTask.taskId);
                       });
                   }
-                } else {
+                } else if (isMainInteractiveChat) {
                   const kind = call.name.includes("search") ? "searching" : "working";
                   const pMsgs = getSystemMessages(resolveChatLocale(activeChatId));
                   await options.messenger.sendPresence?.(
@@ -4619,6 +4619,9 @@ export class AskBotAgent {
 
             if (state.kind === "expired") {
               await closeCardAndEcho(signalKey, { state: "expired" }, ctx);
+              if (activeChatId !== undefined && !isMainInteractiveChat) {
+                await options.messenger.sendPresence?.(activeChatId, "idle");
+              }
               return { block: "Approval expired" };
             }
 
@@ -4680,19 +4683,26 @@ export class AskBotAgent {
                 ctx,
               );
               if (activeChatId !== undefined) {
-                const pMsgs = getSystemMessages(resolveChatLocale(activeChatId));
-                await options.messenger.sendPresence?.(
-                  activeChatId,
-                  "working",
-                  pMsgs.presenceWorking,
-                  10000,
-                );
+                if (isMainInteractiveChat) {
+                  const pMsgs = getSystemMessages(resolveChatLocale(activeChatId));
+                  await options.messenger.sendPresence?.(
+                    activeChatId,
+                    "working",
+                    pMsgs.presenceWorking,
+                    10000,
+                  );
+                } else {
+                  await options.messenger.sendPresence?.(activeChatId, "idle");
+                }
               }
               return undefined;
             }
 
             if (state.value.decision === "cancelled") {
               await closeCardAndEcho(signalKey, { state: "cancelled" }, ctx);
+              if (activeChatId !== undefined && !isMainInteractiveChat) {
+                await options.messenger.sendPresence?.(activeChatId, "idle");
+              }
               return { block: "Approval cancelled" };
             }
 
@@ -4702,6 +4712,9 @@ export class AskBotAgent {
               { state: "answered", options: ["deny"] },
               ctx,
             );
+            if (activeChatId !== undefined && !isMainInteractiveChat) {
+              await options.messenger.sendPresence?.(activeChatId, "idle");
+            }
             return { block: "Action denied by user" };
           },
           afterTool: async (call, result, api, ctx) => {

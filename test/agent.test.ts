@@ -584,6 +584,52 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
     }
   });
 
+  it("does not emit chat presence when a silent background routine runs read-only tools and replies NO_REPLY", async () => {
+    const env = makeTempEnv();
+    try {
+      const faux = fauxProvider({ provider: "routine-presence-prov" });
+      const model = faux.getModel();
+      const models = createModels();
+      models.setProvider(faux.provider);
+      faux.setResponses([
+        fauxAssistantMessage([fauxToolCall("read_note", { name: "daily" })], { stopReason: "toolUse" }),
+        fauxAssistantMessage("NO_REPLY"),
+      ]);
+
+      const messenger = new FakeMessenger();
+      const presenceCalls: Array<{ chatId: number; kind: string }> = [];
+      messenger.sendPresence = async (chatId, kind) => {
+        presenceCalls.push({ chatId, kind });
+      };
+
+      const agent = await AskBotAgent.open({
+        sqlitePath: env.sqlitePath,
+        models,
+        model: { provider: model.provider, modelId: model.id },
+        messenger,
+        tools: createExampleTools(env.notesDir),
+        primaryChatId: 72,
+      });
+
+      try {
+        const res = await agent.runRoutine({
+          routineId: "daily-checkin",
+          slotKey: "s-silent",
+          prompt: "Check notes and reply NO_REPLY if nothing is urgent",
+          maxTurns: 4,
+        });
+        assert.equal(res.failed, undefined);
+        assert.equal(res.text, "NO_REPLY");
+        assert.deepEqual(messenger.texts, []);
+        assert.deepEqual(presenceCalls, []);
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
+
   it("compacts conversation history via /compact and triggers proactive background compaction above threshold", async () => {
     const env = makeTempEnv();
     try {
