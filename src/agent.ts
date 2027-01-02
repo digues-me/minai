@@ -5731,7 +5731,6 @@ export class AskBotAgent {
     );
     if (openCfgs.length === 0) return;
 
-    const desiredCommandsJson = canonicalJson(sanitizeBotConfigCommands(commands));
     const desiredTitle = `${this.#getBotName()} settings`;
 
     for (const cfgCard of openCfgs) {
@@ -5740,19 +5739,6 @@ export class AskBotAgent {
       const chatModel = this.#resolvePreferredModelForChat(state, cfgCard.chatId);
       const nextSettings = this.#buildConfigSettings(chatModel, cfgCard.chatId);
       const nextPermissions = this.#buildConfigPermissions(cfgCard.chatId);
-      const existingCommandsJson = canonicalJson(cfgCard.snapshot.commands ?? []);
-      const existingPermissionsJson = canonicalJson(cfgCard.snapshot.permissions ?? []);
-      const desiredPermissionsJson = canonicalJson(nextPermissions);
-      const existingSettingsJson = canonicalJson(cfgCard.snapshot.settings ?? []);
-      const desiredSettingsJson = canonicalJson(nextSettings);
-      if (
-        existingCommandsJson === desiredCommandsJson &&
-        existingPermissionsJson === desiredPermissionsJson &&
-        existingSettingsJson === desiredSettingsJson &&
-        cfgCard.snapshot.title === chatTitle
-      ) {
-        continue;
-      }
       const updatedSnap = buildWorkspaceConfigSnapshot(this.#workspaceDir, {
         seq: cfgCard.snapshot.seq + 1,
         title: chatTitle,
@@ -5762,6 +5748,21 @@ export class AskBotAgent {
         topic,
         isTopicChat: (id) => this.#isTopicChat(id),
       });
+      const existingSig = canonicalJson({
+        title: cfgCard.snapshot.title,
+        commands: cfgCard.snapshot.commands ?? [],
+        permissions: cfgCard.snapshot.permissions ?? [],
+        settings: cfgCard.snapshot.settings ?? [],
+      });
+      const updatedSig = canonicalJson({
+        title: updatedSnap.title,
+        commands: updatedSnap.commands ?? [],
+        permissions: updatedSnap.permissions ?? [],
+        settings: updatedSnap.settings ?? [],
+      });
+      if (existingSig === updatedSig) {
+        continue;
+      }
       try {
         await this.#messenger.sendBotConfigUpdate(cfgCard.chatId, cfgCard.msgId, updatedSnap);
       } catch {
