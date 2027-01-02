@@ -741,10 +741,14 @@ export function splitReplyParagraphs(
   for (const block of rawBlocks) {
     if (merged.length > 0) {
       const prev = merged[merged.length - 1]!;
-      const prevIsHeadingOnly =
-        !prev.includes("\n") && (HEADING_LINE_RE.test(prev) || BOLD_SECTION_RE.test(prev));
-      const prevLastLine = prev.slice(prev.lastIndexOf("\n") + 1);
       const blockFirstLine = block.slice(0, block.indexOf("\n") === -1 ? block.length : block.indexOf("\n"));
+      const prevIsHeadingOnly =
+        !prev.includes("\n") &&
+        (HEADING_LINE_RE.test(prev) ||
+          BOLD_SECTION_RE.test(prev) ||
+          (LABEL_HEADER_RE.test(prev) &&
+            (LIST_ITEM_RE.test(blockFirstLine) || blockFirstLine.trimStart().startsWith("|"))));
+      const prevLastLine = prev.slice(prev.lastIndexOf("\n") + 1);
       const isLooseListContinuation =
         !BOLD_SECTION_RE.test(blockFirstLine) &&
         LIST_ITEM_RE.test(block) &&
@@ -1953,7 +1957,8 @@ export class AskBotAgent {
               const normalizedText = normalizeChatTypography(trimVisibly(rawText, effectiveReplyChars), {
                 stripTrailingPeriod,
               });
-              const bubbles = splitReplyParagraphs(normalizedText).map((b) =>
+              const maxBubbles = isStructuredReport(normalizedText) ? 8 : DEFAULT_MAX_REPLY_BUBBLES;
+              const bubbles = splitReplyParagraphs(normalizedText, maxBubbles).map((b) =>
                 normalizeChatTypography(b, { stripTrailingPeriod }),
               );
               const finalText = bubbles.join("\n\n");
@@ -2712,7 +2717,7 @@ export class AskBotAgent {
     const askUserTool = defineTool({
       name: "ask_user",
       description:
-        "Send a native tappable question card whenever there is a real user decision or proposed action waiting for the user's choice (including yes/no confirmations on a review or proposed batch, or 2-8 concrete options / 2-4 question batches via questions[]). Always prefer this card over ending a turn with a plain-text question when an action depends on the user's answer. Set allowFreeText: true unless closed. Keep option labels short; put detail in description. Do NOT use for purely informative replies where no action depends on a tap, and do NOT use before calling a tool the user already asked you to run.",
+        "Send a native tappable question card whenever a review, summary, or proposal ends with a concrete next action waiting for the user's decision (including yes/no confirmation on a proposed batch, or 2-8 concrete options / 2-4 question batches via questions[]). Any summary text you write in the same turn is delivered cleanly right above the card. Set allowFreeText: true unless closed. Keep option labels short; put detail in description. Do NOT use for purely informative replies, soft conversational offers ('want anything else?'), tools the user already asked you to run, or yes/no permission for tools that already open their own approval card.",
       parameters: AskUserParams,
       replay: "safe",
       execute: async (args: Static<typeof AskUserParams>, api, ctx) => {
@@ -2747,6 +2752,64 @@ export class AskBotAgent {
 
           const state = await getHarness().snapshot(BotStateDoc, ctx);
           if (!state?.cards[cardId]) {
+            const preFlushed = await api.memo<boolean>(`askbot.q.preflush.${cardId}`, ctx);
+            if (!preFlushed) {
+              try {
+                const conv = await getHarness().conversation(api.conversationId, ctx);
+                const view = conv ? await conv.context(ctx) : undefined;
+                if (view) {
+                  let preText = "";
+                  for (let i = view.messages.length - 1; i >= 0; i--) {
+                    const m = view.messages[i]!;
+                    if (m.role === "user") break;
+                    if (m.role === "assistant") {
+                      const hasAskCall =
+                        Array.isArray(m.content) &&
+                        m.content.some(
+                          (b) => b && typeof b === "object" && "type" in b && b.type === "toolCall" && "name" in b && b.name === "ask_user",
+                        );
+                      if (hasAskCall) {
+                        preText = extractAssistantText(m).trim();
+                        break;
+                      }
+                    }
+                  }
+                  if (preText.length > 0 && preText !== "NO_REPLY") {
+                    const stripTrailingPeriod = stylePrefersNoTrailingPeriods(options.workspaceDir);
+                    const normalizedPre = normalizeChatTypography(
+                      trimVisibly(preText, Math.max(maxReplyChars, DEFAULT_MAX_REPORT_CHARS)),
+                      { stripTrailingPeriod },
+                    );
+                    const maxBubbles = isStructuredReport(normalizedPre) ? 8 : DEFAULT_MAX_REPLY_BUBBLES;
+                    const preBubbles = splitReplyParagraphs(normalizedPre, maxBubbles).map((b) =>
+                      normalizeChatTypography(b, { stripTrailingPeriod }),
+                    );
+                    for (const bubble of preBubbles) {
+                      await options.messenger.sendText(chatId, bubble);
+                    }
+                    const isInteractiveChat = state?.chats[String(chatId)] === api.conversationId;
+                    if (!isInteractiveChat && preBubbles.length > 0) {
+                      await getHarness().commit(async (tx) => {
+                        const doc = await tx.doc(BotStateDoc);
+                        if (!doc.recentNotificationsByChat) doc.recentNotificationsByChat = {};
+                        const key = String(chatId);
+                        const list = doc.recentNotificationsByChat[key] ?? [];
+                        list.push({
+                          at: api.now(),
+                          source: "routine",
+                          text: truncatePreservingTail(preBubbles.join("\n\n"), 2_400),
+                        });
+                        if (list.length > 5) list.splice(0, list.length - 5);
+                        doc.recentNotificationsByChat[key] = list;
+                      }, ctx);
+                    }
+                  }
+                }
+              } catch {
+                // Best-effort pre-card delivery; never block the card itself.
+              }
+              await api.memo(`askbot.q.preflush.${cardId}`, true, ctx);
+            }
             const msgId = await options.messenger.sendAskCard(chatId, cardId, built.snapshot);
             await getHarness().commit(async (tx) => {
               const doc = await tx.doc(BotStateDoc);
@@ -5124,7 +5187,8 @@ export class AskBotAgent {
   ): Promise<boolean> {
     const effectiveLimit = Math.max(this.#maxReplyChars, DEFAULT_MAX_REPORT_CHARS);
     const finalText = trimVisibly(text, effectiveLimit);
-    const bubbles = splitReplyParagraphs(finalText);
+    const maxBubbles = isStructuredReport(finalText) ? 8 : DEFAULT_MAX_REPLY_BUBBLES;
+    const bubbles = splitReplyParagraphs(finalText, maxBubbles);
     for (let i = 0; i < bubbles.length; i++) {
       await this.#messenger.sendText(chatId, bubbles[i]!);
       if (i + 1 < bubbles.length && this.#replyBubbleDelayMs > 0) {

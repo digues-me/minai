@@ -1370,6 +1370,15 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
       "2. **Pendents**\n- Bon Preu: -35,97 EUR",
       "Vols que aprovi aquesta tanda?",
     ]);
+    assert.deepEqual(
+      splitReplyParagraphs("Correu:\n\n- Factura A\n- Factura B\n\nComparativa:\n\n| Nom | Preu |\n| --- | --- |\n| A | 10 |"),
+      [
+        "Correu:\n\n- Factura A\n- Factura B",
+        "Comparativa:\n\n| Nom | Preu |\n| --- | --- |\n| A | 10 |",
+      ],
+    );
+    const sixSections = [1, 2, 3, 4, 5, 6].map((n) => `**${n}. Secció ${n}**\n- Item ${n}`).join("\n\n");
+    assert.equal(splitReplyParagraphs(sixSections, 8).length, 6);
 
     const env = makeTempEnv();
     try {
@@ -1766,6 +1775,81 @@ describe("AskBotAgent durable policy gate and ask v1 flows", () => {
       const delFormatted = routinesMod.policies.delete_routine!.formatApproval!({ id: "morning-brief" });
       assert.match(delFormatted.prompt, /Permanently delete "Morning brief"\?/);
       assert.match(delFormatted.details, /permanently deletes "Morning brief"/i);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("delivers summary prose bubbles right before opening an ask_user decision card in the same turn", async () => {
+    const env = makeTempEnv();
+    try {
+      const faux = fauxProvider();
+      const model = faux.getModel();
+      const models = createModels();
+      models.setProvider(faux.provider);
+
+      faux.setResponses([
+        fauxAssistantMessage(
+          [
+            {
+              type: "text",
+              text: "**1. Liquiditat**\n- CaixaBank: 3.719,09 EUR\n\n**2. Pendents**\n- Bon Preu: -35,97 EUR",
+            },
+            fauxToolCall("ask_user", {
+              title: "Aprovar moviments",
+              prompt: "Vols aprovar aquesta tanda?",
+              options: [
+                { id: "yes", label: "Sí, aprova-ho" },
+                { id: "no", label: "Ara no" },
+              ],
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("Fet, tanda aprovada"),
+      ]);
+
+      const order: string[] = [];
+      const messenger = new FakeMessenger();
+      const origSendText = messenger.sendText.bind(messenger);
+      const origSendAskCard = messenger.sendAskCard.bind(messenger);
+      messenger.sendText = async (chatId, text) => {
+        order.push(`text:${text}`);
+        return origSendText(chatId, text);
+      };
+      messenger.sendAskCard = async (chatId, cardId, snapshot) => {
+        order.push(`card:${snapshot.prompt}`);
+        return origSendAskCard(chatId, cardId, snapshot);
+      };
+
+      const agent = await AskBotAgent.open({
+        sqlitePath: env.sqlitePath,
+        models,
+        model: { provider: model.provider, modelId: model.id },
+        messenger,
+        tools: [],
+        replyBubbleDelayMs: 0,
+      });
+
+      try {
+        await agent.handleIncomingText(42, 1, "Fes revisió");
+        await waitFor(() => messenger.cards.length === 1);
+        assert.deepEqual(order, [
+          "text:**1. Liquiditat**\n- CaixaBank: 3.719,09 EUR",
+          "text:**2. Pendents**\n- Bon Preu: -35,97 EUR",
+          "card:Vols aprovar aquesta tanda?",
+        ]);
+
+        await agent.handleWebxdcUpdate(42, messenger.cards[0]!.msgId, 1, {
+          v: 1,
+          action: "answer",
+          options: ["yes"],
+        });
+        await waitFor(() => messenger.texts.length === 3);
+        assert.equal(messenger.texts[2]?.text, "Fet, tanda aprovada");
+      } finally {
+        await agent.close();
+      }
     } finally {
       env.cleanup();
     }
