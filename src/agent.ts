@@ -2371,7 +2371,7 @@ export class AskBotAgent {
                 type: "input",
                 content:
                   `${clock} [Background task (${task.input.kind}): ${task.input.title}]\n${task.input.brief}${originalBlock}\n\n` +
-                  `[Execution requirements: verify everything with real tools before answering; preserve exact full names, second surnames, handles, and IDs verbatim from the user's request and never attribute a homonym's biography to the queried person (put any mismatch or caveat first); ${webSearchRule}; include 1-2 useful verified Markdown links [label](url) returned by tools in the reply or captions (official or store page first, never invented from memory); when results are visual and seeing each item helps the user recognize, judge, or compare (games, gameplay, apps, products, places, designs, screenshots, charts), attach up to 3-4 key images via send_file (or every requested item when asked for more) with concise details and a verified Markdown link in caption (fall back to text + verified links if clean images are unavailable, finish with NO_REPLY if those bubbles cover the whole answer, never spamming images or sending broken/logo placeholders); if blocked by a concrete technical issue like CAPTCHA, login wall, or error, state that exact blocker plainly.${t3Hint}]`,
+                  `[Execution requirements: verify everything with real tools before answering; preserve exact full names, second surnames, handles, and IDs verbatim from the user's request and never attribute a homonym's biography to the queried person (put any mismatch or caveat first); ${webSearchRule}; include 1-2 useful verified Markdown links [label](url) returned by tools in the reply or captions (official or store page first, never invented from memory); for any physical place, shop, restaurant, venue, or address, always include a clickable Google Maps Markdown link [Place Name](https://www.google.com/maps/search/?api=1&query=<URL-encoded name + address/city>) (or a verified Google Maps URL from tools) so tapping it on mobile opens directly in Google Maps; when results are visual and seeing each item helps the user recognize, judge, or compare (games, gameplay, apps, products, places, designs, screenshots, charts), attach up to 3-4 key images via send_file (or every requested item when asked for more) with concise details and a verified Markdown link in caption (fall back to text + verified links if clean images are unavailable, finish with NO_REPLY if those bubbles cover the whole answer, never spamming images or sending broken/logo placeholders); if blocked by a concrete technical issue like CAPTCHA, login wall, or error, state that exact blocker plainly.${t3Hint}]`,
                 requestId: `bgtask:${taskId}`,
               },
               ctx,
@@ -3671,7 +3671,27 @@ export class AskBotAgent {
       policyByTool.set("browser_fill_secret", { risk: "read" });
       policyByTool.set("bash_with_secret", {
         risk: "owner",
-        allowAlways: false,
+        approvalScope: (args) => {
+          const credNames = new Set<string>();
+          if (args.envSecrets && typeof args.envSecrets === "object") {
+            for (const v of Object.values(args.envSecrets as Record<string, string>)) {
+              const base = String(v).split(".")[0]?.trim().toLowerCase();
+              if (base) credNames.add(base);
+            }
+          }
+          if (args.stdinSecret) {
+            const base = String(args.stdinSecret).split(".")[0]?.trim().toLowerCase();
+            if (base) credNames.add(base);
+          }
+          const sorted = Array.from(credNames).sort();
+          if (sorted.length === 0) {
+            return { key: "tool:bash_with_secret", label: "Credentials" };
+          }
+          return {
+            key: `secret:${sorted.join(",")}`.slice(0, 180),
+            label: sorted.join(", "),
+          };
+        },
         approvalTitle: "Run command",
         formatApproval: (args, locale = "en") => {
           const credNames = new Set<string>();
@@ -4388,14 +4408,24 @@ export class AskBotAgent {
               }
               return { key: `tool:${call.name}`, label: friendlyToolLabel(call.name) };
             };
+            const AUTOMATED_SELF_MOD_TOOLS = new Set([
+              "memory_propose_update",
+              "update_workspace_doc",
+              "upsert_routine",
+              "delete_routine",
+              "toggle_routine",
+              "run_routine",
+              "watch_create",
+              "set_bot_avatar_pack",
+            ]);
             const grantScope = resolveGrantScope();
-            const approvalScope = isInteractiveConv ? grantScope : null;
+            const isGuestTurn =
+              activeChatId !== undefined && lastSenderRoleByChat.get(activeChatId) === "guest";
+            const approvalScope = !isGuestTurn ? grantScope : null;
             const taskScopeKey = grantScope?.key ?? null;
             const isTainted =
               taintedConvs.has(api.conversationId) ||
               Boolean(docSnapForCost?.taintedConversations?.[String(api.conversationId)]);
-            const isGuestTurn =
-              activeChatId !== undefined && lastSenderRoleByChat.get(activeChatId) === "guest";
             if (isGuestTurn) {
               taintedConvs.add(api.conversationId);
             }
@@ -4416,18 +4446,20 @@ export class AskBotAgent {
                   resolved = "confirm";
                 }
               }
-              // Tainted turns ALWAYS require explicit confirmation per sensitive call (never carry over across args).
+              if (isGuestTurn) return "confirm";
+              if (grantScope && approvals.has(grantScope.key)) return "read";
+              // Tainted turns require explicit confirmation per sensitive call unless permanently allowed.
               if (isTainted && isTaintSensitiveTool(call.name, argsObj)) {
                 return "confirm";
               }
               if (resolved === "read") return "read";
-              if (isGuestTurn) return "confirm";
               if (resolved === "owner") {
                 if (isInteractiveConv) return "read";
-                if (grantScope && approvals.has(grantScope.key)) return "read";
+                // Operational owner tools (e.g. YNAB/Google/HTTP in owner-created routines) run directly;
+                // self-modifying tools (memory, personality, routines) still confirm in automated runs.
+                if (!AUTOMATED_SELF_MOD_TOOLS.has(call.name)) return "read";
                 return "confirm";
               }
-              if (grantScope && approvals.has(grantScope.key)) return "read";
               if (
                 isInteractiveConv &&
                 taskScopeKey &&

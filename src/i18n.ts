@@ -244,6 +244,16 @@ export function formatPermissionLabel(
   if (key.startsWith("tool:")) {
     return friendlyActionLabel(key.slice("tool:".length), locale);
   }
+  if (key.startsWith("secret:")) {
+    const names = key
+      .slice("secret:".length)
+      .split(",")
+      .map((s) => humanizeIdentifier(s))
+      .filter(Boolean)
+      .join(", ");
+    const prefix = locale === "ca" ? "Credencials" : locale === "es" ? "Credenciales" : "Credentials";
+    return names ? `${prefix}: ${names}` : prefix;
+  }
   const httpMatch = /^http:([^:]+):([A-Z]+)$/.exec(key);
   if (httpMatch) {
     const host = httpMatch[1]!;
