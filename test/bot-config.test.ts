@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { canonicalJson } from "../src/agent.ts";
 import {
   applyBotConfigAction,
   buildBotConfigEnvelope,
@@ -398,5 +399,17 @@ describe("minai bot-config v1", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("canonicalJson ignores object key order so syncSlashCommands does not re-emit identical bot-config snapshots", () => {
+    const fromBuilder = [
+      { id: "model", label: "Model", kind: "select", value: "neon", options: ["neon", "helium"] },
+      { id: "allow_1", label: "Allow", kind: "toggle", value: true, extra: undefined },
+    ];
+    const fromStored = [
+      { id: "model", kind: "select", label: "Model", options: ["neon", "helium"], value: "neon" },
+      { kind: "toggle", id: "allow_1", value: true, label: "Allow" },
+    ];
+    assert.equal(canonicalJson(fromBuilder), canonicalJson(fromStored));
   });
 });

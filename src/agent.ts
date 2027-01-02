@@ -5731,7 +5731,7 @@ export class AskBotAgent {
     );
     if (openCfgs.length === 0) return;
 
-    const desiredCommandsJson = JSON.stringify(sanitizeBotConfigCommands(commands));
+    const desiredCommandsJson = canonicalJson(sanitizeBotConfigCommands(commands));
     const desiredTitle = `${this.#getBotName()} settings`;
 
     for (const cfgCard of openCfgs) {
@@ -5740,11 +5740,11 @@ export class AskBotAgent {
       const chatModel = this.#resolvePreferredModelForChat(state, cfgCard.chatId);
       const nextSettings = this.#buildConfigSettings(chatModel, cfgCard.chatId);
       const nextPermissions = this.#buildConfigPermissions(cfgCard.chatId);
-      const existingCommandsJson = JSON.stringify(cfgCard.snapshot.commands ?? []);
-      const existingPermissionsJson = JSON.stringify(cfgCard.snapshot.permissions ?? []);
-      const desiredPermissionsJson = JSON.stringify(nextPermissions);
-      const existingSettingsJson = JSON.stringify(cfgCard.snapshot.settings ?? []);
-      const desiredSettingsJson = JSON.stringify(nextSettings);
+      const existingCommandsJson = canonicalJson(cfgCard.snapshot.commands ?? []);
+      const existingPermissionsJson = canonicalJson(cfgCard.snapshot.permissions ?? []);
+      const desiredPermissionsJson = canonicalJson(nextPermissions);
+      const existingSettingsJson = canonicalJson(cfgCard.snapshot.settings ?? []);
+      const desiredSettingsJson = canonicalJson(nextSettings);
       if (
         existingCommandsJson === desiredCommandsJson &&
         existingPermissionsJson === desiredPermissionsJson &&
@@ -7766,4 +7766,21 @@ export class AskBotAgent {
     await this.#clearWaitingPresenceIfNoOpenCards(card.chatId, context);
     return "closed";
   }
+}
+
+/**
+ * Key-order-independent JSON serialization so config diffing ignores property insertion order
+ * (preventing spurious `bot-config` WebXDC status updates on restart that unarchive non-muted chats).
+ */
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? "null" : canonicalJson(item))).join(",")}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
 }
